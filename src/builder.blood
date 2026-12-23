@@ -196,7 +196,7 @@ pub fn late_ends(path: str) -> Map<u64, f64> needs { std.sys.Process } fails { S
     let p = probe(path)?
     let start = std.num.parse_f64(p.format.start_time) ?? 0.0
     let from = start + std.num.max(p.seconds() - 30.0, 0.0)
-    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-read_intervals", "$from%", "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0", path.clone()], 300)?
+    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-read_intervals", "${seconds_text(from)}%", "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0", path.clone()], 300)?
     let ends = Map.new<u64, f64>()
     for line in text.lines() {
         let parts = line.split(",")

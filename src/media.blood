@@ -57,6 +57,13 @@ pub fn capture(program: str, args: Vec<str>, seconds: u64) -> str needs { std.sy
     fail StepError { message: "$program ended with ${out.status}: ${tail(out.stderr, 600)}" }
 }
 
+/// Seconds the way ffmpeg reads them: plain decimals, never `1e-5`, and never below zero.
+pub fn seconds_text(x: f64) -> str {
+    let ms = (std.num.max(x, 0.0) * 1000.0 + 0.5).to_u64()
+    let rest = ms % 1000
+    "${ms / 1000}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
 pub fn tail(s: str, max: u64) -> str {
     if s.len() <= max { return s.trim() }
     let from = s.floor_char_boundary(s.len() - max)

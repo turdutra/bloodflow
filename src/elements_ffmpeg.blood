@@ -6,7 +6,7 @@ pub fn builder_steps() -> Vec<Element> {
     let g = "FFmpeg Builder"
     let kinds: Vec<str> = ["audio", "subtitle"]
     [
-        el("ff.start", g, "Start", next, []),
+        el("ff.start", g, "FFmpeg: start", next, []),
         el("ff.video", g, "Encode video", next, [
             pick("codec", "Codec", "hevc", ["hevc", "av1", "h264"]),
             pick("device", "Encode on", "cpu", ["cpu", "nvidia", "intel"]),
@@ -50,7 +50,7 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.strip_meta", g, "Remove metadata", next, []),
         el("ff.container", g, "Container", next, [pick("ext", "Container", "mkv", ["mkv", "mp4", "mov", "webm", "ts"])]),
         el("ff.custom", g, "Custom output options", next, [f("args", "Options, one per line", "area", "")]),
-        el("ff.run", g, "Run", ["Changed", "Not changed"], [pick("decode", "Check by decoding the result", "yes", ["yes", "no"])]),
+        el("ff.run", g, "FFmpeg: run", ["Changed", "Not changed"], [pick("decode", "Check by decoding the result", "yes", ["yes", "no"])]),
     ]
 }
 
@@ -154,7 +154,7 @@ fn detect_crop(r: Run) -> Option<str> needs { std.sys.Process, Monitor } fails {
     for i in 1u64..=5 {
         let at = r.builder.seconds * i.to_f64() / 6.0
         let cmd = std.sys.command("ffmpeg")
-        for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-ss", "$at", "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
+        for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-ss", seconds_text(at), "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
         std.sys.timeout(mut cmd, 120_000_000_000)
         let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not look for black bars") }
         for line in out.stderr.lines() {
@@ -292,9 +292,9 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
             if left <= 0.0 { fail step_error("trimming would leave nothing of the file") }
             if left < r.builder.seconds {
                 r.builder.before.push("-ss")
-                r.builder.before.push("$from")
+                r.builder.before.push(seconds_text(from))
                 r.builder.before.push("-t")
-                r.builder.before.push("$left")
+                r.builder.before.push(seconds_text(left))
                 r.builder.seconds = left
                 r.builder.start = from
                 r.builder.changed = true

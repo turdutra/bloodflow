@@ -186,3 +186,22 @@ test "HDR becomes SDR, and interlaced video in a transport stream survives the l
         assert probe(v.working)?.seconds() > 3.5
     }
 }
+
+test "times are written the way ffmpeg reads them, and clips of awkward lengths pass" {
+    assert seconds_text(0.0 - 0.0000000000000003) == "0.000"
+    assert seconds_text(0.00001) == "0.000"
+    assert seconds_text(61.0625) == "61.063"
+    assert seconds_text(7.005) == "7.005" || seconds_text(7.005) == "7.004"
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        // Sound that starts before zero, as many MP4 files have, and a film near the 30 second window.
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=30", "-f", "lavfi", "-i", "sine=duration=30", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", t.join("a.mp4")?], 60)?
+        let _ = capture("ffmpeg", ["-v", "error", "-itsoffset", "-0.5", "-i", t.join("a.mp4")?, "-c", "copy", "-avoid_negative_ts", "disabled", "-copyts", t.join("early.mkv")?], 60)?
+        for name in ["a.mp4", "early.mkv"] {
+            let r = Run.new(t.join(name)?, t.path(), t.join("run-$name")?, t.join("trash")?)
+            std.sys.Fs.make_dir_all(r.temp)?
+            build([("ff.video", [("preset", "ultrafast"), ("quality", "35")])], mut r)?
+        }
+    }
+}

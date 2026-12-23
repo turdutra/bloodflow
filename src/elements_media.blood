@@ -149,7 +149,7 @@ pub fn media_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sy
             if exists(to) { r.may_change(to)? }
             let at = probe(r.working)?.seconds() * std.num.clamp(number(n, "percent", "20"), 0.0, 99.0) / 100.0
             let film = r.working.clone()
-            make(mut r, "jpg", ["-ss", "$at"], ["-map", "0:v:0", "-frames:v", "1", "-update", "1", "-vf", "scale=${number(n, "width", "640").to_u64()}:-2"], 0.0)?
+            make(mut r, "jpg", ["-ss", seconds_text(at)], ["-map", "0:v:0", "-frames:v", "1", "-update", "1", "-vf", "scale=${number(n, "width", "640").to_u64()}:-2"], 0.0)?
             copy_safely(r.working, to)?
             r.working = film
             1
@@ -187,7 +187,7 @@ pub fn media_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sy
         "image.to_video" => {
             let _ = picture(probe(r.working)?)?
             let secs = std.num.clamp(number(n, "seconds", "5"), 1.0, 3600.0)
-            make(mut r, "mp4", ["-loop", "1", "-framerate", "25", "-t", "$secs"], ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast"], secs)?
+            make(mut r, "mp4", ["-loop", "1", "-framerate", "25", "-t", seconds_text(secs)], ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast"], secs)?
             1
         },
         "image.landscape" => {
