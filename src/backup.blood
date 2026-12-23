@@ -16,6 +16,7 @@ pub struct Backup {
     libraries: Vec<BackupLibrary> = [],
     tasks: Vec<TaskRow> = [],
     trash_days: i64 = 0,
+    schedule: str = "",
     torrents: Option<TorrentSettings> = .None,
     assistant: Option<AssistantSettings> = .None,
 }
@@ -26,7 +27,7 @@ pub fn make_backup() -> Backup needs { sql.Db, std.sys.Clock } fails { sql.Error
     for l in libraries()? { libs.push(BackupLibrary { flow: if rows.find({ x => x.id == l.flow_id }) is .Some(x) { x.name.clone() } else { "" }, library: l.clone() }) }
     Backup {
         app: "bloodflow", version: 1, made: now_s(), flows: [NamedFlow { name: x.name.clone(), doc: x.doc.clone() } for x in rows], scripts: scripts()?, libraries: libs,
-        tasks: [TaskRow { last_output: "", ..t.clone() } for t in tasks()?], trash_days: read_settings()?.trash_days,
+        tasks: [TaskRow { last_output: "", ..t.clone() } for t in tasks()?], trash_days: read_settings()?.trash_days, schedule: read_settings()?.schedule,
         torrents: if get_setting("torrents")?.is_empty() { .None } else { .Some(torrent_settings()?) }, assistant: if get_setting("assistant")?.is_empty() { .None } else { .Some(assistant_settings()?) },
     }
 }
@@ -54,7 +55,7 @@ pub fn check_backup(b: Backup) -> str {
         let wrong = check_rules(s.rules)
         if !wrong.is_empty() { return wrong }
     }
-    if b.trash_days < 0 || b.trash_days > 36500 { return "its settings are not valid" }
+    if b.trash_days < 0 || b.trash_days > 36500 || !check_schedule(b.schedule).is_empty() { return "its settings are not valid" }
     ""
 }
 
@@ -88,7 +89,7 @@ fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Err
         let token = if x.token.len() >= 32 && !jobs.any({ y => y.token == x.token }) { x.token.clone() } else { fresh }
         let _ = save_task(TaskRow { id, enabled, ..x.clone() }, token)?
     }
-    write_settings(Settings { trash_days: b.trash_days, ..read_settings()? })?
+    write_settings(Settings { trash_days: b.trash_days, schedule: b.schedule.clone(), ..read_settings()? })?
     if b.torrents is .Some(s) {
         let on = torrent_settings()?
         put_setting("torrents", std.json.encode(TorrentSettings { enabled: on.enabled, auto_link: on.auto_link, remove: on.remove, ..s.clone() }))?

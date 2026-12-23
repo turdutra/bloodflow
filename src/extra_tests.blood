@@ -43,7 +43,7 @@ test "a backup brings everything back, switched off, and twice changes nothing" 
             let _ = save_script(ScriptRow { name: "s", code: "true" })?
             let _ = save_task(TaskRow { name: "hook", trigger: "webhook", code: "true" }, "0123456789abcdef0123456789abcdef")?
             put_setting("torrents", std.json.encode(TorrentSettings { enabled: true, auto_link: true, remove: true, password: "pw", minutes: 9 }))?
-            write_settings(Settings { trash_days: 30 })?
+            write_settings(Settings { trash_days: 30, schedule: "01".repeat(84) })?
             std.json.encode(make_backup()?)
         }
         let b = std.json.decode<Backup>(text)?
@@ -62,7 +62,7 @@ test "a backup brings everything back, switched off, and twice changes nothing" 
             assert !tasks()?[0].enabled && tasks()?[0].token == "0123456789abcdef0123456789abcdef"
             let s = torrent_settings()?
             assert !s.enabled && !s.auto_link && !s.remove && s.password == "pw" && s.minutes == 9
-            assert read_settings()?.trash_days == 30
+            assert read_settings()?.trash_days == 30 && read_settings()?.schedule == "01".repeat(84)
             // What is already here keeps running.
             let _ = save_library(Library { enabled: true, ..l.clone() })?
             let _ = restore(b)?

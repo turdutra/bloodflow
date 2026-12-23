@@ -13,7 +13,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
-- **Accounts**, tasks, webhooks, schedules and reports.
+- **Accounts**, tasks, webhooks and reports, and working hours for the whole server or per library.
 
 A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own and the rest is the program file. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026.
 

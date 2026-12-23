@@ -7,16 +7,19 @@ pub struct Settings {
     trash_days: i64 = 0,
     /// Daily copies of the database to keep; 0 makes none.
     backups: i64 = 7,
+    /// Working hours of the whole server; see `open_at`. A library needs this and its own to be open.
+    schedule: str = "",
 }
 
 pub fn read_settings() -> Settings needs { sql.Db } fails { sql.Error } {
     let days = sql"SELECT value FROM settings WHERE name = 'trash_days'".scalar_opt<str>()? ?? "0"
-    Settings { trash_days: std.num.parse_i64(days) ?? 0, backups: std.num.parse_i64(get_setting("backups")?) ?? 7 }
+    Settings { trash_days: std.num.parse_i64(days) ?? 0, backups: std.num.parse_i64(get_setting("backups")?) ?? 7, schedule: get_setting("schedule")? }
 }
 
 pub fn write_settings(s: Settings) needs { sql.Db } fails { sql.Error } {
     put_setting("trash_days", "${s.trash_days}")?
     put_setting("backups", "${s.backups}")?
+    put_setting("schedule", s.schedule)?
 }
 
 const DAY_S: i64 = 86_400
@@ -31,11 +34,38 @@ pub fn open_at(schedule: str, local_s: i64) -> bool {
     schedule.byte((day * 24 + hour).to_u64()) == '1'
 }
 
-/// Libraries that are switched on and inside their schedule.
+/// Why a schedule cannot be saved, or nothing.
+pub fn check_schedule(s: str) -> str {
+    if s.is_empty() { return "" }
+    if s.len() != 168 || !s.replace("0", "").replace("1", "").is_empty() { return "the schedule must cover the 168 hours of a week" }
+    if !s.contains("1") { return "switch on at least one hour; to stop everything, use Pause or switch the library off" }
+    ""
+}
+
+/// How many seconds until the schedule opens; 0 when it is open.
+pub fn opens_in(schedule: str, local_s: i64) -> i64 {
+    if open_at(schedule, local_s) { return 0 }
+    let to_hour = 3600 - local_s % 3600
+    for i in 0..168 {
+        let wait = to_hour + i.to_i64() * 3600
+        if open_at(schedule, local_s + wait) { return wait }
+    }
+    0
+}
+
+/// When the server's working hours begin again, or 0 if it is within them.
+pub fn server_opens() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall()
+    let wait = opens_in(get_setting("schedule")?, now.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(now) ?? 0))
+    if wait == 0 { 0 } else { now.ns / 1_000_000_000 + wait }
+}
+
+/// Libraries that are switched on, while the server's hours and their own are both open.
 pub fn open_libraries() -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall()
     let local = now.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(now) ?? 0)
     let ids: Vec<i64> = []
+    if !open_at(get_setting("schedule")?, local) { return ids }
     for l in libraries()? { if l.enabled && open_at(l.schedule, local) { ids.push(l.id) } }
     ids
 }

@@ -103,6 +103,11 @@ test "a schedule opens the right hour of the week" {
     assert !open_at(only_monday_two, monday + 3600)
     assert !open_at(only_monday_two, monday + 86400)
     assert open_at("", monday)
+    assert opens_in(only_monday_two, monday) == 0 && opens_in("", monday) == 0
+    assert opens_in(only_monday_two, monday - 3600) == 1800
+    assert opens_in(only_monday_two, monday + 3600) == 7 * 86400 - 5400
+    assert check_schedule(only_monday_two).is_empty() && check_schedule("").is_empty()
+    for s in ["1", "0".repeat(168), "2".repeat(168)] { assert !check_schedule(s).is_empty() }
 }
 
 test "a closed library is not worked on, and settings are kept" {
@@ -111,15 +116,20 @@ test "a closed library is not worked on, and settings are kept" {
         let _ = offer(l, "/nowhere/a.mkv", 5, 5)?
         let closed = ""
         for _ in 0..168 { closed.push("0") }
-        l.schedule = closed
+        l.schedule = closed.clone()
         let _ = save_library(l)?
         assert claim()?.is_none()
         l.schedule = ""
         let _ = save_library(l)?
+        // The whole server's hours count as well.
+        put_setting("schedule", closed)?
+        assert claim()?.is_none()
+        put_setting("schedule", "")?
+        assert server_opens()? == 0
         assert claim()?.is_some()
         assert read_settings()?.trash_days == 0
-        write_settings(Settings { trash_days: 14 })?
-        assert read_settings()?.trash_days == 14
+        write_settings(Settings { trash_days: 14, schedule: "1".repeat(168) })?
+        assert read_settings()?.trash_days == 14 && read_settings()?.schedule.len() == 168
     }
 }
 

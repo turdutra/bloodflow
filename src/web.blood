@@ -2,7 +2,9 @@
 namespace bloodflow
 
 @derive(std.Json)
-struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paused: bool }
+struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paused: bool,
+    /// When the server's working hours begin again; 0 while it is within them.
+    opens: i64 }
 
 @derive(std.Json)
 struct Saved { id: i64 }
@@ -56,7 +58,8 @@ fn read_library(req: http.Request) -> Library needs { std.sys.Fs } fails { BadIn
     if !l.path.starts_with("/") || l.path == "/" { fail bad("the folder must be a full path, and not / itself") }
     if !exists(l.path) { fail bad("the folder ${l.path} does not exist on this server") }
     if l.settle_s < 0 || l.scan_s < 1 { fail bad("the times must be positive") }
-    if !l.schedule.is_empty() && l.schedule.len() != 168 { fail bad("the schedule must cover the 168 hours of a week") }
+    let wrong = check_schedule(l.schedule)
+    if !wrong.is_empty() { fail BadInput { message: wrong } }
     if !l.exclude.is_empty() {
         let _ = try { regex.Matcher.compile(l.exclude, regex.CompileOptions {})? } catch { _ => fail bad("the ignore pattern is not a valid regular expression") }
     }
@@ -136,7 +139,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
     match req.route_id() {
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
             .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'"),
-        1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused() }),
+        1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused(), opens: server_opens()? }),
         2 => http.Response.json(200, catalog()),
         // A flow can hold keys and scripts, so only an admin gets more than its name.
         3 => http.Response.json(200, if who.role >= ADMIN { flows()? } else { [FlowRow { id: x.id, name: x.name.clone(), doc: "{\"nodes\":[],\"edges\":[]}" } for x in flows()?] }),
@@ -188,6 +191,8 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             }
             if s.trash_days < 0 || s.trash_days > 36500 { fail bad("trash days must be between 0 and 36500") }
             if s.backups < 0 || s.backups > 1000 { fail bad("the copies to keep must be between 0 and 1000") }
+            let wrong = check_schedule(s.schedule)
+            if !wrong.is_empty() { fail BadInput { message: wrong } }
             write_settings(s)?
             done()
         },
