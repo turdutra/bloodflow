@@ -8,7 +8,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 
 ## What it does
 
-- **Flows** with about 125 steps for video, audio, images, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
+- **Flows** with about 155 steps for video, audio, images, comics, PDFs, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
 - **Careful replacing.** A new file is decoded from start to end and compared with the original before it takes its place. Originals go to a trash folder.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.

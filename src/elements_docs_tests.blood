@@ -1,0 +1,224 @@
+namespace bloodflow
+
+/// Answers like a web page, Nextcloud, AniList and TMDb, and takes mail on a second port.
+const DOCS_MOCK: str = r#"
+import http.server,json,sys,os,threading,socketserver
+out=sys.argv[1]
+def note(x): open(out+'/log','a').write(json.dumps(x)+'\n')
+made=set()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def go(self):
+        b=self.rfile.read(int(self.headers.get('content-length') or 0))
+        note([self.command,self.path,b.decode('utf-8','replace'),self.headers.get('authorization') or ''])
+        code,a,loc=200,b'{}',None
+        if self.command=='MKCOL':
+            code=405 if self.path in made else 201
+            made.add(self.path)
+        elif self.command=='PUT': code=201
+        elif self.path=='/page': a=b'<a href="/get/one%20file.bin?x=1#top">1</a><a href="mailto:x@y.z">m</a><a href="get/two.txt">2</a><img src="//127.0.0.1/p.png"><a href="get/two.txt">again</a>'
+        elif self.path.startswith('/get/'): a=b'z'*2000000
+        elif self.path=='/away': code,loc=302,'file:///etc/passwd'
+        elif self.path=='/movie/7/keywords': a=b'{"id":7,"keywords":[{"id":1,"name":"Space Opera"}]}'
+        elif self.path=='/ani': 
+            q=json.loads(b)['variables']['q']
+            code,a=(200,json.dumps({'data':{'Media':{'id':5,'title':{'romaji':'Kumo','english':None},'seasonYear':2019,'episodes':12,'genres':['Drama','Action']}}}).encode()) if q=='Kumo no Ito' else (404,b'{"data":{"Media":null}}')
+        elif self.path=='/missing': code=404
+        self.send_response(code)
+        if loc: self.send_header('location',loc)
+        self.send_header('content-length',str(len(a)));self.end_headers();self.wfile.write(a)
+    do_GET=do_POST=do_PUT=do_MKCOL=go
+class M(socketserver.StreamRequestHandler):
+    def handle(self):
+        say=lambda x:self.wfile.write((x+'\r\n').encode())
+        say('220 hi');data=False;text=''
+        for raw in self.rfile:
+            l=raw.decode('utf-8','replace').rstrip('\r\n')
+            if data:
+                if l=='.': data=False;note(['MAIL',text]);say('250 ok')
+                else: text+=l+'\n'
+                continue
+            note(['SMTP',l]);c=l[:4].upper()
+            if c=='DATA': data=True;say('354 go')
+            elif c=='QUIT': say('221 bye');return
+            else: say('250 ok')
+s=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)
+m=socketserver.ThreadingTCPServer(('127.0.0.1',0),M)
+threading.Thread(target=m.serve_forever,daemon=True).start()
+open(out+'/port.tmp','w').write(str(s.server_port)+' '+str(m.server_address[1]))
+os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+/// Two page images, numbered so that sorting matters, and a text file.
+fn make_pages(t: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Process } fails { StepError, std.sys.IoError } {
+    put(t, ["comic/ch1/notes.txt"])?
+    for x in ["p01", "p02"] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=120x160", "-frames:v", "1", t.join("comic/ch1/$x.jpg")?], 30)? }
+}
+
+test "comics become CBZ, keep their pages and carry their info" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        make_pages(t)?
+        let seven = t.join("Saga 01.cb7")?
+        let _ = capture("bsdtar", ["-c", "--format", "7zip", "-f", seven.clone(), "-C", t.join("comic")?, "ch1"], 30)?
+        let r = Run.new(seven.clone(), t.path(), t.join("run")?, t.join("trash")?)
+        assert step("comic.to_cbz", [], mut r)? == 1
+        assert extension(r.working) == "cbz"
+        assert step("comic.to_cbz", [], mut r)? == 2
+        assert step("comic.info", [("series", "Rock & <Roll>"), ("number", "3")], mut r)? == 1
+        assert step("comic.info", [("series", "Rock & <Roll>"), ("number", "4")], mut r)? == 1
+        let names = capture("python3", ["-I", "-c", "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);print(sorted(z.namelist()),z.read('ComicInfo.xml').decode())", r.working.clone()], 30)?
+        assert names.contains("['ComicInfo.xml', 'ch1/p01.jpg', 'ch1/p02.jpg']")
+        assert names.contains("<Series>Rock &amp; &lt;Roll&gt;</Series>") && names.contains("<Number>4</Number>")
+        assert step("comic.extract", [("to", t.join("pages")?)], mut r)? == 1
+        assert exists(t.join("pages/ch1/p02.jpg")?)
+        assert refuses("comic.extract", [("to", t.join("pages")?)], mut r)
+        assert exists(seven)
+        r.working = t.join("comic")?
+        assert step("comic.to_cbz", [], mut r)? == 1
+        r.working = t.join("comic/ch1/notes.txt")?
+        assert refuses("comic.to_cbz", [], mut r)
+        assert refuses("comic.info", [], mut r)
+    }
+}
+
+test "archives cannot place files outside their folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        make_pages(t)?
+        put(t, ["src/.hidden", "src/a.txt"])?
+        let r = Run.new(t.join("src")?, t.path(), t.join("run")?, t.join("trash")?)
+        let good = t.join("good.7z")?
+        let _ = capture("bsdtar", ["-c", "--format", "7zip", "-f", good.clone(), "-C", t.join("src")?, "."], 30)?
+        r.working = good
+        assert step("file.unpack", [("to", t.join("out")?)], mut r)? == 1
+        assert exists(t.join("out/.hidden")?) && exists(t.join("out/a.txt")?)
+        assert refuses("file.unpack", [("to", t.join("out")?)], mut r)
+        // One archive climbs out with .., the other through a link.
+        let bad = t.join("bad.cbr")?
+        let _ = capture("python3", ["-I", "-c", "import sys,tarfile\nz=tarfile.open(sys.argv[1],'w')\nz.add(sys.argv[2],'../../escaped.jpg')\nz.close()\nz=tarfile.open(sys.argv[3],'w')\ni=tarfile.TarInfo('in');i.type=tarfile.SYMTYPE;i.linkname=sys.argv[4];z.addfile(i)\nz.add(sys.argv[2],'in/escaped.jpg')\nz.close()", bad.clone(), t.join("comic/ch1/p01.jpg")?, t.join("link.cbr")?, t.path()], 30)?
+        for x in [bad, t.join("link.cbr")?] {
+            r.working = x.clone()
+            assert refuses("comic.to_cbz", [], mut r)
+            assert refuses("file.unpack", [("to", t.join("out2")?)], mut r)
+        }
+        assert capture("find", [t.path(), "-name", "*escaped*"], 30)?.trim() == ""
+        r.working = t.join("src/a.txt")?
+        assert step("file.zip", [("format", "7z")], mut r)? == 1
+        assert capture("bsdtar", ["-tf", r.working.clone()], 30)?.trim() == "./a.txt"
+    }
+}
+
+test "a folder of recordings becomes one audiobook with chapters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["book/cover.txt", "run/x"])?
+        for x in [("1 it's = one", "3"), ("2 two", "2")] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=${x.1}", t.join("book/${x.0}.mp3")?], 30)? }
+        let r = Run.new(t.join("book")?, t.path(), t.join("run")?, t.join("trash")?)
+        assert step("audio.book", [("title", "A; #1 = \\ book"), ("author", "Someone")], mut r)? == 1
+        let p = probe(r.working)?
+        assert p.chapters.len() == 2
+        assert p.seconds() > 4.8 && p.seconds() < 5.3
+        let text = capture("ffprobe", ["-v", "error", "-show_chapters", "-show_format", r.working.clone()], 30)?
+        assert text.contains("TAG:title=1 it's = one") && text.contains("TAG:title=2 two")
+        assert text.contains("TAG:title=A; #1 = \\ book") && text.contains("TAG:artist=Someone")
+    }
+}
+
+test "PDF text, image borders and photo dates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let pdf = t.join("a.pdf")?
+        std.sys.write_text(pdf, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length 46>>stream\nBT /F1 24 Tf 20 100 Td (Invoice 2026-77) Tj ET\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>\n")?
+        let r = Run.new(pdf.clone(), t.path(), t.join("run")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(t.join("run")?)?
+        assert step("pdf.contains", [("pattern", "Invoice [0-9]{4}")], mut r)? == 1
+        assert step("pdf.contains", [("pattern", "Receipt")], mut r)? == 2
+        assert step("comic.to_cbz", [("dpi", "72")], mut r)? == 1
+        r.working = pdf
+        assert step("pdf.to_text", [], mut r)? == 1
+        assert std.sys.Fs.read_text(r.working)?.contains("Invoice 2026-77")
+
+        let photo = t.join("p.jpg")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=0x406080:size=200x100", "-vf", "pad=300:200:50:50:white", "-frames:v", "1", photo.clone()], 30)?
+        r.working = photo.clone()
+        assert step("image.read_date", [], mut r)? == 2
+        assert step("image.set_date", [("date", "2020-05-01")], mut r)? == 1
+        assert r.working != photo
+        assert step("image.read_date", [], mut r)? == 1
+        assert (r.lookup("photo.Date") ?? "") == "2020-05-01 12:00:00" && (r.lookup("photo.Month") ?? "") == "05"
+        assert refuses("image.set_date", [("date", "yesterday")], mut r)
+        assert step("image.autocrop", [], mut r)? == 1
+        let s = picture(probe(r.working)?)?
+        assert s.width >= 196 && s.width <= 206 && s.height >= 96 && s.height <= 106
+        assert step("image.autocrop", [], mut r)? == 2
+    }
+}
+
+test "mail, downloads, page links, Nextcloud and look-ups against stand-ins" {
+    assert mail_date(1798056000) == "Wed, 23 Dec 2026 20:00:00 +0000"
+    let long = mail_text("a@b.c", ["d@e.f"], "Héllo\r\nBcc: x@y.z ${"é".repeat(60)}", "hi", "now")
+    assert !long.contains("Bcc")
+    for l in long.lines() { assert l.len() <= 78 }
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", DOCS_MOCK, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 120 * SECOND_NS)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let tries: u64 = 0
+        while !exists(t.join("port")?) && tries < 100 {
+            std.tasks.sleep(std.time.millis(50))?
+            tries += 1
+        }
+        let ports = std.sys.Fs.read_text(t.join("port")?)?.split(" ")
+        let at = "http://127.0.0.1:${ports[0]}"
+        let mail = "smtp://127.0.0.1:${ports[1]}"
+        put(t, ["lib/Kumo no Ito - 01.mkv", "run/x"])?
+        let film = t.join("lib/Kumo no Ito - 01.mkv")?
+        let r = Run.new(film.clone(), t.join("lib")?, t.join("run")?, t.join("trash")?)
+
+        assert step("notify.email", [("url", mail.clone()), ("from", "bf@home.lan"), ("to", "a@home.lan, b@home.lan"), ("message", "done")], mut r)? == 1
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert log.contains("RCPT TO:<a@home.lan>") && log.contains("RCPT TO:<b@home.lan>") && log.contains("ZG9uZQ==")
+        // This server offers no encryption, so the password must not be sent.
+        assert refuses("notify.email", [("url", mail.clone()), ("from", "bf@home.lan"), ("to", "a@home.lan"), ("user", "me"), ("password", "hunter2")], mut r)
+        assert !std.sys.Fs.read_text(t.join("log")?)?.contains("AUTH")
+        assert refuses("notify.email", [("url", mail.clone()), ("from", "bf@home.lan"), ("to", "a@home.lan>\r\nDATA")], mut r)
+
+        assert step("web.links", [("url", "$at/page")], mut r)? == 1
+        assert (r.lookup("links") ?? "") == "$at/get/one%20file.bin?x=1\n$at/get/two.txt"
+        assert step("web.links", [("url", "$at/page"), ("what", "images"), ("pattern", "gif$$")], mut r)? == 2
+
+        assert step("web.download", [("url", "$at/get/one%20file.bin?x=1")], mut r)? == 1
+        assert file_name(r.working) == "one file.bin" && size_of(r.working)? == 2000000
+        for x in [("$at/missing", ""), ("$at/away", ""), ("file:///etc/passwd", ""), ("$at/get/a", "../a")] { assert refuses("web.download", [("url", x.0.clone()), ("name", x.1.clone())], mut r) }
+        assert refuses("web.download", [("url", "$at/get/big"), ("max_mb", "1")], mut r)
+
+        r.working = film
+        for _ in 0..2 { assert step("web.nextcloud", [("url", "$at/"), ("user", "me"), ("password", "pw"), ("to", "Films/New ones")], mut r)? == 1 }
+        assert std.sys.Fs.read_text(t.join("log")?)?.contains("/remote.php/dav/files/me/Films/New%20ones/Kumo%20no%20Ito%20-%2001.mkv")
+        // The file with the password is gone as soon as curl is done.
+        assert !exists(t.join("run/web/request")?)
+        assert refuses("web.nextcloud", [("url", at.clone()), ("user", "me"), ("to", "../other")], mut r)
+
+        assert step("meta.anime", [("url", "$at/ani")], mut r)? == 1
+        assert (r.lookup("show.Title") ?? "") == "Kumo" && (r.lookup("genres") ?? "") == "Drama,Action"
+        assert anime_title("[Group] Kumo no Ito - 01v2 [1080p][ABCD1234]") == "Kumo no Ito"
+        assert anime_title("Kumo no Ito S02E03 1080p") == "Kumo no Ito"
+        assert anime_title("進撃の巨人 - 05") == "進撃の巨人"
+        assert anime_title("Area 88") == "Area 88"
+        r.vars.insert("movie.TmdbId", "7")
+        assert step("meta.keyword", [("url", at.clone()), ("list", "heist, space opera")], mut r)? == 1
+        assert step("meta.keyword", [("url", at.clone()), ("list", "heist")], mut r)? == 2
+        assert step("arr.sonarr_import", [("url", at.clone()), ("token", "k"), ("path", "/tv/in")], mut r)? == 1
+        assert std.sys.Fs.read_text(t.join("log")?)?.contains("DownloadedEpisodesScan")
+    }
+}

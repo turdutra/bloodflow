@@ -25,7 +25,7 @@ pub fn file_steps() -> Vec<Element> {
         el("file.delete_empty", "Files", "Delete original's folder if empty", ["Deleted", "Not empty"], []),
         el("file.touch", "Files", "Set modified time to now", next, []),
         el("file.library_copy", "Files", "Copy keeping library folders", next, [f("to", "Destination folder", "text", "")]),
-        el("file.zip", "Files", "Zip working file", next, []),
+        el("file.zip", "Files", "Pack working file", next, [pick("format", "Format", "zip", ["zip", "7z"])]),
         el("file.unpack", "Files", "Unpack archive", next, [f("to", "Destination folder", "text", "")]),
         el("tool.checksum", "Tools", "Checksum", next, [pick("kind", "Kind", "sha256", ["md5", "sha1", "sha256", "sha512"])]),
         el("tool.log_vars", "Tools", "Write all variables to log", next, []),
@@ -144,6 +144,12 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             1
         },
         "file.zip" => {
+            if n.opt("format", "zip") == "7z" {
+                let packed = r.scratch("7z")
+                let _ = tool("bsdtar", "libarchive-tools", ["-c", "--format", "7zip", "-f", packed.clone(), "-C", parent_dir(r.working), "--", "./${file_name(r.working)}"], 86400)?
+                r.working = packed
+                return .Some(1)
+            }
             let made = r.scratch("zip")
             let _ = capture("python3", ["-I", "-c", ZIP_ONE, r.working.clone(), made.clone()], 86400)?
             r.working = made
@@ -151,6 +157,14 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "file.unpack" => {
             let to = full_path(r.expand(n.opt("to", "")))?
+            if list_has("7z,rar,cbr,cb7,iso", extension(r.working)) {
+                let folder = unpack_scratch(r.working, mut r)?
+                // Everything counts here, hidden files too.
+                let found = entry_files(parent_dir(folder), file_name(folder))?
+                for x in found { if exists(std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone())) { fail step_error("${x.name} already exists in $to") } }
+                for x in found { copy_marked(std.path.join(parent_dir(folder), x.name), std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone()), r.mark, "", "")? }
+                return .Some(1)
+            }
             let _ = capture("python3", ["-I", "-c", UNPACK, r.working.clone(), to], 86400)?
             1
         },

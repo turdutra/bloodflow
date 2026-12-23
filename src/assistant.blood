@@ -72,7 +72,7 @@ const KEPT: str = "(kept private)"
 
 /// Settings that may hold a key: they stay here and come back unchanged.
 fn is_private(kind: str, field: Field) -> bool {
-    field.input == "password" || list_has("headers,code,body", field.key) || (field.key == "url" && (kind.starts_with("notify.") || kind.starts_with("web.")))
+    field.input == "password" || list_has("headers,code,body", field.key) || (field.key == "url" && (kind.starts_with("notify.") || kind.starts_with("web."))) || (kind == "notify.email" && list_has("user,from,to", field.key)) || (kind == "web.nextcloud" && field.key == "user")
 }
 
 /// A copy of a flow that is safe to send away.

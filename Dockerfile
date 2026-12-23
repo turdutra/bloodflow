@@ -18,8 +18,8 @@ RUN if [ -n "$BLOOD_CPU" ]; then export BLOOD_CPU; else unset BLOOD_CPU; fi; blo
 
 FROM debian:trixie-slim
 # ffmpeg does the work; curl talks to other services; python3 hashes passwords, handles archives
-# and runs Python scripts; tini passes signals on and clears up finished programs; tzdata is for schedules.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini && rm -rf /var/lib/apt/lists/*
+# and runs Python scripts; libarchive, poppler and exiftool are for comics, PDFs and photos; tini passes signals on and clears up finished programs; tzdata is for schedules.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini libarchive-tools poppler-utils libimage-exiftool-perl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /bloodflow /usr/local/bin/bloodflow
 # 568 is the "apps" user on TrueNAS. Override it with `user:` to match who owns your media.
 RUN mkdir /data && chown 568:568 /data
