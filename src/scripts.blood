@@ -1,0 +1,82 @@
+/// Scripts kept in one place and used by any flow.
+namespace bloodflow
+
+@derive(sql.Row, std.Json)
+pub struct ScriptRow { id: i64 = 0, name: str, language: str = "sh", code: str }
+
+@derive(sql.Row) struct ScriptId { id: i64 }
+
+pub fn scripts() -> Vec<ScriptRow> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, language, code FROM scripts ORDER BY name".query_as<ScriptRow>()? }
+
+/// Why a script cannot be kept, or nothing.
+pub fn check_script(s: ScriptRow) -> str {
+    if s.name.trim().is_empty() || s.name.len() > 200 { return "give the script a name" }
+    if !list_has("sh,bash,python3,node", s.language) { return "unknown language ${s.language}" }
+    ""
+}
+
+/// Saves a script. The text says what is wrong, if anything.
+pub fn save_script(s: ScriptRow) -> str needs { sql.Db } fails { sql.Error } {
+    let wrong = check_script(s)
+    if !wrong.is_empty() { return wrong }
+    let name = s.name.trim()
+    let old = sql"SELECT name FROM scripts WHERE id = ${s.id}".scalar_opt<str>()? ?? ""
+    if sql"SELECT 1 FROM scripts WHERE name = $name AND id <> ${s.id}".scalar_opt<i64>()?.is_some() { return "that name is taken" }
+    if s.id == 0 { let _ = sql"INSERT INTO scripts(name, language, code) VALUES($name, ${s.language}, ${s.code})".exec()? }
+    else {
+        let used = script_users(old)?
+        if old != name && !used.is_empty() { return "it cannot be renamed while these flows use it: $used" }
+        let _ = sql"UPDATE scripts SET name = $name, language = ${s.language}, code = ${s.code} WHERE id = ${s.id}".exec()?
+    }
+    ""
+}
+
+/// The flows with a step that runs this script.
+fn script_users(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for row in flows()? {
+        let f: Option<Flow> = try { .Some(std.json.decode<Flow>(row.doc)?) } catch { _ => .None }
+        if f is .Some(x) { if x.nodes.any({ n => n.kind == "tool.shared_script" && n.opt("script", "") == name }) { out.push(row.name.clone()) } }
+    }
+    std.text.join(out, ", ")
+}
+
+pub fn delete_script(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let used = script_users(sql"SELECT name FROM scripts WHERE id = $id".scalar_opt<str>()? ?? "")?
+    if !used.is_empty() { return "these flows still use it: $used" }
+    let _ = sql"DELETE FROM scripts WHERE id = $id".exec()?
+    ""
+}
+
+/// Puts the code into the steps that ask for it, just before a flow runs, so a node needs nothing else.
+pub fn with_scripts(doc: str) -> str needs { sql.Db } fails { sql.Error } {
+    if !doc.contains("tool.shared_script") { return doc.clone() }
+    let f = try { std.json.decode<Flow>(doc)? } catch { _ => return doc.clone() }
+    let all = scripts()?
+    for n in mut f.nodes {
+        if n.kind != "tool.shared_script" { continue }
+        let want = n.config.get_cloned("script") ?? ""
+        for s in all {
+            if s.name == want {
+                n.config.insert("language", s.language.clone())
+                n.config.insert("code", s.code.clone())
+            }
+        }
+    }
+    std.json.encode(f)
+}
+
+pub fn flow_to_run(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { if flow_doc(id)? is .Some(doc) { .Some(with_scripts(doc)?) } else { .None } }
+
+/// `NAME = text` per line, for the script's environment.
+fn script_values(text: str, r: Run) -> Vec<str> fails { StepError } {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let at = line.find("=") ?? 0
+        let name = line[0..at].clone().trim()
+        if !matches_text("^[A-Za-z_][A-Za-z0-9_]*$$", name)? { fail step_error("'$line' should look like: NAME = text") }
+        out.push("$name=${r.expand(line[at + 1..line.len()].clone().trim())}")
+    }
+    out
+}

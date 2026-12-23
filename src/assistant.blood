@@ -223,7 +223,7 @@ pub fn careful_steps(f: Flow) -> Vec<str> {
     let out: Vec<str> = []
     for n in f.nodes {
         let what = match n.kind {
-            "tool.script" | "tool.command" => "runs a program on your server",
+            "tool.script" | "tool.command" | "tool.shared_script" => "runs a program on your server",
             "file.replace" => "replaces the original; the old file goes to the trash",
             "file.delete_original" => "moves the original to the trash",
             "file.delete_empty" => "deletes a folder if it is empty",

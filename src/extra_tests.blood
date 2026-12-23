@@ -1,0 +1,209 @@
+namespace bloodflow
+
+test "a shared script runs in a flow, gets its values, and cannot vanish while in use" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/a b.txt"])?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let shared = node("s", "tool.shared_script", [("script", "greet"), ("values", "WHO = {file.Name}\n\nWHERE=$${x}; echo no")])
+        let l = set_up(t.join("lib")?, chain([node("a", "input.file", []), shared, node("w", "file.write_text", [("path", t.join("out.txt")?), ("text", "{said}")])]))?
+        let _ = scan(l, f)?
+        let .Some(first) = claim()? else { return }
+        process(first, f)?
+        assert files("failed")?[0].reason.contains("no shared script called 'greet'")
+
+        assert save_script(ScriptRow { name: " greet ", code: "echo \"var:said=$$WHO/$$WHERE\"" })? == ""
+        assert save_script(ScriptRow { name: "greet", code: "" })? == "that name is taken"
+        assert save_script(ScriptRow { name: "x", language: "perl", code: "" })? == "unknown language perl"
+        let _ = set_queued(first.id)?
+        let .Some(again) = claim()? else { return }
+        process(again, f)?
+        assert files("done")?.len() == 1
+        assert std.sys.Fs.read_text(t.join("out.txt")?)? == "a b.txt/$${x}; echo no"
+
+        let row = scripts()?[0]
+        assert delete_script(row.id)?.contains("f")
+        assert !save_script(ScriptRow { name: "other", ..row.clone() })?.is_empty()
+        assert save_script(ScriptRow { code: "echo hi", ..row.clone() })? == ""
+        delete_library(l.id)?
+        delete_flow(l.flow_id)?
+        assert delete_script(row.id)? == ""
+        assert scripts()?.is_empty()
+    }
+}
+
+test "a backup brings everything back, switched off, and twice changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let text = provide { sql.sqlite.Memory } {
+            let _ = set_up(t.path(), hevc_flow())?
+            let _ = save_script(ScriptRow { name: "s", code: "true" })?
+            let _ = save_task(TaskRow { name: "hook", trigger: "webhook", code: "true" }, "0123456789abcdef0123456789abcdef")?
+            put_setting("torrents", std.json.encode(TorrentSettings { enabled: true, auto_link: true, remove: true, password: "pw", minutes: 9 }))?
+            write_settings(Settings { trash_days: 30 })?
+            std.json.encode(make_backup()?)
+        }
+        let b = std.json.decode<Backup>(text)?
+        assert check_backup(b) == ""
+        assert !check_backup(Backup { app: "x", ..b.clone() }).is_empty()
+        assert !check_backup(Backup { flows: [], ..b.clone() }).is_empty()
+        assert !check_backup(Backup { flows: [NamedFlow { name: "f", doc: "{\"nodes\":[],\"edges\":[]}" }], ..b.clone() }).is_empty()
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            // Another flow first, so the ids differ.
+            let _ = save_flow(FlowRow { name: "mine", doc: std.json.encode(hevc_flow()) })?
+            for _ in 0..2 { assert restore(b)?.contains("1 flows, 1 scripts, 1 libraries and 1 tasks") }
+            assert flows()?.len() == 2 && libraries()?.len() == 1 && tasks()?.len() == 1 && scripts()?.len() == 1
+            let l = libraries()?[0]
+            assert !l.enabled && (flow_doc(l.flow_id)? ?? "") == b.flows[0].doc && flows()?.any({ x => x.id == l.flow_id && x.name == "f" })
+            assert !tasks()?[0].enabled && tasks()?[0].token == "0123456789abcdef0123456789abcdef"
+            let s = torrent_settings()?
+            assert !s.enabled && !s.auto_link && !s.remove && s.password == "pw" && s.minutes == 9
+            assert read_settings()?.trash_days == 30
+            // What is already here keeps running.
+            let _ = save_library(Library { enabled: true, ..l.clone() })?
+            let _ = restore(b)?
+            assert libraries()?[0].enabled
+        }
+    }
+}
+
+test "a restore that breaks half way changes nothing" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        let b = Backup { app: "bloodflow", version: 1, made: 0, flows: [NamedFlow { name: "f", doc: std.json.encode(hevc_flow()) }], scripts: [ScriptRow { name: "s", code: "" }] }
+        let _ = sql"DROP TABLE scripts".exec()?
+        let broke = try {
+            let _ = restore(b)?
+            false
+        } catch { _ => true }
+        assert broke && flows()?.is_empty()
+    }
+}
+
+test "the database is copied once a day and old copies go" {
+    assert is_copy("bloodflow-2026-12-23.db") && !is_copy("bloodflow-2026-12-23.db.part") && !is_copy("bloodflow-2026x12-23.db") && !is_copy("bloodflow.db")
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{}) } {
+            let _ = sql.migrate(migrations())?
+            let _ = save_flow(FlowRow { name: "kept", doc: std.json.encode(hevc_flow()) })?
+            assert daily_copy(f, 0)? == ""
+            put(t, ["data/backups/bloodflow-2001-01-01.db", "data/backups/bloodflow-2001-01-02.db", "data/backups/mine.db"])?
+            let made = daily_copy(f, 2)?
+            assert is_copy(file_name(made)) && daily_copy(f, 2)? == ""
+            assert !exists(t.join("data/backups/bloodflow-2001-01-01.db")?) && exists(t.join("data/backups/bloodflow-2001-01-02.db")?) && exists(t.join("data/backups/mine.db")?)
+            provide { sql.sqlite.Open(made, .{}) } { assert flows()?[0].name == "kept" }
+        }
+    }
+}
+
+test "encoders wait their turn" {
+    assert encoder_kind(["-c:v", "hevc_nvenc"]) == "gpu" && encoder_kind(["-c:v", "libx265"]) == "cpu" && encoder_kind(["-c", "copy"]) == ""
+    provide { LiveJobs } {
+        for _ in 0..5 { assert Jobs.enter("cpu") }
+        for _ in 0..5 { Jobs.leave("cpu") }
+        Jobs.limit("gpu", 2)
+        assert Jobs.enter("gpu") && Jobs.enter("gpu") && !Jobs.enter("gpu")
+        assert Jobs.enter("cpu")
+        Jobs.leave("gpu")
+        assert Jobs.enter("gpu") && !Jobs.enter("gpu")
+    }
+}
+
+test "credits and chapters are worked out" {
+    let log = "[blackdetect @ 0x1] black_start:10 black_end:30 black_duration:20\n[blackdetect @ 0x1] black_start:50.5 black_end:99.5 black_duration:49\n"
+    assert credits_start(log, 100.0, 30.0) == .Some(50.5)
+    assert credits_start(log, 100.0, 60.0).is_none()
+    // Something bright comes after them.
+    assert credits_start(log, 120.0, 30.0).is_none()
+    assert chapter_marks([("Credits", 1300.0, 1380.0), ("Intro", 60.0, 90.0), ("Recap", 0.0, 60.5)], 1400.0) == [("Recap", 0.0), ("Intro", 60.5), ("Main part", 90.0), ("Credits", 1300.0), ("Main part", 1380.0)]
+    assert chapter_marks([("Intro", 30.0, 60.0)], 60.0) == [("Start", 0.0), ("Intro", 30.0)]
+    assert chapter_marks([("Intro", 0.0, 0.0), ("Credits", 5000.0, 5100.0)], 60.0).is_empty()
+}
+
+/// Plays IntroDB and MusicBrainz.
+const EXTRA_MOCK: str = r#"
+import http.server,json,sys,os,urllib.parse as u
+out=sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        p=u.urlparse(self.path); q=dict(u.parse_qsl(p.query)); code,d=404,{}
+        if p.path=='/segments' and q=={'imdb_id':'tt1','season':'1','episode':'2'}: code,d=200,{'imdb_id':'tt1','is_movie':False,'intro':{'start_sec':4.0,'end_sec':8.0,'confidence':0.9},'recap':None,'outro':{'start_sec':15.0,'end_sec':None},'post_credits':None,'no_recap':True}
+        elif p.path=='/recording' and 'BloodFlow' in self.headers.get('user-agent',''):
+            code,d=200,{'count':1,'recordings':[{'id':'mb1','score':100,'title':'Song "X"','length':1,'artist-credit':[{'name':'A','joinphrase':' & ','artist':{}},{'name':'B'}],'releases':[{'id':'r','title':'Album','date':'1999-02'}]}] if q['query']=='recording:"Song  X " AND artist:"A"' else []}
+        b=json.dumps(d).encode();self.send_response(code);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
+s=http.server.HTTPServer(('127.0.0.1',0),H)
+open(out+'/port.tmp','w').write(str(s.server_port));os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+test "credits are cut, chapters come from IntroDB, and music is found" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", EXTRA_MOCK, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 120 * SECOND_NS)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let at = "http://127.0.0.1:${fake_port(t)?}"
+        put(t, ["run/x"])?
+        // Twenty seconds of picture, then twelve of small white text on black.
+        let film = t.join("Show S01E02.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12:duration=20", "-f", "lavfi", "-i", "color=c=black:size=320x240:rate=12:duration=12,drawbox=x=100:y=mod(t*20\\,200):w=120:h=20:color=white:t=fill", "-f", "lavfi", "-i", "sine=duration=32", "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]", "-map", "2:a", "-c:v", "libx264", "-preset", "ultrafast", "-g", "12", film.clone()], 60)?
+        let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+        assert refuses("ff.intro_chapters", [("url", at.clone())], mut r)
+        let _ = step("ff.start", [], mut r)?
+        assert refuses("ff.intro_chapters", [("url", at.clone())], mut r)
+        r.vars.insert("show.ImdbId", "tt1")
+        r.vars.insert("episode.Season", "1")
+        r.vars.insert("episode.Number", "2")
+        let _ = step("ff.trim_credits", [("minutes", "15"), ("seconds", "10")], mut r)?
+        assert step("ff.run", [], mut r)? == 1
+        assert probe(r.working)?.seconds() > 19.0 && probe(r.working)?.seconds() < 21.5
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.intro_chapters", [("url", at.clone())], mut r)?
+        assert step("ff.run", [], mut r)? == 1
+        assert probe(r.working)?.chapters.len() == 4
+        // Nothing more to cut.
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.trim_credits", [("seconds", "10")], mut r)?
+        assert step("ff.run", [], mut r)? == 2
+
+        let song = t.join("07 - A - Song.mp3")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-metadata", "artist=A", "-metadata", "title=Song \"X\"", song.clone()], 30)?
+        r.working = song.clone()
+        assert step("meta.music", [("url", at.clone())], mut r)? == 1
+        assert (r.lookup("music.Artist") ?? "") == "A & B" && (r.lookup("music.Album") ?? "") == "Album" && (r.lookup("music.Year") ?? "") == "1999"
+        let bare = Run.new(t.join("07 - B - Other.mp3")?, t.path(), t.join("run")?, t.join("trash")?)
+        let _ = capture("ffmpeg", ["-v", "error", "-i", song, "-map_metadata", "-1", "-c", "copy", bare.working.clone()], 30)?
+        assert step("meta.music", [("url", at)], mut bare)? == 2
+    }
+}
+
+test "seek previews have the layout the players read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("Film (2020).mkv")?
+        make_clip(film, 25)?
+        let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+        assert step("video.trickplay", [("every", "0.2"), ("folder", t.path())], mut r)? == 1
+        let sheet = t.join("Film (2020).trickplay/320 - 10x10/0.jpg")?
+        assert exists(sheet)
+        let s = picture(probe(sheet)?)?
+        assert s.width == 3200 && s.height == 2400
+        assert step("video.trickplay", [("folder", t.path())], mut r)? == 1
+        assert step("video.bif", [("every", "5")], mut r)? == 1
+        let out = capture("python3", ["-I", "-c", "import sys,struct\nb=open(sys.argv[1],'rb').read()\nv,n,ms=struct.unpack('<III',b[8:20])\nix=[struct.unpack('<II',b[64+8*i:72+8*i]) for i in range(n+1)]\nok=b[:8]==bytes([0x89,0x42,0x49,0x46,0x0d,0x0a,0x1a,0x0a]) and ix[-1]==(0xffffffff,len(b)) and all(b[a[1]:a[1]+2]==b'\\xff\\xd8' and a[0]==i for i,a in enumerate(ix[:-1]))\nprint(ok,v,n,ms)", t.join("Film (2020)-320-5.bif")?], 30)?.trim()
+        assert out == "True 0 5 5000" || out == "True 0 6 5000"
+    }
+}

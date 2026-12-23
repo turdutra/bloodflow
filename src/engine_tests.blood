@@ -6,6 +6,8 @@ layer CancelledMonitor: Monitor {
     fn log(line: str) { let _ = line.len() }
     fn progress(percent: f64) { let _ = percent }
     fn cancelled() -> bool { true }
+    fn enter(kind: str) -> bool { !kind.is_empty() }
+    fn leave(kind: str) { let _ = kind.len() }
 }
 
 fn make_clip(path: str, seconds: u64) needs { std.sys.Process } fails { StepError } {

@@ -187,6 +187,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
                 BadInput { message } => fail BadInput { message },
             }
             if s.trash_days < 0 || s.trash_days > 36500 { fail bad("trash days must be between 0 and 36500") }
+            if s.backups < 0 || s.backups > 1000 { fail bad("the copies to keep must be between 0 and 1000") }
             write_settings(s)?
             done()
         },
@@ -328,6 +329,34 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let a = Jobs.assist_answer()
             http.Response.text(200, if a.is_empty() { "null" } else { a }).with_content_type("application/json")
         },
+        56 => http.Response.json(200, scripts()?),
+        57 => {
+            let s = try { std.json.decode<ScriptRow>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the script could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            let why = save_script(s)?
+            if !why.is_empty() { fail BadInput { message: why } }
+            done()
+        },
+        58 => {
+            let why = delete_script(id_of(req)?)?
+            if !why.is_empty() { fail BadInput { message: why } }
+            done()
+        },
+        59 => {
+            note(who.name, action_name(59), "")?
+            http.Response.json(200, make_backup()?).with_header("cache-control", "no-store")
+        },
+        RESTORE_ROUTE => {
+            let b = try { std.json.decode<Backup>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("this is not a BloodFlow backup"),
+                BadInput { message } => fail BadInput { message },
+            }
+            let why = check_backup(b)
+            if !why.is_empty() { fail BadInput { message: why } }
+            http.Response.text(200, restore(b)?)
+        },
         HOOK_ROUTE => {
             let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
             let body = body_text(req)?
@@ -350,6 +379,7 @@ fn allowed(req: http.Request, password: str) -> bool {
 
 const HOOK_ROUTE: u32 = 24
 const LOGIN_ROUTE: u32 = 40
+const RESTORE_ROUTE: u32 = 63
 /// Routes for nodes, which show a token instead of logging in.
 const CLAIM_ROUTE: u32 = 60
 const BEAT_ROUTE: u32 = 61
@@ -480,6 +510,11 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/assistant/settings", 53),
         (.Post, "/api/assistant", 54),
         (.Get, "/api/assistant", 55),
+        (.Get, "/api/scripts", 56),
+        (.Post, "/api/scripts", 57),
+        (.Post, "/api/scripts/{id}/delete", 58),
+        (.Get, "/api/backup", 59),
+        (.Post, "/api/backup", RESTORE_ROUTE),
         (.Post, "/node/claim", CLAIM_ROUTE),
         (.Post, "/node/beat", BEAT_ROUTE),
         (.Post, "/node/finish", FINISH_ROUTE),
@@ -488,7 +523,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
 
 pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for r in route_list() { b.add(r.0, r.1, r.2)? }
+        for r in route_list() { b.add(r.0, r.1, r.2, http.RoutePolicy { max_body: if r.2 == RESTORE_ROUTE || r.2 == BEAT_ROUTE || r.2 == FINISH_ROUTE { .Some(16_777_216) } else { .None } })? }
     }
 
     fn handle(mut req: http.Request) -> http.Response {

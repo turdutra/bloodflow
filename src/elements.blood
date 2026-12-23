@@ -45,6 +45,7 @@ pub fn catalog() -> Vec<Element> {
     for e in move media_steps() { all.push(e) }
     for e in move loop_steps() { all.push(e) }
     for e in move docs_steps() { all.push(e) }
+    for e in move extra_steps() { all.push(e) }
     for e in move meta_steps() { all.push(e) }
     all
 }
@@ -55,7 +56,7 @@ fn core_steps() -> Vec<Element> {
     [
         el("input.file", "Input", "Input file", next, []),
         el("input.video", "Input", "Video file", next, []),
-        el("flow.goto", "Logic", "Go to flow", [], [f("flow", "Flow name", "text", "")]),
+        el("flow.goto", "Logic", "Go to flow", [], [f("flow", "Flow", "flow", "")]),
         el("flow.run", "Logic", "Run flow, then continue", next, [f("flow", "Flow name", "text", "")]),
         el("logic.node", "Logic", "Running on node", yes_no, [f("list", "Node names, separated by commas (server is this machine)", "text", "server")]),
         el("logic.complete", "Logic", "Complete flow", [], []),
@@ -185,7 +186,8 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             else if media_step(n, mut r)? is .Some(out) { out }
             else if meta_step(n, mut r)? is .Some(out) { out }
             else if loop_step(n, mut r)? is .Some(out) { out }
-            else if docs_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
+            else if docs_step(n, mut r)? is .Some(out) { out }
+            else if extra_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
         },
     }
 }

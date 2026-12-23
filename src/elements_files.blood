@@ -231,6 +231,7 @@ fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
     let language = n.opt("language", "sh")
     let path = r.scratch("script")
     let env: Vec<str> = ["BF_FILE=${r.working}", "BF_ORIGINAL=${r.original}", "BF_LIBRARY=${r.library_root}", "BF_TEMP=${r.temp}"]
+    for v in script_values(n.opt("values", ""), r)? { env.push(v.clone()) }
     let out = run_script(language, n.opt("code", ""), path, r.temp, env, number(n, "timeout", "3600").to_u64())?
     for line in out.stdout.lines() {
         let eq = line.find("=") ?? line.len()

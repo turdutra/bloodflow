@@ -56,7 +56,7 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
 
 fn pause_s(seconds: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.seconds(seconds)) ?? () }
 
-pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
     let last = Map.new<i64, i64>()
     let swept: i64 = 0
     while !Jobs.stopping() {
@@ -78,6 +78,13 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.
             let gone = empty_trash(f.trash, days)
             if gone > 0 { std.sys.Stdio.eprintln("removed $gone originals older than $days days from the trash") }
             let _ = empty_due(f) ?? 0
+            try {
+                let made = daily_copy(f, read_settings()?.backups)?
+                if !made.is_empty() { std.sys.Stdio.eprintln("database copied to $made") }
+            } catch {
+                StepError { message } => std.sys.Stdio.eprintln("could not copy the database: $message"),
+                e => std.sys.Stdio.eprintln("could not copy the database: ${std.text.show(e)}"),
+            }
             swept = now_s()
         }
         pause_s(1)
@@ -143,7 +150,7 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
     let lib = libraries()?.find({ l => l.id == file.library_id })
     let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
-    let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
+    let doc: Option<str> = if lib is .Some(l) { flow_to_run(l.flow_id)? } else { .None }
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
     load_props(file.props, mut r)

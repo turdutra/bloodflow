@@ -125,6 +125,9 @@ ALTER TABLE files ADD COLUMN props TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE files ADD COLUMN hold INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE libraries ADD COLUMN folders INTEGER NOT NULL DEFAULT 0;
 "# },
+        sql.Migration { version: 12, name: "shared scripts", up: r#"
+CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, language TEXT NOT NULL, code TEXT NOT NULL);
+"# },
     ]
 }
 

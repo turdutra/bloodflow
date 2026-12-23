@@ -11,6 +11,8 @@ services:
       BF_PASSWORD: ""
       TZ: Etc/UTC
       BF_WORKERS: "1"
+      # With more workers, how many may encode on the graphics card at once.
+      # BF_GPU_JOBS: "2"
       # NVIDIA: uncomment this and the lines at the end.
       # NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
     volumes:

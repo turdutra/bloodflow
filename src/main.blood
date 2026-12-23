@@ -1,6 +1,6 @@
 /// `bloodflow`: one process that scans, processes, and serves the web page.
 /// With BF_SERVER and BF_NODE_TOKEN it is a node instead: it works for that server.
-/// Settings come from the environment: BF_DATA, BF_PORT, BF_HOST, BF_PASSWORD, BF_WORKERS.
+/// Settings come from the environment: BF_DATA, BF_PORT, BF_HOST, BF_PASSWORD, BF_WORKERS, BF_GPU_JOBS, BF_CPU_JOBS.
 namespace bloodflow
 
 fn env_number(name: str, fallback: u64, max: u64) -> u64 needs { std.sys.Env } {
@@ -41,6 +41,8 @@ pub fn main() -> u8 {
         let port = env_number("BF_PORT", 19200, 65535).to_u16()
         // 0 leaves all the work to nodes.
         let workers: u64 = if (std.sys.Env.var("BF_WORKERS") ?? "") == "0" { 0 } else { env_number("BF_WORKERS", 1, 32) }
+        Jobs.limit("gpu", env_number("BF_GPU_JOBS", 0, 32))
+        Jobs.limit("cpu", env_number("BF_CPU_JOBS", 0, 32))
         let server = std.sys.Env.var("BF_SERVER") ?? ""
         if !server.is_empty() { return run_node(server, f, workers) }
         try {

@@ -5,16 +5,18 @@ namespace bloodflow
 pub struct Settings {
     /// Originals leave the trash after this many days; 0 keeps them forever.
     trash_days: i64 = 0,
+    /// Daily copies of the database to keep; 0 makes none.
+    backups: i64 = 7,
 }
 
 pub fn read_settings() -> Settings needs { sql.Db } fails { sql.Error } {
     let days = sql"SELECT value FROM settings WHERE name = 'trash_days'".scalar_opt<str>()? ?? "0"
-    Settings { trash_days: std.num.parse_i64(days) ?? 0 }
+    Settings { trash_days: std.num.parse_i64(days) ?? 0, backups: std.num.parse_i64(get_setting("backups")?) ?? 7 }
 }
 
 pub fn write_settings(s: Settings) needs { sql.Db } fails { sql.Error } {
-    let days = "${s.trash_days}"
-    let _ = sql"INSERT INTO settings(name, value) VALUES('trash_days', $days) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+    put_setting("trash_days", "${s.trash_days}")?
+    put_setting("backups", "${s.backups}")?
 }
 
 const DAY_S: i64 = 86_400

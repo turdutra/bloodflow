@@ -85,10 +85,30 @@ pub struct Encoded {
 }
 
 /// Runs ffmpeg. `duration` in seconds turns its clock into a percentage. Cancelling kills it.
+/// Which limit a command falls under: gpu, cpu, or none if it encodes no video.
+pub fn encoder_kind(args: Vec<str>) -> str {
+    let out = ""
+    for a in args {
+        if a.ends_with("_nvenc") || a.ends_with("_qsv") || a.ends_with("_vaapi") { return "gpu" }
+        if list_has("libx264,libx265,libsvtav1", a) { out = "cpu" }
+    }
+    out
+}
+
 pub fn ffmpeg(args: Vec<str>, duration: f64) -> Encoded needs { std.sys.Process, Monitor } fails { StepError } {
     let cmd = std.sys.command("ffmpeg")
     for a in ["-hide_banner", "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1"] { std.sys.arg(mut cmd, a) }
     for a in args { std.sys.arg(mut cmd, a) }
+    let kind = encoder_kind(args)
+    if !kind.is_empty() {
+        let said = false
+        while !Monitor.enter(kind) {
+            if Monitor.cancelled() { fail StepError { message: "cancelled" } }
+            if !said { Monitor.log("waiting for a free $kind encoder") }
+            said = true
+        }
+    }
+    defer { if !kind.is_empty() { Monitor.leave(kind) } }
     Monitor.log("ffmpeg ${std.text.join(args, " ")}")
     let opts = std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail io_step(e, "could not start ffmpeg") }

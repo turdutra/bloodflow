@@ -16,6 +16,9 @@ pub shareable service Monitor {
     /// `percent` is 0 to 100 for the step that is running.
     fn progress(percent: f64)
     fn cancelled() -> bool
+    /// Asks for an encoder of this kind, gpu or cpu. If none is free it waits a second and says no.
+    fn enter(kind: str) -> bool
+    fn leave(kind: str)
 }
 
 /// Drops everything. Used by tests that only look at results.
@@ -23,6 +26,8 @@ pub layer QuietMonitor: Monitor {
     fn log(line: str) { let _ = line.len() }
     fn progress(percent: f64) { let _ = percent }
     fn cancelled() -> bool { false }
+    fn enter(kind: str) -> bool { !kind.is_empty() }
+    fn leave(kind: str) { let _ = kind.len() }
 }
 
 pub struct Run {

@@ -302,6 +302,8 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
         },
         "ff.auto" => find_quality(n, mut r)?,
         "ff.trim_silence" => trim_silence(n, mut r)?,
+        "ff.trim_credits" => trim_credits(n, mut r)?,
+        "ff.intro_chapters" => intro_chapters(n, mut r)?,
         "ff.run" => return run_builder(n, mut r)?,
         _ => more_builder(n, mut r)?,
     }

@@ -178,7 +178,7 @@ fn action_name(route: u32) -> str {
         4 => "saved flow", 5 => "deleted flow", 7 => "saved library", 8 => "removed library", 10 => "ran file again", 11 => "cancelled file", 12 => "forgot file",
         14 => "asked for a scan", 15 => "paused", 16 => "resumed", 18 => "changed settings", 21 => "saved task", 22 => "deleted task", 23 => "ran task",
         26 => "checked torrents", 28 => "changed torrent settings", 29 => "linked", 30 => "undid", 34 => "corrected", 35 => "removed correction",
-        38 => "looked at movies", 39 => "looked at TV shows", 44 => "saved user", 45 => "deleted user", 48 => "changed own password", 50 => "saved node", 51 => "removed node", 53 => "changed assistant settings", 54 => "asked the assistant", _ => "",
+        38 => "looked at movies", 39 => "looked at TV shows", 44 => "saved user", 45 => "deleted user", 48 => "changed own password", 50 => "saved node", 51 => "removed node", 53 => "changed assistant settings", 54 => "asked the assistant", 57 => "saved script", 58 => "deleted script", 59 => "downloaded a backup", 63 => "restored a backup", _ => "",
     }
 }
 

@@ -121,7 +121,7 @@ pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { s
     if !ready { return .None }
     let .Some(file) = claim_for(ids, n.name, lease)? else { return .None }
     let lib = libraries()?.find({ l => l.id == file.library_id })
-    let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
+    let doc: Option<str> = if lib is .Some(l) { flow_to_run(l.flow_id)? } else { .None }
     let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
     let guard = torrent_guard()?
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
@@ -130,7 +130,7 @@ pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { s
     .Some(NodeJob {
         file_id: file.id, lease: lease.clone(), path: map_path(file.path, n.maps, false), size: file.size_before, root: map_path(root, n.maps, false),
         trash: map_path(f.trash, n.maps, false), proof: map_path(proof, n.maps, false), doc: doc ?? "", props: file.props.clone(),
-        flows: [NamedFlow { name: x.name.clone(), doc: x.doc.clone() } for x in flows()?],
+        flows: [NamedFlow { name: x.name.clone(), doc: with_scripts(x.doc)? } for x in flows()?],
         guard: [map_path(x, n.maps, false) for x in guard.folders], except: [map_path(x, n.maps, false) for x in guard.except],
     })
 }
@@ -273,13 +273,19 @@ pub layer LiveWire: Wire {
     }
 }
 
-layer NodeMonitor(file_id: i64): Monitor needs { Jobs, Wire, std.sys.Clock } {
+layer NodeMonitor(file_id: i64): Monitor needs { Jobs, Wire, std.sys.Clock, std.tasks.Tasks } {
     fn log(text: str) {
         if text.starts_with("-- ") { Jobs.step(file_id, text[3..text.len()].clone()) }
         Wire.log(file_id, "${std.time.format_rfc3339(std.sys.Clock.wall())} $text")
     }
     fn progress(percent: f64) { Jobs.progress(file_id, percent) }
     fn cancelled() -> bool { Jobs.cancelled(file_id) || Wire.lost(std.sys.Clock.now()) }
+    fn enter(kind: str) -> bool {
+        if Jobs.enter(kind) { return true }
+        pause_s(1)
+        false
+    }
+    fn leave(kind: str) { Jobs.leave(kind) }
 }
 
 /// The other flows a job may call, as the server sent them.

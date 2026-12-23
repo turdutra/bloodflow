@@ -77,7 +77,8 @@ fn read_number(t: str, at: u64) -> (u64, u64) {
 @derive(std.Json)
 struct TmdbMovie { id: i64, title: str = "", release_date: str = "", overview: str = "", original_language: str = "", imdb_id: Option<str> = .None, genres: Vec<Named> = [] }
 @derive(std.Json)
-struct MazeShow { id: i64, name: str = "", language: Option<str> = .None, genres: Vec<str> = [], premiered: Option<str> = .None }
+struct MazeIds { imdb: Option<str> = .None }
+@derive(std.Json) struct MazeShow { id: i64, name: str = "", language: Option<str> = .None, genres: Vec<str> = [], premiered: Option<str> = .None, externals: Option<MazeIds> = .None }
 @derive(std.Json) struct MazeEpisode { name: str = "", airdate: str = "" }
 
 fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
@@ -123,6 +124,7 @@ pub fn meta_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             let ep = try { std.json.decode<MazeEpisode>(ep_text)? } catch { _ => fail unreadable() }
             r.vars.insert("show.Title", show.name.clone())
             r.vars.insert("show.OriginalLanguage", show.language ?? "")
+            r.vars.insert("show.ImdbId", if show.externals is .Some(x) { x.imdb.clone() ?? "" } else { "" })
             r.vars.insert("episode.Title", ep.name.clone())
             r.vars.insert("episode.AirDate", ep.airdate.clone())
             r.vars.insert("episode.Season", "${g.season}")

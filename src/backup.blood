@@ -1,0 +1,152 @@
+/// A backup file to download and restore, and a daily copy of the database.
+namespace bloodflow
+
+@derive(std.Json) pub struct BackupLibrary { flow: str, library: Library }
+
+/// Everything a person set up. It holds passwords and keys, as a restore would be useless without
+/// them. Not in it: the file queue, torrents, users and nodes; the daily copy has those.
+@derive(std.Json)
+pub struct Backup {
+    app: str,
+    version: i64,
+    made: i64,
+    flows: Vec<NamedFlow> = [],
+    scripts: Vec<ScriptRow> = [],
+    libraries: Vec<BackupLibrary> = [],
+    tasks: Vec<TaskRow> = [],
+    trash_days: i64 = 0,
+    torrents: Option<TorrentSettings> = .None,
+    assistant: Option<AssistantSettings> = .None,
+}
+
+pub fn make_backup() -> Backup needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows = flows()?
+    let libs: Vec<BackupLibrary> = []
+    for l in libraries()? { libs.push(BackupLibrary { flow: if rows.find({ x => x.id == l.flow_id }) is .Some(x) { x.name.clone() } else { "" }, library: l.clone() }) }
+    Backup {
+        app: "bloodflow", version: 1, made: now_s(), flows: [NamedFlow { name: x.name.clone(), doc: x.doc.clone() } for x in rows], scripts: scripts()?, libraries: libs,
+        tasks: [TaskRow { last_output: "", ..t.clone() } for t in tasks()?], trash_days: read_settings()?.trash_days,
+        torrents: if get_setting("torrents")?.is_empty() { .None } else { .Some(torrent_settings()?) }, assistant: if get_setting("assistant")?.is_empty() { .None } else { .Some(assistant_settings()?) },
+    }
+}
+
+/// Why a backup cannot be restored, or nothing. Everything is looked at before anything is written.
+pub fn check_backup(b: Backup) -> str {
+    if b.app != "bloodflow" { return "this is not a BloodFlow backup" }
+    if b.version != 1 { return "this backup was made by a newer version" }
+    for x in b.flows {
+        if x.name.trim().is_empty() { return "a flow in it has no name" }
+        let f: Option<Flow> = try { .Some(std.json.decode<Flow>(x.doc)?) } catch { _ => .None }
+        let .Some(flow) = f else { return "the flow ${x.name} could not be read" }
+        if check_flow(flow) is .Some(why) { return "the flow ${x.name}: $why" }
+    }
+    for x in b.scripts {
+        let wrong = check_script(x)
+        if !wrong.is_empty() { return "the script ${x.name}: $wrong" }
+    }
+    for x in b.libraries {
+        if x.library.name.trim().is_empty() || !x.library.path.starts_with("/") || x.library.path == "/" { return "the library ${x.library.name} has no valid folder" }
+        if !b.flows.any({ y => y.name == x.flow }) { return "the library ${x.library.name} uses a flow that is not in the backup" }
+    }
+    for t in b.tasks { if t.name.trim().is_empty() || !list_has("sh,bash,python3,node", t.language) || !list_has("every,daily,file_done,file_failed,webhook,manual", t.trigger) { return "the task ${t.name} could not be read" } }
+    if b.torrents is .Some(s) {
+        let wrong = check_rules(s.rules)
+        if !wrong.is_empty() { return wrong }
+    }
+    if b.trash_days < 0 || b.trash_days > 36500 { return "its settings are not valid" }
+    ""
+}
+
+/// Adds what is missing and updates what has the same name; nothing is removed. Whatever would
+/// start working by itself arrives switched off. All of it happens, or none of it.
+pub fn restore(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { restore_all(b)? }
+    })?
+}
+
+fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let have = flows()?
+    for x in b.flows {
+        let id = if have.find({ y => y.name == x.name }) is .Some(y) { y.id } else { 0 }
+        let _ = save_flow(FlowRow { id, name: x.name.clone(), doc: x.doc.clone() })?
+    }
+    for x in b.scripts { let _ = sql"INSERT INTO scripts(name, language, code) VALUES(${x.name.trim()}, ${x.language}, ${x.code}) ON CONFLICT(name) DO UPDATE SET language = excluded.language, code = excluded.code".exec()? }
+    let now_flows = flows()?
+    let old = libraries()?
+    for x in b.libraries {
+        let flow_id = if now_flows.find({ y => y.name == x.flow }) is .Some(y) { y.id } else { 0 }
+        let (id, enabled): (i64, bool) = if old.find({ y => y.name == x.library.name }) is .Some(y) { (y.id, y.enabled) } else { (0, false) }
+        let _ = save_library(Library { id, enabled, flow_id, ..x.library.clone() })?
+    }
+    let jobs = tasks()?
+    for x in b.tasks {
+        let (id, enabled): (i64, bool) = if jobs.find({ y => y.name == x.name }) is .Some(y) { (y.id, y.enabled) } else { (0, false) }
+        // The address of a webhook stays the same, unless another task has it.
+        let fresh = sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+        let token = if x.token.len() >= 32 && !jobs.any({ y => y.token == x.token }) { x.token.clone() } else { fresh }
+        let _ = save_task(TaskRow { id, enabled, ..x.clone() }, token)?
+    }
+    write_settings(Settings { trash_days: b.trash_days, ..read_settings()? })?
+    if b.torrents is .Some(s) {
+        let on = torrent_settings()?
+        put_setting("torrents", std.json.encode(TorrentSettings { enabled: on.enabled, auto_link: on.auto_link, remove: on.remove, ..s.clone() }))?
+    }
+    if b.assistant is .Some(s) { put_setting("assistant", std.json.encode(s))? }
+    "Restored ${b.flows.len()} flows, ${b.scripts.len()} scripts, ${b.libraries.len()} libraries and ${b.tasks.len()} tasks. New libraries and tasks are switched off, and so is automatic torrent work: look them over, then switch them on. Originals leave the trash ${if b.trash_days == 0 { "never" } else { "after ${b.trash_days} days" }}."
+}
+
+// ---- daily copies ----
+
+fn copy_name(day: str) -> str { "bloodflow-$day.db" }
+
+/// `bloodflow-2026-12-23.db`, and nothing else.
+pub fn is_copy(name: str) -> bool {
+    if name.len() != 23 || !name.starts_with("bloodflow-") || !name.ends_with(".db") { return false }
+    for i in 10..20 { if if i == 14 || i == 17 { name.byte(i) != '-' } else { !digit(name.byte(i)) } { return false } }
+    true
+}
+
+/// Copies the database and its log while no one can write. `dd` reads and writes plainly; a clone on
+/// ZFS could hold everybody up for half a minute.
+fn copy_files(from: str, to: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error, StepError } {
+    sql.tx_write({ mut t =>
+        let _ = t.id()
+        for end in ["", "-wal"] {
+            if exists("$from$end") { let _ = capture("dd", ["if=$from$end", "of=$to$end", "bs=1M", "status=none"], 300)? }
+        }
+    })?
+}
+
+/// Folds the log into the copy and proves the copy sound.
+fn settle_copy(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StepError } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+        let state = sql.sqlite.Sqlite.pragma_str("integrity_check")?
+        if state != "ok" { fail StepError { message: "the copy is damaged: ${tail(state, 300)}" } }
+    }
+}
+
+/// Writes today's copy of the database if there is none, and keeps the newest `keep`.
+pub fn daily_copy(f: Folders, keep: i64) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, StepError } {
+    let from = std.path.join(f.data, "bloodflow.db")
+    if keep <= 0 || !exists(from) { return "" }
+    let folder = std.path.join(f.data, "backups")
+    let day = std.time.format_rfc3339(std.sys.Clock.wall())[0..10].clone()
+    let path = std.path.join(folder, copy_name(day))
+    if exists(path) { return "" }
+    let part = "$path.part"
+    // It holds keys and password hashes.
+    if !exists(folder) { try { std.sys.Fs.create_dir_mode(folder, 448)? } catch { e => fail io_step(e, "could not make $folder") } }
+    for end in ["", "-wal", "-shm"] { std.sys.Fs.remove("$part$end") ?? () }
+    copy_files(from, part)?
+    settle_copy(part)?
+    if stat_pair("$part-wal").0 > 0 { fail step_error("the copy's log could not be folded in") }
+    try { std.sys.Fs.rename(part, path)? } catch { e => fail io_step(e, "could not keep the copy") }
+    for end in ["-wal", "-shm"] { std.sys.Fs.remove("$part$end") ?? () }
+    let entries = std.sys.Fs.list(folder) ?? []
+    let all = [e.name.clone() for e in entries if e.kind is .File && is_copy(e.name)]
+    all.sort_by({ a, b => b.cmp(a) })
+    for i in 0..all.len() { if i.to_i64() >= keep { std.sys.Fs.remove(std.path.join(folder, all[i])) ?? () } }
+    path
+}

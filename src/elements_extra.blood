@@ -1,0 +1,221 @@
+/// Shared scripts, end credits, intro chapters, seek previews for Jellyfin and Emby, music look-up.
+namespace bloodflow
+
+pub fn extra_steps() -> Vec<Element> {
+    let next: Vec<str> = ["Next"]
+    let found: Vec<str> = ["Found", "Not found"]
+    let beside = f("folder", "Folder to put it in", "text", "{folder.Orig.FullName}")
+    let every = f("every", "One picture every (seconds)", "number", "10")
+    [
+        el("tool.shared_script", "Tools", "Shared script", ["Exit code 0", "Exit code 1", "Exit code 2"], [
+            f("script", "Script", "script", ""), f("values", "Values for it, one per line: NAME = text", "area", ""), f("timeout", "Time limit (seconds)", "number", "3600"), own_copy_field(),
+        ]),
+        el("ff.trim_credits", "FFmpeg Builder", "Trim end credits", next, [f("minutes", "Look at the last (minutes)", "number", "15"), f("seconds", "Credits last at least (seconds)", "number", "30")]),
+        el("ff.intro_chapters", "FFmpeg Builder", "Chapters for intro and credits (IntroDB)", next, [f("url", "Server", "text", "https://api.introdb.app")]),
+        el("video.trickplay", "Video", "Seek previews for Jellyfin", next, [beside.clone(), every.clone(), f("width", "Width", "number", "320")]),
+        el("video.bif", "Video", "Seek previews for Emby", next, [beside.clone(), every.clone(), f("width", "Width", "number", "320")]),
+        el("meta.music", "Metadata", "Look up music (MusicBrainz)", found, [f("url", "Server", "text", "https://musicbrainz.org/ws/2")]),
+    ]
+}
+
+/// Where the last dark stretch begins, if it is long enough and runs to the very end. A scene after
+/// the credits means it does not, and then nothing is cut.
+pub fn credits_start(log: str, length: f64, least: f64) -> Option<f64> {
+    let out: Option<f64> = .None
+    for line in log.lines() {
+        if !line.contains("black_start:") { continue }
+        let from = after(line, "black_start:") ?? 0.0
+        let to = after(line, "black_end:") ?? 0.0
+        out = if to >= length - 3.0 && to - from >= least { .Some(from) } else { .None }
+    }
+    out
+}
+
+/// Credits are light text on a dark picture: at least four fifths of it is dark, for a long time.
+pub fn trim_credits(n: Node, mut r: Run) needs { std.sys.Process, Monitor } fails { StepError } {
+    let total = r.builder.seconds
+    let look = std.num.min(number(n, "minutes", "15") * 60.0, total / 2.0)
+    let least = std.num.max(number(n, "seconds", "30"), 5.0)
+    let from = r.builder.start + total - look
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-ss", seconds_text(from), "-t", seconds_text(look), "-i", r.builder.input.clone(), "-map", "0:v:0", "-vf", "fps=2,scale=320:-2,blackdetect=d=5:pix_th=0.15:pic_th=0.80", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 7200 * SECOND_NS)
+    let out = run_watched(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail StepError { message: "could not look for credits: ${tail(out.stderr, 400)}" } }
+    let .Some(at) = credits_start(out.stderr, look, least) else {
+        Monitor.log("no end credits found")
+        return
+    }
+    let left = total - look + at
+    if left < total / 2.0 { return }
+    Monitor.log("cutting the last ${seconds_text(total - left)}s")
+    cut_to(r.builder.start, left, mut r)
+}
+
+@derive(std.Json) struct Segment { start_sec: Option<f64> = .None, end_sec: Option<f64> = .None }
+@derive(std.Json) struct Segments { intro: Option<Segment> = .None, recap: Option<Segment> = .None, outro: Option<Segment> = .None, post_credits: Option<Segment> = .None }
+
+/// Turns named stretches into chapter starts that cover the whole file.
+pub fn chapter_marks(parts: Vec<(str, f64, f64)>, total: f64) -> Vec<(str, f64)> {
+    let sorted = [p.clone() for p in parts if p.2 > p.1 && p.1 >= 0.0 && p.1 < total - 1.0]
+    sorted.sort_by({ a, b => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } })
+    let out: Vec<(str, f64)> = []
+    if sorted.is_empty() { return out }
+    let at: f64 = 0.0
+    for p in sorted {
+        if p.1 < at - 1.0 { continue }
+        if p.1 > at + 1.0 { out.push((if out.is_empty() { "Start" } else { "Main part" }, at)) }
+        out.push((p.0.clone(), if p.1 > at + 1.0 { p.1 } else { at }))
+        at = p.2
+    }
+    if at < total - 1.0 { out.push(("Main part", at)) }
+    out
+}
+
+fn intro_chapters(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if r.builder.start > 0.0 { fail step_error("put this step before the ones that trim") }
+    let movie = r.lookup("movie.ImdbId") ?? ""
+    let show = r.lookup("show.ImdbId") ?? ""
+    let query = if !show.is_empty() { "imdb_id=${url_part(show)}&season=${url_part(r.lookup("episode.Season") ?? "")}&episode=${url_part(r.lookup("episode.Number") ?? "")}" }
+        else if !movie.is_empty() { "imdb_id=${url_part(movie)}&is_movie=true" }
+        else { fail step_error("put a Look up movie or Look up TV episode step before this one") }
+    let answer = get_json("${base(n)}/segments?$query", "", mut r)?
+    let parts: Vec<(str, f64, f64)> = []
+    if answer is .Some(text) {
+        let s = try { std.json.decode<Segments>(text)? } catch { _ => fail step_error("IntroDB's answer could not be read") }
+        // A stretch with no end lasts until the end of the file.
+        for x in [("Recap", s.recap.clone()), ("Intro", s.intro.clone()), ("Credits", s.outro.clone()), ("After the credits", s.post_credits.clone())] {
+            if x.1 is .Some(y) { parts.push((x.0.clone(), y.start_sec ?? 0.0, y.end_sec ?? r.builder.seconds)) }
+        }
+    }
+    let marks = chapter_marks(parts, r.builder.seconds)
+    if marks.is_empty() {
+        Monitor.log("IntroDB knows nothing about this one")
+        return
+    }
+    Monitor.log("${marks.len()} chapters")
+    set_chapters(marks, mut r)?
+}
+
+/// Gives the file these chapters; each lasts until the next.
+fn set_chapters(marks: Vec<(str, f64)>, mut r: Run) needs { std.sys.Fs } fails { StepError } {
+    let text = ";FFMETADATA1\n"
+    for i in 0..marks.len() {
+        let end = if i + 1 < marks.len() { marks[i + 1].1 } else { r.builder.seconds }
+        text.push("[CHAPTER]\nTIMEBASE=1/1000\nSTART=${(marks[i].1 * 1000.0).to_u64()}\nEND=${(end * 1000.0).to_u64()}\ntitle=${meta_text(marks[i].0)}\n")
+    }
+    let path = r.scratch("txt")
+    try { std.sys.write_text(path, text)? } catch { e => fail io_step(e, "could not write the chapters") }
+    r.builder.extra.push(path)
+    r.builder.chapters = r.builder.extra.len()
+    r.builder.changed = true
+}
+
+/// Small pictures at even distances, in a new scratch folder.
+fn stills(n: Node, tile: str, name: str, mut r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let every = std.num.clamp(number(n, "every", "10"), 1.0, 600.0)
+    let width = std.num.clamp(number(n, "width", "320"), 64.0, 1920.0).to_u64() / 2 * 2
+    let p = probe(r.working)?
+    if p.count("video") == 0 { fail step_error("this file has no video track") }
+    r.serial += 1
+    let folder = std.path.join(r.temp, "stills-${r.serial}")
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
+    let _ = ffmpeg(["-protocol_whitelist", "file", "-i", r.working.clone(), "-map", "0:V:0", "-vf", "fps=1/$every,scale=$width:-2$tile", "-c:v", "mjpeg", "-q:v", "4", "-pix_fmt", "yuvj420p", "-start_number", "0", "-f", "image2", std.path.join(folder, name)], p.seconds())?
+    folder
+}
+
+/// The name the video has, or will have, in the library.
+fn video_name(r: Run) -> str { stem(if r.working.starts_with("${r.temp}/") { r.original } else { r.working }) }
+
+/// Jellyfin's own layout: `Name.trickplay/320 - 10x10/0.jpg`, each file 100 pictures.
+fn trickplay(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let width = std.num.clamp(number(n, "width", "320"), 64.0, 1920.0).to_u64() / 2 * 2
+    let to = std.path.join(std.path.join(full_path(r.expand(n.opt("folder", "")))?, "${video_name(r)}.trickplay"), "$width - 10x10")
+    if exists(to) {
+        Monitor.log("$to is already there, so it is kept")
+        return
+    }
+    let folder = stills(n, ",tile=10x10", "%d.jpg", mut r)?
+    for p in files_in(folder, "jpg", false)? { copy_marked(p, std.path.join(to, file_name(p)), r.mark, "", "")? }
+}
+
+/// Roku's BIF format, which Emby reads: a header, an index of times and offsets, then the pictures.
+const MAKE_BIF: str = "import sys,os,struct\nd,out,ms=sys.argv[1],sys.argv[2],int(sys.argv[3])\nn=sorted((f for f in os.listdir(d) if f.endswith('.jpg')),key=lambda f:int(f[:-4]))\nif not n: sys.exit('no pictures were made')\nh=bytes([0x89,0x42,0x49,0x46,0x0d,0x0a,0x1a,0x0a])+struct.pack('<III',0,len(n),ms)+bytes(44)\nat=64+8*(len(n)+1);ix=b''\nfor i,f in enumerate(n):\n  ix+=struct.pack('<II',i,at);at+=os.path.getsize(os.path.join(d,f))\nix+=struct.pack('<II',0xffffffff,at)\nwith open(out,'wb') as o:\n  o.write(h+ix)\n  for f in n: o.write(open(os.path.join(d,f),'rb').read())"
+
+fn bif(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let every = std.num.clamp(number(n, "every", "10"), 1.0, 600.0)
+    let width = std.num.clamp(number(n, "width", "320"), 64.0, 1920.0).to_u64() / 2 * 2
+    let to = std.path.join(full_path(r.expand(n.opt("folder", "")))?, "${video_name(r)}-$width-${every.to_u64()}.bif")
+    if exists(to) {
+        Monitor.log("$to is already there, so it is kept")
+        return
+    }
+    let folder = stills(n, "", "%d.jpg", mut r)?
+    let made = r.scratch("bif")
+    let _ = tool("python3", "python3", ["-I", "-c", MAKE_BIF, folder, made.clone(), "${(every * 1000.0).to_u64()}"], 600)?
+    copy_marked(made, to, r.mark, "", "")?
+}
+
+@derive(std.Json) struct MbArtist { name: str = "", joinphrase: str = "" }
+@derive(std.Json) struct MbRelease { title: str = "", date: str = "" }
+@derive(std.Json) struct MbRecording { id: str, score: i64 = 0, title: str = "", @std.Json(rename: "artist-credit") credit: Vec<MbArtist> = [], releases: Vec<MbRelease> = [] }
+@derive(std.Json) struct MbAnswer { recordings: Vec<MbRecording> = [] }
+
+/// Quotes a value for MusicBrainz's search language.
+fn mb_quote(s: str) -> str { "\"${s.replace("\\", " ").replace("\"", " ")}\"" }
+
+fn music(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let p = probe(r.working)?
+    let artist = tag_of(p, "artist")
+    let title = tag_of(p, "title")
+    if title.is_empty() {
+        // `03 - Artist - Title` or `Artist - Title`
+        let parts = [x.trim() for x in stem(r.original).split(" - ") if !matches_text("^[0-9]{1,3}[.]?$$", x.trim())?]
+        if parts.len() >= 2 { artist = parts[0].clone() }
+        if parts.len() >= 1 { title = parts[parts.len() - 1].clone() }
+    }
+    if title.is_empty() { return 2 }
+    let query = "recording:${mb_quote(title)}${if artist.is_empty() { "" } else { " AND artist:${mb_quote(artist)}" }}"
+    // MusicBrainz turns away programs that do not say what they are.
+    let a = send(WebCall { method: "GET", url: "${base(n)}/recording?fmt=json&limit=5&query=${url_part(query)}", headers: ["Accept: application/json", "User-Agent: BloodFlow/0.1 (self-hosted)"], body: "" }, mut r)?
+    must_work(a, "MusicBrainz")?
+    let all = try { std.json.decode<MbAnswer>(a.body)?.recordings } catch { _ => fail step_error("MusicBrainz's answer could not be read") }
+    let .Some(best) = all.find({ x => x.score >= 90 }) else { return 2 }
+    let names = ""
+    for x in best.credit { names.push("${x.name}${x.joinphrase}") }
+    r.vars.insert("music.Title", best.title.clone())
+    r.vars.insert("music.Artist", names.clone())
+    r.vars.insert("music.Album", if best.releases.is_empty() { "" } else { best.releases[0].title.clone() })
+    r.vars.insert("music.Year", if best.releases.is_empty() || best.releases[0].date.len() < 4 { "" } else { best.releases[0].date[0..4].clone() })
+    r.vars.insert("music.MusicBrainzId", best.id.clone())
+    Monitor.log("found $names - ${best.title}")
+    1
+}
+
+/// A tag of the file or its first track, whatever its case.
+fn tag_of(p: Probe, name: str) -> str {
+    let out = ""
+    if p.format.tags is .Some(t) { t.for_each({ k, v => if lower(k) == name { out = v.clone() } }) }
+    if out.is_empty() && p.streams.len() > 0 { if p.streams[0].tags is .Some(t) { t.for_each({ k, v => if lower(k) == name { out = v.clone() } }) } }
+    out.trim()
+}
+
+pub fn extra_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Monitor } fails { StepError } {
+    let out: i64 = match n.kind {
+        "tool.shared_script" => {
+            if n.config.get_cloned("code").is_none() { fail step_error("there is no shared script called '${n.opt("script", "")}'") }
+            script_step(n, mut r)?
+        },
+        "video.trickplay" => {
+            trickplay(n, mut r)?
+            1
+        },
+        "video.bif" => {
+            bif(n, mut r)?
+            1
+        },
+        "meta.music" => music(n, mut r)?,
+        _ => return .None,
+    }
+    .Some(out)
+}

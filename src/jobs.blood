@@ -13,7 +13,10 @@ pub struct TaskAsk { id: i64, file: str, reason: str, body: str }
 /// Beyond this many waiting requests, new ones are turned away.
 const MAX_ASKS: u64 = 1000
 
-struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, stopping: bool, paused: bool, scan_now: bool }
+/// Encoders of one kind on this machine. `most` 0 means no limit.
+struct Slots { most: u64, used: u64 }
+
+struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -50,10 +53,14 @@ pub shareable service Jobs {
     /// The last answer as JSON, or empty while searching.
     fn search_answer() -> str
     fn torrent_status() -> str
+    /// The most encoders of a kind, gpu or cpu, that may run at once; 0 for no limit.
+    fn limit(kind: str, most: u64)
+    fn enter(kind: str) -> bool
+    fn leave(kind: str)
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", stopping: false, paused: false, scan_now: true })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -135,6 +142,18 @@ pub layer LiveJobs: Jobs {
     fn search_answer() -> str { std.sync.Shared.with_mutex(board, { b => b.answer.clone() }) }
     fn torrent_note(text: str) { std.sync.Shared.with_mutex(board, { mut b => b.note = text.clone() }) }
     fn torrent_status() -> str { std.sync.Shared.with_mutex(board, { b => b.note.clone() }) }
+    fn limit(kind: str, most: u64) { std.sync.Shared.with_mutex(board, { mut b => if kind == "gpu" { b.gpu.most = most } else { b.cpu.most = most } }) }
+    fn enter(kind: str) -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let (most, used) = if kind == "gpu" { (b.gpu.most, b.gpu.used) } else { (b.cpu.most, b.cpu.used) }
+            let free = most == 0 || used < most
+            if free { if kind == "gpu" { b.gpu.used += 1 } else { b.cpu.used += 1 } }
+            free
+        })
+    }
+    fn leave(kind: str) {
+        std.sync.Shared.with_mutex(board, { mut b => if kind == "gpu" { if b.gpu.used > 0 { b.gpu.used -= 1 } } else if b.cpu.used > 0 { b.cpu.used -= 1 } })
+    }
     fn ask_task(ask: TaskAsk) -> bool {
         std.sync.Shared.with_mutex(board, { mut b =>
             let room = b.asks.len() < MAX_ASKS
@@ -155,13 +174,19 @@ pub layer LiveJobs: Jobs {
 }
 
 /// Reports one file's run to its log file and the live board.
-pub layer FileMonitor(file_id: i64, log_path: str): Monitor needs { Jobs, std.sys.Fs, std.sys.Clock } {
+pub layer FileMonitor(file_id: i64, log_path: str): Monitor needs { Jobs, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn log(line: str) {
         if line.starts_with("-- ") { Jobs.step(file_id, line[3..line.len()].clone()) }
         append_line(log_path, line)
     }
     fn progress(percent: f64) { Jobs.progress(file_id, percent) }
     fn cancelled() -> bool { Jobs.cancelled(file_id) }
+    fn enter(kind: str) -> bool {
+        if Jobs.enter(kind) { return true }
+        pause_s(1)
+        false
+    }
+    fn leave(kind: str) { Jobs.leave(kind) }
 }
 
 /// A log that cannot be written must not stop the work.

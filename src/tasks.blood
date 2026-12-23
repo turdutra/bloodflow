@@ -67,6 +67,8 @@ layer TaskMonitor(log_path: str): Monitor needs { Jobs, std.sys.Fs, std.sys.Cloc
     fn log(line: str) { append_line(log_path, line) }
     fn progress(percent: f64) { let _ = percent }
     fn cancelled() -> bool { Jobs.stopping() }
+    fn enter(kind: str) -> bool { !kind.is_empty() }
+    fn leave(kind: str) { let _ = kind.len() }
 }
 
 pub fn task_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
