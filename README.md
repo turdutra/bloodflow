@@ -1,0 +1,67 @@
+<p align="center"><img src="docs/logo.png" width="420" alt="BloodFlow: a glowing red valve with liquid running through it"></p>
+
+# BloodFlow
+
+BloodFlow watches folders and sends each file through a flow you draw: convert video to HEVC, drop the languages you don't need, rename, notify, replace. It is one small program with a web page, written in [Blood](https://github.com/anomalyco/blood).
+
+**Early software.** It has been tested on generated files, not on years of real libraries. Blood itself is pre-alpha. Start with copies of a few files.
+
+## What it does
+
+- **Flows** with about 125 steps for video, audio, images, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
+- **Careful replacing.** A new file is decoded from start to end and compared with the original before it takes its place. Originals go to a trash folder.
+- **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
+- **Tidying** an existing library, always with a preview, and with undo.
+- **Nodes.** Other machines can do the work.
+- **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
+- **Accounts**, tasks, webhooks, schedules and reports.
+
+A fresh server uses about 10 MB of memory when idle. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026.
+
+## Install on TrueNAS or with Docker
+
+There is no ready-made image yet, so build it once:
+
+```sh
+docker build -t bloodflow .
+```
+
+Then edit [deploy/compose.yaml](deploy/compose.yaml): the password, your time zone, the media folder and the user that owns it. Start it with `docker compose -f deploy/compose.yaml up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there. Build the image on the TrueNAS machine itself, in its shell, so that Docker there can find it.
+
+Open `http://your-server:19200`. The browser asks for a login: any name, and the password from the file. Add an account under **Users**, then take `BF_PASSWORD` out of the file and restart.
+
+**Mount the folder that holds both downloads and library once**, not as two mounts. Hard links cannot cross mounts, even within one dataset.
+
+**NVIDIA:** install the drivers on the host, and uncomment the GPU lines in the file.
+
+## Settings
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `BF_DATA` | Database, logs, trash and temporary files | `/data` |
+| `BF_HOST` | `127.0.0.1`, or `0.0.0.0` to open it to the network | `127.0.0.1`, in the image `0.0.0.0` |
+| `BF_PORT` | Port of the web page | `19200` |
+| `BF_PASSWORD` | A password for full access without an account | none |
+| `BF_WORKERS` | Files processed at once; `0` leaves all work to nodes | `1` |
+| `BF_SERVER`, `BF_NODE_TOKEN`, `BF_NODE_NAME` | Makes this a node of another server | none |
+
+Opened to the network, it refuses to start without a password or an account, because flows can run programs.
+
+## Good to know
+
+- **The trash grows** until you set a number of days under Settings. Give `/data` enough room for it and for the file being encoded.
+- **Use HTTPS**, through a reverse proxy, if others share your network. Passwords and node tokens are readable otherwise.
+- **Keep `/data` private.** Keys for other services are stored there unencrypted.
+- **On ZFS**, replacing a file right after an encode can pause for some seconds. It is waiting for the pool.
+- **The image has no Node.js**, so scripts can use `sh`, `bash` and `python3`.
+
+## Work on it
+
+```sh
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.20/tools/install/install.sh | sh   # Blood, needs clang and lld
+blood test --timeout 180
+blood build bloodflow.main -o build/bloodflow
+BF_DATA=/tmp/bloodflow ./build/bloodflow
+```
+
+After changing `ui/index.html`, run `tools/embed-ui.sh`. [PROGRESS.md](PROGRESS.md) says what is done, what is missing and what was learned on the way; [tools/browser](tools/browser) walks through the pages in a real browser.

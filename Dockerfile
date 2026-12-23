@@ -1,0 +1,32 @@
+# Built in one stage, run in another: the final image has no compiler in it.
+FROM debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git clang lld && rm -rf /var/lib/apt/lists/*
+# Installer and compiler are both checked: the first against the sum below, the second by the installer.
+ARG BLOOD_VERSION=0.0.20
+ARG INSTALLER_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
+RUN curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh \
+ && echo "${INSTALLER_SHA256}  /tmp/install.sh" | sha256sum -c - \
+ && sh /tmp/install.sh --version "${BLOOD_VERSION}" --root /root/.blood
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /src
+COPY package.blood package.lock ./
+RUN blood pkg fetch
+COPY src ./src
+# For a processor without AVX2 (before about 2013): --build-arg BLOOD_CPU=generic
+ARG BLOOD_CPU=
+RUN if [ -n "$BLOOD_CPU" ]; then export BLOOD_CPU; else unset BLOOD_CPU; fi; blood build bloodflow.main -o /bloodflow
+
+FROM debian:trixie-slim
+# ffmpeg does the work; curl talks to other services; python3 hashes passwords, handles archives
+# and runs Python scripts; tini passes signals on and clears up finished programs; tzdata is for schedules.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini && rm -rf /var/lib/apt/lists/*
+COPY --from=build /bloodflow /usr/local/bin/bloodflow
+# 568 is the "apps" user on TrueNAS. Override it with `user:` to match who owns your media.
+RUN mkdir /data && chown 568:568 /data
+USER 568:568
+ENV BF_DATA=/data BF_HOST=0.0.0.0 BF_PORT=19200
+EXPOSE 19200
+VOLUME /data
+# Any answer counts, a login request included. A node has no page, so it is only checked as a server.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD [ -n "$BF_SERVER" ] || curl -s -o /dev/null "http://127.0.0.1:${BF_PORT}/"
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bloodflow"]

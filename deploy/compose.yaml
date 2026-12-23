@@ -1,0 +1,33 @@
+services:
+  bloodflow:
+    image: bloodflow
+    restart: unless-stopped
+    # Whoever owns your media. 568 is the "apps" user on TrueNAS.
+    user: "568:568"
+    ports:
+      - "19200:19200"
+    environment:
+      # Choose your own. Once you have added an account under Users, remove this line.
+      BF_PASSWORD: ""
+      TZ: Etc/UTC
+      BF_WORKERS: "1"
+      # NVIDIA: uncomment this and the lines at the end.
+      # NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
+    volumes:
+      # The trash and the file being encoded live here, so give it room.
+      - /mnt/pool/apps/bloodflow:/data
+      # One mount for downloads and library together: hard links cannot cross mounts.
+      - /mnt/pool/media:/media
+    # An encode may finish its current step before the container stops.
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
