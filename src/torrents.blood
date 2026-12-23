@@ -26,6 +26,13 @@ pub struct TorrentSettings {
     auto_link: bool = false,
     /// Tag linked torrents bf-linked, and doubtful ones bf-review, in qBittorrent.
     tag_back: bool = false,
+    rules: Vec<SeedRule> = [],
+    /// Off: say what would be removed, and remove nothing.
+    remove: bool = false,
+    /// Remove a torrent although some of its videos are not in the library.
+    drop_extras: bool = false,
+    /// Days until a removed torrent's original leaves the trash; -1 follows the trash setting.
+    keep_days: i64 = -1,
     tmdb_token: str = "",
     tmdb_url: str = "https://api.themoviedb.org/3",
 }
@@ -41,10 +48,16 @@ pub struct TorrentRow { hash: str, name: str, labels: str, kind: str, status: st
     files: str = "[]",
     fixed: bool = false,
     /// `qb` for a torrent, `lib` for something already in a library.
-    origin: str = "qb" }
+    origin: str = "qb",
+    /// Only the tracker's name: its address often holds a personal key.
+    tracker: str = "",
+    ratio: f64 = 0.0,
+    seeded: i64 = 0,
+    /// `transcode` once the library copy may go through a flow.
+    stage: str = "" }
 
 @derive(std.Json)
-struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0 }
+struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0, tracker: str = "", ratio: f64 = 0.0, seeding_time: i64 = 0 }
 
 @derive(std.Json)
 struct QbFile { name: str, size: u64 = 0, priority: i64 = 1 }
@@ -84,11 +97,11 @@ pub fn torrents() -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } { prev
 
 /// Previews of torrents (`qb`) or of library entries (`lib`), the ones needing a person first.
 pub fn previews(origin: str) -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin FROM torrents WHERE origin = $origin ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT 5000".query_as<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = $origin ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT 5000".query_as<TorrentRow>()?
 }
 
 fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed".exec()?
+    let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded".exec()?
 }
 
 /// Which rule a torrent follows. Skip wins; a torrent with neither label is left alone.
@@ -188,6 +201,31 @@ fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, fol
         if tv { [(Match { title: x.name.clone(), year: year_of(x.first_air_date), tmdb: "${x.id}" }, x.original_name.clone()) for x in std.json.decode<FoundShows>(a.body)?.results] }
         else { [(Match { title: x.title.clone(), year: year_of(x.release_date), tmdb: "${x.id}" }, x.original_title.clone()) for x in std.json.decode<FoundMovies>(a.body)?.results] }
     } catch { _ => fail step_error("TMDb's answer could not be read") }
+}
+
+fn qb_list(s: TorrentSettings, filter: str, folder: str) -> Vec<QbTorrent> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    try { std.json.decode<Vec<QbTorrent>>(qb_get(s, "torrents/info?filter=$filter", folder)?)? } catch {
+        std.json.Bad { .. } => fail step_error("qBittorrent's torrent list could not be read"),
+        StepError { message } => fail StepError { message },
+    }
+}
+
+fn qb_files(s: TorrentSettings, hash: str, folder: str) -> Vec<QbFile> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    try { std.json.decode<Vec<QbFile>>(qb_get(s, "torrents/files?hash=${url_part(hash)}", folder)?)? } catch {
+        std.json.Bad { .. } => fail step_error("a torrent's file list could not be read"),
+        StepError { message } => fail StepError { message },
+    }
+}
+
+@derive(std.Json) struct QbTracker { url: str = "" }
+
+/// The tracker's name. qBittorrent leaves it empty while no tracker answers, so the full list helps out.
+fn qb_tracker(s: TorrentSettings, t: QbTorrent, folder: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let host = tracker_host(t.tracker)
+    if !host.is_empty() || s.rules.is_empty() { return host }
+    let list: Vec<QbTracker> = try { std.json.decode<Vec<QbTracker>>(qb_get(s, "torrents/trackers?hash=${url_part(t.hash)}", folder)?)? } catch { _ => [] }
+    for x in list { if !tracker_host(x.url).is_empty() { return tracker_host(x.url) } }
+    ""
 }
 
 /// Looks a title up. The text says why a person should look; the guess is still used for the preview.
@@ -341,21 +379,18 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()
     qb_login(s, folder)?
-    let all = try { std.json.decode<Vec<QbTorrent>>(qb_get(s, "torrents/info?filter=completed", folder)?)? } catch {
-        std.json.Bad { .. } => fail step_error("qBittorrent's torrent list could not be read"),
-        StepError { message } => fail StepError { message },
-    }
+    let all = qb_list(s, "completed", folder)?
     let now = now_s()
     let seen: u64 = 0
     for t in all {
         if Jobs.stopping() { return seen }
         let kind = kind_of(t.category, t.tags, s)
         let labels = std.text.join([x.clone() for x in [t.category.clone(), t.tags.clone()] if !x.is_empty()], ", ")
-        let row = TorrentRow { hash: t.hash.clone(), name: t.name.clone(), labels, kind: kind.clone(), status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: local_path(t.save_path, s) }
+        let row = TorrentRow { hash: t.hash.clone(), name: t.name.clone(), labels, kind: kind.clone(), status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: local_path(t.save_path, s), tracker: qb_tracker(s, t, folder), ratio: t.ratio, seeded: t.seeding_time }
         seen += 1
         // What is linked stays as it was decided, whatever the labels or settings say now.
         if !made_links(t.hash)?.is_empty() {
-            let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, checked = $now WHERE hash = ${row.hash}".exec()?
+            let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, checked = $now WHERE hash = ${row.hash}".exec()?
             continue
         }
         if kind == "" || kind == "skip" {
@@ -369,10 +404,7 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
             store(row)?
             continue
         }
-        let files = try { std.json.decode<Vec<QbFile>>(qb_get(s, "torrents/files?hash=${url_part(t.hash)}", folder)?)? } catch {
-            std.json.Bad { .. } => fail step_error("the file list of ${t.name} could not be read"),
-            StepError { message } => fail StepError { message },
-        }
+        let files = qb_files(s, t.hash, folder)?
         // Files the user chose not to download are not on disk.
         let wanted = [TorrentFile { name: x.name.clone(), size: x.size } for x in files if x.priority > 0]
         row.files = std.json.encode(wanted)
@@ -388,11 +420,11 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
 }
 
 fn torrent(hash: str) -> Option<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin FROM torrents WHERE hash = $hash".query_opt<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE hash = $hash".query_opt<TorrentRow>()?
 }
 
 fn set_status(hash: str, status: str, message: str, hold: bool) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE torrents SET status = $status, message = $message, hold = $hold WHERE hash = $hash".exec()?
+    let _ = sql"UPDATE torrents SET status = $status, message = $message, hold = $hold, stage = '' WHERE hash = $hash".exec()?
 }
 
 fn library_for(kind: str, s: TorrentSettings) -> str { no_slash(if kind == "show" { s.shows } else { s.movies }) }
@@ -526,6 +558,7 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
         if s.auto_link && checked {
             for t in (torrents() ?? []) { if t.status == "ready" && !t.hold { if link_torrent(t.hash, s) ?? false { acted = true } } }
         }
+        if checked && login != refused { advance_all(s, f) ?? () }
         if s.tag_back && (acted || checked) && login != refused {
             let note = try {
                 sync_tags(s, f)?

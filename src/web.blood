@@ -101,6 +101,9 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.F
     for folder in [s.movies.clone(), s.shows.clone(), s.map_to.clone()] {
         if !folder.is_empty() && (!folder.starts_with("/") || !exists(folder)) { fail bad("the folder $folder does not exist on this server") }
     }
+    let wrong = check_rules(s.rules)
+    if !wrong.is_empty() { fail BadInput { message: wrong } }
+    if s.keep_days < -1 || s.keep_days > 36500 { fail bad("the days must be between 0 and 36500, or -1") }
     if s.preset == "custom" {
         let sample = Match { title: "Title", year: 2020, tmdb: "1" }
         for t in [s.movie_name.clone(), s.episode_name.clone()] { if !sound_path(fill(t, sample, 1, 2, 2)) || !t.contains("{title}") { fail bad("'$t' is not a usable name: it needs {title}, and no empty or hidden parts") } }

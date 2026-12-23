@@ -73,6 +73,7 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.
             let days = try { read_settings()?.trash_days } catch { _ => 0 }
             let gone = empty_trash(f.trash, days)
             if gone > 0 { std.sys.Stdio.eprintln("removed $gone originals older than $days days from the trash") }
+            let _ = empty_due(f) ?? 0
             swept = now_s()
         }
         pause_s(1)
@@ -135,6 +136,9 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
 
 /// Stores a result and starts the tasks that wait for one.
 pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails { sql.Error } {
+    // A new extension gives the library file a new name; the torrent's record has to follow it.
+    let old = sql"SELECT path FROM files WHERE id = $id".scalar_opt<str>()? ?? ""
+    if x.status == "done" && !old.is_empty() && old != x.at { let _ = sql"UPDATE torrent_links SET target = ${x.at} WHERE target = $old".exec()? }
     finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)?
     if x.status == "done" { raise("file_done", x.at, "") }
     if x.status == "failed" { raise("file_failed", x.at, x.reason) }

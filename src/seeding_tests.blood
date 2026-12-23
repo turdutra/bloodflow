@@ -1,0 +1,164 @@
+/// Everything here happens inside the test's own temporary folder, against a stand-in qBittorrent.
+namespace bloodflow
+
+fn rule(by: str, what: str, mode: str, ratio: f64, hours: f64, both: bool) -> SeedRule { SeedRule { by: by.clone(), what: what.clone(), mode: mode.clone(), ratio, hours, both } }
+
+test "rules follow the tracker, then labels, and never guess" {
+    let rules: Vec<SeedRule> = [
+        rule("tracker", "private.org, other.net", "seed", 1.0, 72.0, true), rule("tracker", "public.com", "now", 0.0, 0.0, false),
+        rule("label", "tv", "seed", 2.0, 48.0, false), rule("label", "music", "seed", 0.0, 0.0, false),
+    ]
+    assert !decide("tr.private.org", "tv", 5.0, 3600, rules).met
+    assert decide("tr.private.org", "tv", 1.0, 72 * 3600, rules).met
+    assert decide("private.org", "", 0.9, 72 * 3600, rules).text == "seeding: ratio 0.90 of 1.00 and 72.00 of 72.00 hours"
+    assert decide("notprivate.org", "", 99.0, 999999, rules).mode == "keep"
+    assert decide("public.com", "", 0.0, 0, rules).met
+    assert decide("x.y", "tv/anime, foo", 0.0, 48 * 3600, rules).met
+    assert !decide("x.y", "tv", 1.99, 47 * 3600, rules).met
+    // No match, no limit, or a tag without a rule: it seeds on.
+    assert !decide("x.y", "books", 99.0, 999999, rules).met
+    assert !decide("x.y", "music", 99.0, 999999, rules).met
+    assert !decide("x.y", "bf-seed", 99.0, 999999, rules).met
+    // Tags win over rules.
+    assert !decide("public.com", "movies, bf-keep", 9.0, 999999, rules).met
+    assert decide("tr.private.org", "bf-now", 0.0, 0, rules).met
+    assert !decide("public.com", "bf-keep, bf-now", 9.0, 999999, rules).met
+    assert check_rules(rules).contains("rule 4")
+    assert check_rules([rule("tracker", "https://a.org/x", "seed", 1.0, 0.0, false)]).contains("whole address")
+    assert check_rules([rule("tracker", " , ", "seed", 1.0, 0.0, false)]).contains("which trackers")
+}
+
+test "a tracker's key is never kept" {
+    assert tracker_host("https://tr.Good.example:443/SECRET/announce?x=1") == "tr.good.example"
+    assert tracker_host("udp://a.b:80") == "a.b"
+    assert tracker_host("https://user:pw@a.b/x") == "a.b"
+    assert tracker_host("https://a.b?passkey=SECRET") == "a.b"
+    assert tracker_host("** [DHT] **") == ""
+}
+
+test "extras count as a loss, samples do not" {
+    let p = Plan { links: [], doubt: "", left: [Left { file: "a", why: "sample" }, Left { file: "b.nfo", why: "not video or subtitles" }, Left { file: "Making.mkv", why: "extra" }, Left { file: "c", why: "left out by you" }] }
+    assert would_lose(p).len() == 2
+}
+
+/// The whole message of a linked torrent after one more round.
+fn step_on(hash: str, s: TorrentSettings, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error, std.NotFound } {
+    advance_all(s, f)?
+    row(hash)?.message
+}
+
+test "seed, transcode, check, and only then remove" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let film = t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?
+        make_clip(film, 3)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        s.rules = [rule("tracker", "good.example", "seed", 2.0, 0.0, false)]
+        s.keep_days = 0
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert row("a1")?.tracker == "tr.good.example"
+        assert !std.json.encode(torrents()?).contains("SECRETPASSKEY")
+        assert link_torrent("a1", s)?
+        let l = Library { name: "films", path: s.movies.clone(), flow_id: 1, settle_s: 0, extensions: "mkv,mp4" }
+        let flow = chain([node("a", "input.video", []), node("b", "ff.start", []), node("c", "ff.video", [("preset", "ultrafast"), ("quality", "35")]), node("d", "ff.container", [("ext", "mp4")]), node("e", "ff.run", []), node("f", "file.replace", [])])
+
+        // Not seeded enough: flows leave it alone.
+        assert step_on("a1", s, f)? == "seeding: ratio 1.50 of 2.00"
+        assert scan(l, f)? == 0
+        s.rules = [rule("tracker", "good.example", "seed", 1.5, 0.0, false)]
+        assert step_on("a1", s, f)?.contains("no library in BloodFlow")
+        let _ = save_flow(FlowRow { name: "f", doc: std.json.encode(flow) })?
+        l.id = save_library(l)?
+        assert step_on("a1", s, f)?.contains("waiting for the next scan")
+        assert step_on("a1", s, f)? == "transcoding: 0 of 1 done"
+        assert scan(l, f)? == 1
+        let .Some(job) = claim()? else { fail std.NotFound {} }
+        process(job, f)?
+        assert files("done")?.len() == 1
+        let made = std.path.join(s.movies, "Film One (2020) [tmdbid-11]/Film One (2020) [tmdbid-11].mp4")
+        assert exists(made)
+
+        // Switched off: it only says what it would do.
+        assert step_on("a1", s, f)?.contains("switched off")
+        s.remove = true
+
+        // Another torrent uses the same file, under another name in qBittorrent.
+        std.sys.write_text(t.join("extra.json")?, "{\"x1\":[\"Cross Seed\",[\"Film.One.2020.1080p-GRP/../Film.One.2020.1080p-GRP/film.one.mkv\"]]}")?
+        assert step_on("a1", s, f)?.contains("'Cross Seed' uses the same files")
+        std.sys.write_text(t.join("extra.json")?, "{}")?
+
+        // The library copy was swapped for something shorter at the last moment.
+        std.sys.Fs.rename(made, "$made.good")?
+        make_clip("$made.mkv", 1)?
+        std.sys.Fs.rename("$made.mkv", made)?
+        assert step_on("a1", s, f)?.contains("shorter")
+        std.sys.Fs.rename("$made.good", made)?
+
+        // A bf-keep tag set in qBittorrent just now is seen before anything is removed.
+        s.tag_back = true
+        qb_login(s, t.join("w")?)?
+        qb_tag(s, true, "bf-keep", ["a1"], t.join("w")?)?
+        assert step_on("a1", s, f)? == "keeps seeding"
+        assert exists(film)
+        assert !std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete")
+        qb_tag(s, false, "bf-keep", ["a1"], t.join("w")?)?
+
+        assert step_on("a1", s, f)? == "transcoded, and removed from qBittorrent"
+        assert std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete hashes=a1&deleteFiles=true")
+        assert !exists(film)
+        assert probe(made)?.streams[0].codec_name == "hevc"
+        assert std.sys.Fs.read_text(std.path.join(s.movies, "Film One (2020) [tmdbid-11]/Film One (2020) [tmdbid-11].eng.srt"))? == "Film.One.2020.1080p-GRP/film.one.en.srt"
+        assert exists(t.join("downloads/Loose.Film.2019.mkv")?)
+        assert activity()?[0].action == "removed torrent"
+        assert row("a1")?.status == "removed"
+
+        // Its own trash rule: due at once, and only this original.
+        std.sys.write_text(std.path.join(f.trash, "someone else.mkv"), "x")?
+        assert std.sys.Fs.list(f.trash)?.len() == 2
+        assert empty_due(f)? == 1
+        assert std.sys.Fs.list(f.trash)?[0].name == "someone else.mkv"
+        assert exists(made)
+    }
+}
+
+test "a season waits for every episode, and a failure keeps the torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        make_clip(t.join("downloads/Show.Name.S01.1080p/Show.Name.S01E01.mkv")?, 1)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        s.rules = [rule("label", "tv", "now", 0.0, 0.0, false)]
+        s.remove = true
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert link_torrent("a3", s)?
+        let flow = chain([node("a", "input.video", []), node("b", "ff.start", []), node("c", "ff.video", [("preset", "ultrafast")]), node("d", "ff.run", []), node("e", "file.replace", [])])
+        let _ = save_flow(FlowRow { name: "f", doc: std.json.encode(flow) })?
+        let l = Library { name: "tv", path: s.shows.clone(), flow_id: 1, settle_s: 0 }
+        l.id = save_library(l)?
+        let _ = step_on("a3", s, f)?
+        assert scan(l, f)? == 2
+        let .Some(one) = claim()? else { fail std.NotFound {} }
+        process(one, f)?
+        assert step_on("a3", s, f)? == "transcoding: 1 of 2 done"
+        // The second episode is not a real video, so it fails.
+        let .Some(two) = claim()? else { fail std.NotFound {} }
+        process(two, f)?
+        assert step_on("a3", s, f)?.contains("failed")
+        assert !std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete")
+        assert exists(t.join("downloads/Show.Name.S01.1080p/Show.Name.S01E01.mkv")?)
+        // Undo still works on what was not replaced, and starts over.
+        assert !undo_torrent("a3", s)?
+        assert row("a3")?.stage == ""
+    }
+}

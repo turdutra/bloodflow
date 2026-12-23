@@ -1,0 +1,286 @@
+/// What happens to a linked torrent in the end: keep seeding, or transcode the library copy and then
+/// remove the torrent. BloodFlow deletes nothing in the downloads itself; it asks qBittorrent to,
+/// and only after everything the torrent brought has been checked in the library.
+namespace bloodflow
+
+/// How long to seed, by where a torrent came from. The first rule that matches counts.
+@derive(std.Json)
+pub struct SeedRule {
+    /// tracker, or label for a category or tag.
+    by: str = "tracker",
+    /// Tracker names such as example.org, or labels, separated by commas.
+    what: str = "",
+    /// keep, seed or now.
+    mode: str = "seed",
+    /// 0 means this limit is not used.
+    ratio: f64 = 0.0,
+    hours: f64 = 0.0,
+    /// Both limits have to be reached, not just one.
+    both: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Verdict {
+    mode: str,
+    /// Seeded enough.
+    met: bool,
+    text: str,
+}
+
+/// The name in a tracker's address. The rest often holds a personal key, so it is never stored.
+pub fn tracker_host(url: str) -> str {
+    let at = url.find("://") ?? url.len()
+    if at == url.len() { return "" }
+    let rest = url[at + 3..url.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { if end == rest.len() && (rest.byte(i) == '/' || rest.byte(i) == '?') { end = i } }
+    let host = rest[0..end].clone()
+    let user = host.find("@") ?? host.len()
+    if user < host.len() { host = host[user + 1..host.len()].clone() }
+    let port = host.find(":") ?? host.len()
+    lower(host[0..port].clone())
+}
+
+fn tracker_matches(host: str, wanted: str) -> bool {
+    for w in wanted.split(",") {
+        let t = lower(w.trim())
+        if !t.is_empty() && (host == t || host.ends_with(".$t")) { return true }
+    }
+    false
+}
+
+fn label_matches(labels: str, wanted: str) -> bool {
+    for l in labels.split(",") { if labelled(l.trim(), "", wanted) { return true } }
+    false
+}
+
+/// One decimal is enough for a person.
+fn short(x: f64) -> str {
+    let t = (std.num.max(x, 0.0) * 100.0 + 0.5).to_u64()
+    "${t / 100}.${two(t % 100)}"
+}
+
+/// Decides a torrent's fate from its rule. A bf-keep, bf-seed or bf-now tag wins over the rule's mode.
+pub fn decide(tracker: str, labels: str, ratio: f64, seeded_s: i64, rules: Vec<SeedRule>) -> Verdict {
+    let rule: Option<SeedRule> = .None
+    for x in rules {
+        let hit = if x.by == "label" { label_matches(labels, x.what) } else { tracker_matches(tracker, x.what) }
+        if rule.is_none() && hit { rule = .Some(x.clone()) }
+    }
+    let mode = if list_has(labels, "bf-keep") { "keep" } else if list_has(labels, "bf-now") { "now" } else if list_has(labels, "bf-seed") { "seed" } else if rule is .Some(x) { x.mode.clone() } else { "keep" }
+    if mode == "keep" { return Verdict { mode, met: false, text: "keeps seeding" } }
+    if mode == "now" { return Verdict { mode, met: true, text: "does not wait" } }
+    let .Some(x) = rule else { return Verdict { mode, met: false, text: "keeps seeding: no rule says how long" } }
+    let hours = seeded_s.to_f64() / 3600.0
+    let parts: Vec<str> = []
+    let reached: u64 = 0
+    if x.ratio > 0.0 {
+        parts.push("ratio ${short(ratio)} of ${short(x.ratio)}")
+        if ratio >= x.ratio { reached += 1 }
+    }
+    if x.hours > 0.0 {
+        parts.push("${short(hours)} of ${short(x.hours)} hours")
+        if hours >= x.hours { reached += 1 }
+    }
+    // A rule without a limit must not mean "at once".
+    if parts.is_empty() { return Verdict { mode, met: false, text: "keeps seeding: its rule has no ratio or time" } }
+    let met = if x.both { reached == parts.len() } else { reached > 0 }
+    Verdict { mode, met, text: "seeding: ${std.text.join(parts, if x.both { " and " } else { " or " })}" }
+}
+
+/// Files that would vanish with the torrent although they may be wanted. Samples and side files do not count.
+pub fn would_lose(p: Plan) -> Vec<str> {
+    [l.file.clone() for l in p.left if l.why != "sample" && l.why != "not video or subtitles"]
+}
+
+@derive(sql.Row) struct FileState { status: str, reason: str }
+
+/// How far the library copies are: empty when all are done, otherwise what is still missing.
+fn waiting_for(hash: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let links = made_links(hash)?
+    let videos: u64 = 0
+    let done: u64 = 0
+    for l in links {
+        if !list_has(VIDEO, extension(l.target)) { continue }
+        videos += 1
+        let state = sql"SELECT status, reason FROM files WHERE path = ${l.target}".query_opt<FileState>()?
+        if state is .Some(s) {
+            if s.status == "done" { done += 1 }
+            if s.status == "failed" || s.status == "cancelled" { return "stays: ${file_name(l.target)} ${s.status}${if s.reason.is_empty() { "" } else { " (${tail(s.reason, 200)})" }}" }
+        }
+    }
+    if videos == 0 { return "stays: none of its files were linked by BloodFlow" }
+    if done < videos { "transcoding: $done of $videos done" } else { "" }
+}
+
+/// Whether some library sends this file through a flow, or why none does.
+fn no_library_for(path: str) -> str needs { sql.Db } fails { sql.Error } {
+    for l in libraries()? {
+        if l.enabled && inside(path, no_slash(l.path)) && (l.extensions.is_empty() || list_has(l.extensions, extension(path))) { return "" }
+    }
+    "no library in BloodFlow processes ${parent_dir(path)}, so there is nothing to transcode it"
+}
+
+/// Compares a library file with the download it came from. The flow has decoded it already; this
+/// makes sure the right, whole file is still there at the last moment.
+fn check_copy(l: MadeLink) -> str needs { std.sys.Fs, std.sys.Process } {
+    let ours = FileId { dev: l.dev, inode: l.inode }
+    let .Some(now) = file_id(l.target) else { return "${l.target} is missing" }
+    // Not transcoded: the library name holds the same data, which outlives the torrent.
+    if now == ours { return "" }
+    if !list_has(VIDEO, extension(l.target)) { return if (stat_pair(l.target)).0 > 0 { "" } else { "${l.target} is empty" } }
+    try {
+        let a = probe(l.source)?
+        let b = probe(l.target)?
+        let allowed = std.num.max(1.0, a.seconds() * 0.01)
+        if b.count("video") == 0 { return "${l.target} has no video" }
+        if a.count("audio") > 0 && b.count("audio") == 0 { return "${l.target} has no sound" }
+        if a.seconds() <= 0.0 || b.seconds() < a.seconds() - allowed { return "${l.target} is shorter than the download" }
+        let end: f64 = 0.0
+        late_ends(l.target)?.for_each({ _, v => end = std.num.max(end, v) })
+        if end < a.seconds() - allowed - 5.0 { return "${l.target} stops early" }
+        ""
+    } catch { StepError { message } => "could not check ${l.target}: $message" }
+}
+
+/// Another torrent that uses one of these files, or nothing. Asks qBittorrent afresh.
+fn shared_with(hash: str, all: Vec<QbTorrent>, s: TorrentSettings, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let me = all.find({ t => t.hash == hash })
+    let .Some(t) = me else { return "" }
+    let mine = Set.new<str>()
+    for x in qb_files(s, hash, folder)? { let _ = mine.insert(lower(std.path.normalize(std.path.join(t.save_path, x.name)))) }
+    if mine.is_empty() { fail step_error("qBittorrent did not list this torrent's files") }
+    for o in all {
+        if o.hash == hash { continue }
+        // Only a torrent saved in the same place, or above or below it, can share a file.
+        let (a, b) = (std.path.normalize(t.save_path), std.path.normalize(o.save_path))
+        if !inside(a, b) && !inside(b, a) { continue }
+        for x in qb_files(s, o.hash, folder)? { if mine.contains(lower(std.path.normalize(std.path.join(o.save_path, x.name)))) { return o.name.clone() } }
+    }
+    ""
+}
+
+/// Moves one linked torrent along. Returns what to show for it.
+pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, s.rules)
+    if !v.met {
+        // A tag or rule that changed its mind stops files that have not been transcoded yet.
+        if !t.stage.is_empty() { set_stage(t.hash, "")? }
+        return v.text
+    }
+    let links = made_links(t.hash)?
+    if links.is_empty() { return "stays: its files were in the library already, so BloodFlow did not make the links" }
+    if t.stage.is_empty() {
+        for l in links { if list_has(VIDEO, extension(l.target)) {
+            let why = no_library_for(l.target)?
+            if !why.is_empty() { return "stays: $why" }
+        } }
+        set_stage(t.hash, "transcode")?
+        return "transcoding: waiting for the next scan"
+    }
+    let wait = waiting_for(t.hash)?
+    if !wait.is_empty() { return wait }
+
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
+    let .Some(p) = plan else { return "stays: its plan could not be read" }
+    let lost = would_lose(p)
+    if !lost.is_empty() && !s.drop_extras { return "stays: ${lost.len()} files are not in the library, such as ${file_name(lost[0])}" }
+    // Every planned file has to be there under a link that was made here.
+    if p.links.len() > links.len() { return "stays: only ${links.len()} of ${p.links.len()} files were linked by BloodFlow" }
+    for l in links {
+        let why = check_copy(l)
+        if !why.is_empty() { return "stays: $why" }
+    }
+
+    let folder = std.path.join(f.temp, "remove")
+    std.sys.Fs.remove_tree(folder) ?? ()
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    qb_login(s, folder)?
+    let all = qb_list(s, "all", folder)?
+    let fresh = all.find({ x => x.hash == t.hash })
+    let .Some(q) = fresh else { return "it has left qBittorrent already" }
+    let labels = "${q.category}, ${q.tags}"
+    let again = decide(t.tracker, labels, q.ratio, q.seeding_time, s.rules)
+    if !again.met { return again.text }
+    let other = shared_with(t.hash, all, s, folder)?
+    if !other.is_empty() { return "stays: the torrent '$other' uses the same files" }
+    if !s.remove { return "ready to be removed; removing is switched off in the settings" }
+
+    let a = send_from(WebCall {
+        method: "POST", url: "${no_slash(s.url)}/api/v2/torrents/delete", headers: ["Referer: ${no_slash(s.url)}", "Content-Type: application/x-www-form-urlencoded"],
+        body: "hashes=${url_part(t.hash)}&deleteFiles=true",
+    }, folder, true)?
+    if a.status != 200 && a.status != 204 { fail step_error("qBittorrent did not remove it: it answered ${a.status}") }
+    note("BloodFlow", "removed torrent", t.name)?
+    plan_trash(links, s.keep_days, f)?
+    let hash = t.hash.clone()
+    let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
+    let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE hash = $hash".exec()?
+    "transcoded, and removed from qBittorrent"
+}
+
+fn set_stage(hash: str, stage: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET stage = $stage WHERE hash = $hash".exec()? }
+
+/// Notes when the trash copies of a removed torrent may go. Without its own number of days they
+/// follow the general trash setting.
+fn plan_trash(links: Vec<MadeLink>, days: i64, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if days < 0 { return }
+    let due = now_s() + days * 86_400
+    for e in (std.sys.Fs.list(f.trash) ?? []) {
+        let path = std.path.join(f.trash, e.name)
+        let .Some(id) = file_id(path) else { continue }
+        for l in links {
+            if id.dev == l.dev && id.inode == l.inode { let _ = sql"INSERT INTO trash_due(path, dev, inode, due) VALUES($path, ${l.dev}, ${l.inode}, $due) ON CONFLICT(path) DO UPDATE SET dev = excluded.dev, inode = excluded.inode, due = excluded.due".exec()? }
+        }
+    }
+}
+
+@derive(sql.Row) struct Due { path: str, dev: i64, inode: i64 }
+
+/// Deletes trash copies whose time has come, if they are still the same files.
+pub fn empty_due(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let gone: u64 = 0
+    for d in sql"SELECT path, dev, inode FROM trash_due WHERE due <= $now".query_as<Due>()? {
+        let same = file_id(d.path) is .Some(x) && x.dev == d.dev && x.inode == d.inode
+        if same && parent_dir(d.path) == no_slash(f.trash) {
+            let removed = try {
+                std.sys.Fs.remove(d.path)?
+                true
+            } catch { _ => false }
+            if !removed { continue }
+            gone += 1
+        }
+        let _ = sql"DELETE FROM trash_due WHERE path = ${d.path}".exec()?
+    }
+    gone
+}
+
+/// Moves every linked torrent along after a check. Returns whether any tag may have to change.
+pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    for t in torrents()? {
+        if Jobs.stopping() { return }
+        if t.status != "linked" { continue }
+        let text = try { advance(t, s, f)? } catch {
+            StepError { message } => "stays for now: $message",
+            _ => ?,
+        }
+        let hash = t.hash.clone()
+        let _ = sql"UPDATE torrents SET message = $text WHERE hash = $hash".exec()?
+    }
+}
+
+/// What is wrong with a list of rules, if anything.
+pub fn check_rules(rules: Vec<SeedRule>) -> str {
+    for i in 0..rules.len() {
+        let x = rules[i].clone()
+        let n = i + 1
+        if x.by != "tracker" && x.by != "label" { return "rule $n: choose tracker or label" }
+        if !list_has("keep,seed,now", x.mode) { return "rule $n: choose what to do" }
+        if x.what.replace(",", "").trim().is_empty() { return "rule $n: say which ${if x.by == "tracker" { "trackers" } else { "categories or tags" }}" }
+        if x.what.contains("/") && x.by == "tracker" { return "rule $n: give only the tracker's name, such as example.org, not its whole address" }
+        if x.ratio < 0.0 || x.hours < 0.0 { return "rule $n: a limit cannot be negative" }
+        if x.mode == "seed" && x.ratio <= 0.0 && x.hours <= 0.0 { return "rule $n: set a ratio or a number of hours" }
+    }
+    ""
+}
