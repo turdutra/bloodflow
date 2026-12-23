@@ -1,0 +1,213 @@
+/// Who is asking, what they may do, and a record of what they did.
+namespace bloodflow
+
+/// Higher may do more. A viewer looks, an operator runs things, an admin changes what is run.
+pub const VIEWER: i64 = 1
+pub const OPERATOR: i64 = 2
+pub const ADMIN: i64 = 3
+
+@derive(sql.Row, std.Json)
+pub struct UserRow { id: i64, name: str, role: i64 }
+
+@derive(std.Json)
+pub struct UserEdit { id: i64 = 0, name: str, role: i64, password: str = "" }
+
+@derive(std.Json)
+pub struct Who { id: i64, name: str, role: i64 }
+
+@derive(sql.Row, std.Json)
+pub struct Activity { at: i64, who: str, action: str, detail: str }
+
+struct Session { token: str, who: Who, until: i64 }
+
+/// Failed logins for one name.
+struct Misses { name: str, count: u64, last: i64 }
+
+struct Doors { sessions: Vec<Session>, misses: Vec<Misses> }
+
+const SESSION_S: i64 = 14 * 86_400
+const MAX_SESSIONS: u64 = 1000
+
+/// Sessions live in memory only: a restart asks everyone to log in again.
+pub shareable service Sessions {
+    fn open(token: str, who: Who, now: i64)
+    fn find(token: str, now: i64) -> Option<Who>
+    fn close(token: str)
+    /// Ends every session of a user, after their role or password changed.
+    fn close_user(id: i64)
+    /// Whether another password may be tried for this name.
+    fn may_try(name: str, now: i64) -> bool
+    fn missed(name: str, now: i64)
+    fn hit(name: str)
+}
+
+pub layer LiveSessions: Sessions {
+    let doors: std.sync.Shared<std.sync.Mutex<Doors>> = std.sync.Shared.new_mutex<Doors>(Doors { sessions: [], misses: [] })
+
+    fn open(token: str, who: Who, now: i64) {
+        std.sync.Shared.with_mutex(doors, { mut d =>
+            d.sessions.retain({ s => s.until > now })
+            if d.sessions.len() >= MAX_SESSIONS { let _ = d.sessions.remove(0) ?? Session { token: "", who: Who { id: 0, name: "", role: 0 }, until: 0 } }
+            d.sessions.push(Session { token: token.clone(), who: who.clone(), until: now + SESSION_S })
+        })
+    }
+    fn find(token: str, now: i64) -> Option<Who> {
+        std.sync.Shared.with_mutex(doors, { d =>
+            let found: Option<Who> = .None
+            for s in d.sessions { if s.until > now && std.crypto.ct_eq(std.bytes.of_str(s.token), std.bytes.of_str(token)) { found = .Some(s.who.clone()) } }
+            found
+        })
+    }
+    fn close(token: str) { std.sync.Shared.with_mutex(doors, { mut d => d.sessions.retain({ s => s.token != token }) }) }
+    fn close_user(id: i64) { std.sync.Shared.with_mutex(doors, { mut d => d.sessions.retain({ s => s.who.id != id }) }) }
+    fn may_try(name: str, now: i64) -> bool {
+        std.sync.Shared.with_mutex(doors, { d => !d.misses.any({ m => m.name == name && m.count >= 5 && now - m.last < 60 }) })
+    }
+    fn missed(name: str, now: i64) {
+        std.sync.Shared.with_mutex(doors, { mut d =>
+            // Old entries go first, so made-up names cannot fill the memory.
+            d.misses.retain({ m => now - m.last < 900 })
+            let known = false
+            for m in mut d.misses {
+                if m.name == name {
+                    m.count += 1
+                    m.last = now
+                    known = true
+                }
+            }
+            if !known && d.misses.len() < 1000 { d.misses.push(Misses { name: name.clone(), count: 1, last: now }) }
+        })
+    }
+    fn hit(name: str) { std.sync.Shared.with_mutex(doors, { mut d => d.misses.retain({ m => m.name != name }) }) }
+}
+
+pub fn users() -> Vec<UserRow> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, role FROM users ORDER BY name".query_as<UserRow>()? }
+
+fn user_count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM users".scalar<i64>()? }
+
+/// Hashing goes through Python's own scrypt, because Blood's cryptography is unaudited. The password
+/// travels through a pipe, never on a command line.
+const SCRYPT: str = "import sys,json,hashlib,hmac,os\nq=json.load(sys.stdin)\nh=lambda s:hashlib.scrypt(q['password'].encode(),salt=bytes.fromhex(s),n=2**14,r=8,p=5,maxmem=2**26).hex()\nif q['hash']:\n  s,want=q['hash'].split('$')\n  print('yes' if hmac.compare_digest(h(s),want) else 'no')\nelse:\n  s=os.urandom(16).hex()\n  print(s+'$'+h(s))"
+
+@derive(std.Json) struct ScryptAsk { password: str, hash: str }
+
+fn scrypt(password: str, hash: str) -> str needs { std.sys.Process } fails { StepError } {
+    let cmd = std.sys.command("python3")
+    for a in ["-I", "-c", SCRYPT] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 20 * SECOND_NS)
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail io_step(e, "could not start python3 to check a password") }
+    let sent = try {
+        child.write_all(std.bytes.of_str(std.json.encode(ScryptAsk { password: password.clone(), hash: hash.clone() })))?
+        true
+    } catch { _ => false }
+    if !sent {
+        child.abort()
+        fail step_error("could not check a password")
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch { e => fail io_step(e, "could not check a password") }
+    if !(out.status is .Code { code: 0 }) { fail step_error("could not check a password") }
+    out.stdout.trim()
+}
+
+pub fn hash_password(password: str) -> str needs { std.sys.Process } fails { StepError } { scrypt(password, "")? }
+
+/// Checked against when the name does not exist, so the answer takes as long either way.
+const NOBODY: str = "00000000000000000000000000000000$00"
+
+@derive(sql.Row) struct Secret { id: i64, name: str, role: i64, hash: str }
+
+pub fn check_password(name: str, password: str) -> Option<Who> needs { sql.Db, std.sys.Process } fails { StepError, sql.Error } {
+    let row = sql"SELECT id, name, role, hash FROM users WHERE name = $name".query_opt<Secret>()?
+    let good = scrypt(password, if row is .Some(r) { r.hash.clone() } else { NOBODY })? == "yes"
+    if row is .Some(r) { if good { return .Some(Who { id: r.id, name: r.name.clone(), role: r.role }) } }
+    .None
+}
+
+/// Saves a user; an empty password keeps the old one. The text says what is wrong, if anything.
+pub fn save_user(u: UserEdit) -> str needs { sql.Db, std.sys.Process, Sessions } fails { StepError, sql.Error } {
+    let name = lower(u.name.trim())
+    if name.is_empty() || name.len() > 64 || !plain(name) || name.contains("/") { return "a name may only contain letters, digits, . _ and -" }
+    if u.role < VIEWER || u.role > ADMIN { return "choose a role" }
+    if (u.id == 0 || !u.password.is_empty()) && u.password.len() < 10 { return "a password needs at least 10 characters" }
+    if u.password.len() > 1000 { return "that password is too long" }
+    let id = u.id
+    if sql"SELECT 1 FROM users WHERE name = $name AND id <> $id".scalar_opt<i64>()?.is_some() { return "that name is taken" }
+    if id == 0 {
+        if user_count()? == 0 && u.role != ADMIN { return "the first user has to be an admin" }
+        let hash = hash_password(u.password)?
+        let _ = sql"INSERT INTO users(name, role, hash) VALUES($name, ${u.role}, $hash)".exec()?
+        return ""
+    }
+    if u.role != ADMIN && last_admin(id)? { return "this is the only admin" }
+    if !u.password.is_empty() {
+        let hash = hash_password(u.password)?
+        let _ = sql"UPDATE users SET hash = $hash WHERE id = $id".exec()?
+    }
+    if sql"UPDATE users SET name = $name, role = ${u.role} WHERE id = $id".exec()? == 0 { return "that user is gone" }
+    Sessions.close_user(id)
+    ""
+}
+
+fn last_admin(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let others = sql"SELECT count(*) FROM users WHERE role = $ADMIN AND id <> $id".scalar<i64>()?
+    let own = sql"SELECT role FROM users WHERE id = $id".scalar_opt<i64>()? ?? 0
+    others == 0 && own == ADMIN
+}
+
+pub fn delete_user(id: i64) -> str needs { sql.Db, Sessions } fails { sql.Error } {
+    if last_admin(id)? { return "this is the only admin" }
+    let _ = sql"DELETE FROM users WHERE id = $id".exec()?
+    Sessions.close_user(id)
+    ""
+}
+
+/// The role a route asks for. A route missing here needs an admin, so a new one is never open by accident.
+pub fn role_for(route: u32) -> i64 {
+    match route {
+        // Looking: state, steps, flow names, libraries, files, logs, torrents, tidy, reports, own account.
+        1 | 2 | 3 | 6 | 9 | 13 | 25 | 37 | 41 | 42 | 47 | 48 => VIEWER,
+        // Running: retry, cancel, forget, scan, pause, resume, and everything about torrents and tidying but the settings.
+        10 | 11 | 12 | 14 | 15 | 16 | 26 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 38 | 39 => OPERATOR,
+        _ => ADMIN,
+    }
+}
+
+/// What a route is called in the activity log.
+fn action_name(route: u32) -> str {
+    match route {
+        4 => "saved flow", 5 => "deleted flow", 7 => "saved library", 8 => "removed library", 10 => "ran file again", 11 => "cancelled file", 12 => "forgot file",
+        14 => "asked for a scan", 15 => "paused", 16 => "resumed", 18 => "changed settings", 21 => "saved task", 22 => "deleted task", 23 => "ran task",
+        26 => "checked torrents", 28 => "changed torrent settings", 29 => "linked", 30 => "undid", 34 => "corrected", 35 => "removed correction",
+        38 => "looked at movies", 39 => "looked at TV shows", 44 => "saved user", 45 => "deleted user", 48 => "changed own password", _ => "",
+    }
+}
+
+pub fn note(who: str, action: str, detail: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"INSERT INTO activity(at, who, action, detail) VALUES($now, $who, $action, $detail)".exec()?
+    let _ = sql"DELETE FROM activity WHERE id <= (SELECT max(id) FROM activity) - 5000".exec()?
+}
+
+pub fn activity() -> Vec<Activity> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT at, who, action, detail FROM activity ORDER BY id DESC LIMIT 500".query_as<Activity>()?
+}
+
+/// Whether the browser asked for this machine by a local name. Without a password this is what keeps
+/// a website whose own name points at 127.0.0.1 from acting as the user.
+pub fn local_host(host: str) -> bool {
+    let h = lower(host)
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if h == name { return true }
+        if h.starts_with("$name:") { return (std.num.parse_u64(h[name.len() + 1..h.len()].clone()) ?? 0) > 0 }
+    }
+    false
+}
+
+/// One cookie's value from a Cookie header.
+pub fn cookie_value(header: str, name: str) -> str {
+    for part in header.split(";") {
+        let t = part.trim()
+        if t.starts_with("$name=") { return t[name.len() + 1..t.len()].clone() }
+    }
+    ""
+}

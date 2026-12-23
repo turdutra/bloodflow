@@ -1,0 +1,129 @@
+namespace bloodflow
+
+const POST_HEAD: str = "x-bloodflow: 1\r\ncontent-type: application/json\r\n"
+
+fn as_user(token: str) -> str { "${POST_HEAD}cookie: other=1; bf_session=$token\r\n" }
+
+fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+/// An address with its parameter filled in by something harmless.
+fn sample(path: str) -> str { path.replace("{id}", "999").replace("{token}", "ffffffffffffffffffffffffffffffff") }
+
+test "every address is closed to strangers and to roles below its own" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        assert save_user(UserEdit { name: "boss", role: ADMIN, password: "correct horse" })? == ""
+        let now = now_s()
+        Sessions.open("v", Who { id: 7, name: "vi", role: VIEWER }, now)
+        Sessions.open("o", Who { id: 8, name: "op", role: OPERATOR }, now)
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            for r in route_list() {
+                let path = sample(r.1)
+                let open = r.2 == 0 || r.2 == LOGIN_ROUTE || r.2 == HOOK_ROUTE
+                let stranger = http.call(r.0, path, "${POST_HEAD}host: localhost\r\n", "{}").status
+                if open { assert stranger != 403 } else { assert stranger == 401 }
+                if open { continue }
+                let need = role_for(r.2)
+                // Bodies are empty, so an allowed change is refused as unreadable (422), not as forbidden.
+                if VIEWER < need { assert http.call(r.0, path, as_user("v"), "{}").status == 403 }
+                if OPERATOR < need { assert http.call(r.0, path, as_user("o"), "{}").status == 403 }
+                if r.0 is .Post { assert http.call(r.0, path, "cookie: bf_session=o\r\n", "{}").status == 403 }
+            }
+            assert http.call(.Get, "/api/state", as_user("v")).status == 200
+            assert http.call(.Post, "/api/scan", as_user("o")).status == 204
+            assert http.call(.Get, "/api/state", as_user("x")).status == 401
+            assert http.call(.Get, "/api/state", as_user("")).status == 401
+        }
+    }
+}
+
+test "a role table with no gaps" {
+    // What a viewer may reach never changes anything, apart from their own login.
+    for r in route_list() { if role_for(r.2) == VIEWER && r.0 is .Post { assert r.2 == 41 || r.2 == 48 } }
+    assert role_for(9999) == ADMIN
+}
+
+test "logging in, wrong passwords, and logging out" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        assert save_user(UserEdit { name: "Boss", role: ADMIN, password: "corréct \"horse\" $$x" })? == ""
+        assert !(sql"SELECT hash FROM users".scalar<str>()?).contains("horse")
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            let r = http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"boss","password":"corréct \"horse\" $x"}"#)
+            assert r.status == 200
+            let cookie = r.header("set-cookie") ?? ""
+            assert cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict")
+            let token = cookie_value(cookie, "bf_session")
+            assert token.len() == 64
+            assert http.call(.Get, "/api/users", as_user(token)).status == 200
+            assert http.call(.Post, "/api/logout", as_user(token), "{}").status == 204
+            assert http.call(.Get, "/api/users", as_user(token)).status == 401
+            for _ in 0..5 { assert http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"boss","password":"wrong"}"#).status == 401 }
+            // Even the right password waits now; another name is not affected.
+            assert http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"boss","password":"corréct \"horse\" $x"}"#).status == 429
+            assert http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"nobody","password":"wrong"}"#).status == 401
+        }
+        let a = activity()?
+        assert a[0].action == "failed to log in"
+        assert a.any({ x => x.action == "logged in" && x.who == "boss" })
+        for x in a { assert !x.detail.contains("wrong") }
+    }
+}
+
+test "users: the last admin stays, and changes end sessions" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        assert !save_user(UserEdit { name: "a", role: VIEWER, password: "0123456789" })?.is_empty()
+        assert !save_user(UserEdit { name: "a", role: ADMIN, password: "short" })?.is_empty()
+        assert !save_user(UserEdit { name: "a b", role: ADMIN, password: "0123456789" })?.is_empty()
+        assert save_user(UserEdit { name: "a", role: ADMIN, password: "0123456789" })?.is_empty()
+        assert !save_user(UserEdit { name: "A", role: ADMIN, password: "0123456789" })?.is_empty()
+        let id = users()?[0].id
+        assert !delete_user(id)?.is_empty()
+        assert !save_user(UserEdit { id, name: "a", role: OPERATOR })?.is_empty()
+        assert save_user(UserEdit { name: "b", role: ADMIN, password: "0123456789" })?.is_empty()
+        Sessions.open("t", Who { id, name: "a", role: ADMIN }, now_s())
+        assert save_user(UserEdit { id, name: "a", role: OPERATOR })?.is_empty()
+        assert Sessions.find("t", now_s()).is_none()
+        assert check_password("a", "0123456789")?.is_some()
+        assert check_password("a", "0123456780")?.is_none()
+        assert check_password("zz", "0123456789")?.is_none()
+        Sessions.open("u", Who { id, name: "a", role: OPERATOR }, 1000)
+        assert Sessions.find("u", 1000 + SESSION_S + 1).is_none()
+    }
+}
+
+test "without a password only a local name is trusted" {
+    assert local_host("localhost:19200") && local_host("127.0.0.1") && local_host("[::1]:80")
+    for bad in ["", "evil.example", "localhost.evil.example", "127.0.0.1.evil.example:80", "localhost:", "localhost:x", "localhost:80@evil"] { assert !local_host(bad) }
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            assert http.call(.Get, "/api/state", "host: localhost:19200\r\n").status == 200
+            assert http.call(.Post, "/api/scan", "${POST_HEAD}host: evil.example:19200\r\n", "{}").status == 403
+            assert http.call(.Get, "/api/flows", "host: evil.example\r\n").status == 403
+        }
+    }
+}
+
+test "only an admin sees inside flows, and changes are recorded" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        let _ = save_user(UserEdit { name: "boss", role: ADMIN, password: "0123456789" })?
+        let _ = save_flow(FlowRow { name: "f", doc: "{\"nodes\":[],\"edges\":[],\"x\":\"SECRETKEY\"}" })?
+        Sessions.open("a", Who { id: 1, name: "boss", role: ADMIN }, now_s())
+        Sessions.open("o", Who { id: 8, name: "op", role: OPERATOR }, now_s())
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            assert body_of(http.call(.Get, "/api/flows", as_user("a"))).contains("SECRETKEY")
+            let seen = http.call(.Get, "/api/flows", as_user("o"))
+            assert seen.status == 200
+            assert !body_of(seen).contains("SECRETKEY")
+            let _ = http.call(.Post, "/api/scan", as_user("o"), "{}")
+            assert http.call(.Post, "/api/flows/1/delete", as_user("a"), "{}").status == 204
+            assert http.call(.Get, "/api/report", as_user("o")).status == 200
+        }
+        let a = activity()?
+        assert a[0].who == "boss" && a[0].action == "deleted flow" && a[0].detail == "1"
+        assert a[1].who == "op" && a[1].action == "asked for a scan"
+    }
+}

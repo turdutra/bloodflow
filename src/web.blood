@@ -129,13 +129,14 @@ fn read_search(req: http.Request) -> TorrentFix fails { BadInput } {
 fn done() -> http.Response { http.Response.no_content() }
 fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
 
-fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
+fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
     match req.route_id() {
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
             .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
         1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused() }),
         2 => http.Response.json(200, catalog()),
-        3 => http.Response.json(200, flows()?),
+        // A flow can hold keys and scripts, so only an admin gets more than its name.
+        3 => http.Response.json(200, if who.role >= ADMIN { flows()? } else { [FlowRow { id: x.id, name: x.name.clone(), doc: "{\"nodes\":[],\"edges\":[]}" } for x in flows()?] }),
         4 => http.Response.json(200, Saved { id: save_flow(read_flow(req)?)? }),
         5 => {
             let id = id_of(req)?
@@ -243,6 +244,50 @@ fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, 
             Jobs.ask_torrent("tidy", if req.route_id() == 38 { "movie" } else { "show" })
             done()
         },
+        41 => {
+            Sessions.close(cookie_value(req.header("cookie") ?? "", COOKIE))
+            done().with_header("set-cookie", "$COOKIE=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        },
+        42 => http.Response.json(200, who),
+        43 => http.Response.json(200, users()?),
+        44 => {
+            let u = try { std.json.decode<UserEdit>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the user could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            let why = try { save_user(u)? } catch {
+                StepError { message } => message.clone(),
+                _ => ?,
+            }
+            if !why.is_empty() { fail BadInput { message: why } }
+            done()
+        },
+        45 => {
+            let why = delete_user(id_of(req)?)?
+            if !why.is_empty() { fail BadInput { message: why } }
+            done()
+        },
+        46 => http.Response.json(200, activity()?),
+        47 => http.Response.json(200, report()?),
+        48 => {
+            if who.id == 0 { fail bad("this login is not a user account") }
+            let p = try { std.json.decode<PasswordChange>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the passwords could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if !Sessions.may_try(who.name, now_s()) { return http.Response.text(429, move "Too many wrong passwords. Wait a minute.") }
+            let why = try {
+                if check_password(who.name, p.old)?.is_none() {
+                    Sessions.missed(who.name, now_s())
+                    "the old password is wrong"
+                } else { save_user(UserEdit { id: who.id, name: who.name.clone(), role: who.role, password: if p.new.is_empty() { "-" } else { p.new.clone() } })? }
+            } catch {
+                StepError { message } => message.clone(),
+                _ => ?,
+            }
+            if !why.is_empty() { fail BadInput { message: why } }
+            done()
+        },
         HOOK_ROUTE => {
             let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
             let body = body_text(req)?
@@ -252,9 +297,8 @@ fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, 
     }
 }
 
-/// HTTP Basic, checked in constant time. An empty password means the server only listens locally.
+/// HTTP Basic, checked in constant time.
 fn allowed(req: http.Request, password: str) -> bool {
-    if password.is_empty() { return true }
     let given = req.header("authorization") ?? ""
     if !given.starts_with("Basic ") { return false }
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(given[6..given.len()]), .Standard) ?? []
@@ -265,65 +309,146 @@ fn allowed(req: http.Request, password: str) -> bool {
 }
 
 const HOOK_ROUTE: u32 = 24
+const LOGIN_ROUTE: u32 = 40
+const COOKIE: str = "bf_session"
 
-pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+@derive(std.Json) struct LoginAsk { name: str, password: str }
+@derive(std.Json) struct PasswordChange { old: str, new: str }
+@derive(std.Json) struct Named2 { name: str = "" }
+
+fn log_in(req: http.Request) -> http.Response needs { sql.Db, Sessions, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
+    let ask = try { std.json.decode<LoginAsk>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the login could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    let name = lower(ask.name.trim())
+    if name.len() > 64 || ask.password.len() > 1000 { fail bad("wrong name or password") }
+    if !Sessions.may_try(name, now_s()) { return http.Response.text(429, move "Too many wrong passwords. Wait a minute.") }
+    let who = try { check_password(name, ask.password)? } catch {
+        StepError { message } => fail BadInput { message: message.clone() },
+        _ => ?,
+    }
+    let .Some(w) = who else {
+        Sessions.missed(name, now_s())
+        note(if name.is_empty() { "?" } else { name.clone() }, "failed to log in", "")?
+        return http.Response.text(401, move "Wrong name or password.")
+    }
+    Sessions.hit(name)
+    // Two tokens' worth of randomness.
+    let token = "${new_token()?}${new_token()?}"
+    Sessions.open(token, w, now_s())
+    note(w.name, "logged in", "")?
+    http.Response.json(200, w).with_header("set-cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_S")
+}
+
+/// A session first, then BF_PASSWORD, then this machine's own user while nobody has an account.
+fn who_is(req: http.Request, password: str) -> Option<Who> needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {
+    let token = cookie_value(req.header("cookie") ?? "", COOKIE)
+    if !token.is_empty() { if Sessions.find(token, now_s()) is .Some(w) { return .Some(w) } }
+    if !password.is_empty() { return if allowed(req, password) { .Some(Who { id: 0, name: "BF_PASSWORD", role: ADMIN }) } else { .None } }
+    if user_count()? == 0 && local_host(req.header("host") ?? "") { return .Some(Who { id: 0, name: "local", role: ADMIN }) }
+    .None
+}
+
+/// What an action was about: the id in the address, or the name of what was saved.
+fn subject(req: http.Request) -> str {
+    let id = req.param(0) ?? ""
+    if !id.is_empty() { return tail(id, 200) }
+    let n = try { std.json.decode<Named2>(body_text(req)?)?.name } catch { _ => "" }
+    tail(n, 200)
+}
+
+/// Every address the server answers. The tests walk this list too.
+pub fn route_list() -> Vec<(http.Method, str, u32)> {
+    [
+        (.Get, "/", 0),
+        (.Get, "/api/state", 1),
+        (.Get, "/api/elements", 2),
+        (.Get, "/api/flows", 3),
+        (.Post, "/api/flows", 4),
+        (.Post, "/api/flows/{id}/delete", 5),
+        (.Get, "/api/libraries", 6),
+        (.Post, "/api/libraries", 7),
+        (.Post, "/api/libraries/{id}/delete", 8),
+        (.Get, "/api/files/{id}", 9),
+        (.Post, "/api/files/{id}/retry", 10),
+        (.Post, "/api/files/{id}/cancel", 11),
+        (.Post, "/api/files/{id}/forget", 12),
+        (.Get, "/api/files/{id}/log", 13),
+        (.Post, "/api/scan", 14),
+        (.Post, "/api/pause", 15),
+        (.Post, "/api/resume", 16),
+        (.Get, "/api/settings", 17),
+        (.Post, "/api/settings", 18),
+        (.Get, "/api/flows/{id}/history", 19),
+        (.Get, "/api/tasks", 20),
+        (.Post, "/api/tasks", 21),
+        (.Post, "/api/tasks/{id}/delete", 22),
+        (.Post, "/api/tasks/{id}/run", 23),
+        (.Post, "/hook/{token}", HOOK_ROUTE),
+        (.Get, "/api/torrents", 25),
+        (.Post, "/api/torrents/check", 26),
+        (.Get, "/api/torrents/settings", 27),
+        (.Post, "/api/torrents/settings", 28),
+        (.Post, "/api/torrents/{id}/link", 29),
+        (.Post, "/api/torrents/{id}/undo", 30),
+        (.Post, "/api/torrents/search", 31),
+        (.Get, "/api/torrents/search", 32),
+        (.Post, "/api/torrents/{id}/preview", 33),
+        (.Post, "/api/torrents/{id}/fix", 34),
+        (.Post, "/api/torrents/{id}/unfix", 35),
+        (.Get, "/api/torrents/{id}/fix", 36),
+        (.Get, "/api/tidy", 37),
+        (.Post, "/api/tidy/movies", 38),
+        (.Post, "/api/tidy/shows", 39),
+        (.Post, "/api/login", LOGIN_ROUTE),
+        (.Post, "/api/logout", 41),
+        (.Get, "/api/me", 42),
+        (.Get, "/api/users", 43),
+        (.Post, "/api/users", 44),
+        (.Post, "/api/users/{id}/delete", 45),
+        (.Get, "/api/activity", 46),
+        (.Get, "/api/report", 47),
+        (.Post, "/api/password", 48),
+    ]
+}
+
+pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", 0)?
-        b.add(.Get, "/api/state", 1)?
-        b.add(.Get, "/api/elements", 2)?
-        b.add(.Get, "/api/flows", 3)?
-        b.add(.Post, "/api/flows", 4)?
-        b.add(.Post, "/api/flows/{id}/delete", 5)?
-        b.add(.Get, "/api/libraries", 6)?
-        b.add(.Post, "/api/libraries", 7)?
-        b.add(.Post, "/api/libraries/{id}/delete", 8)?
-        b.add(.Get, "/api/files/{id}", 9)?
-        b.add(.Post, "/api/files/{id}/retry", 10)?
-        b.add(.Post, "/api/files/{id}/cancel", 11)?
-        b.add(.Post, "/api/files/{id}/forget", 12)?
-        b.add(.Get, "/api/files/{id}/log", 13)?
-        b.add(.Post, "/api/scan", 14)?
-        b.add(.Post, "/api/pause", 15)?
-        b.add(.Post, "/api/resume", 16)?
-        b.add(.Get, "/api/settings", 17)?
-        b.add(.Post, "/api/settings", 18)?
-        b.add(.Get, "/api/flows/{id}/history", 19)?
-        b.add(.Get, "/api/tasks", 20)?
-        b.add(.Post, "/api/tasks", 21)?
-        b.add(.Post, "/api/tasks/{id}/delete", 22)?
-        b.add(.Post, "/api/tasks/{id}/run", 23)?
-        b.add(.Post, "/hook/{token}", HOOK_ROUTE)?
-        b.add(.Get, "/api/torrents", 25)?
-        b.add(.Post, "/api/torrents/check", 26)?
-        b.add(.Get, "/api/torrents/settings", 27)?
-        b.add(.Post, "/api/torrents/settings", 28)?
-        b.add(.Post, "/api/torrents/{id}/link", 29)?
-        b.add(.Post, "/api/torrents/{id}/undo", 30)?
-        b.add(.Post, "/api/torrents/search", 31)?
-        b.add(.Get, "/api/torrents/search", 32)?
-        b.add(.Post, "/api/torrents/{id}/preview", 33)?
-        b.add(.Post, "/api/torrents/{id}/fix", 34)?
-        b.add(.Post, "/api/torrents/{id}/unfix", 35)?
-        b.add(.Get, "/api/torrents/{id}/fix", 36)?
-        b.add(.Get, "/api/tidy", 37)?
-        b.add(.Post, "/api/tidy/movies", 38)?
-        b.add(.Post, "/api/tidy/shows", 39)?
+        for r in route_list() { b.add(r.0, r.1, r.2)? }
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         // A webhook's caller has no password; the secret in the address stands in for it.
         let hook = req.route_id() == HOOK_ROUTE && req.method() is .Post && std.text.from_utf8_lossy(req.path()).starts_with("/hook/")
-        if !hook && !allowed(req, password) {
-            return http.Response.text(401, move "Password needed.").with_header("www-authenticate", "Basic realm=\"bloodflow\"")
-        }
-        if http.unmatched_response(req) is .Some(r) { return r }
-        // Another site's page cannot send this header without permission, so it cannot act as the user.
-        if !hook && req.method() is .Post && req.header("x-bloodflow").is_none() {
-            return http.Response.text(403, move "Missing x-bloodflow header.")
-        }
-        try { answer(req, folders)? } catch {
+        try { guarded(req, folders, password, hook)? } catch {
             BadInput { message } => http.Response.text(422, message.clone()),
             e => http.Response.text(500, "Database error: ${std.text.show(e)}"),
         }
     }
+}
+
+fn guarded(req: http.Request, folders: Folders, password: str, hook: bool) -> http.Response needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
+    let nobody = Who { id: 0, name: "webhook", role: 0 }
+    if hook { return answer(req, folders, nobody)? }
+    let accounts = user_count()? > 0
+    let who = who_is(req, password)?
+    if http.unmatched_response(req) is .Some(r) { return if who.is_some() { r } else { http.Response.text(401, move "Log in first.") } }
+    let bare = req.method() is .Post && req.header("x-bloodflow").is_none()
+    // The page itself holds no secrets, and shows the login form.
+    if accounts && req.route_id() == 0 { return answer(req, folders, nobody)? }
+    if accounts && req.route_id() == LOGIN_ROUTE && !bare { return log_in(req)? }
+    let .Some(w) = who else {
+        if !accounts && password.is_empty() { return http.Response.text(403, move "Open this page as localhost, or set BF_PASSWORD.") }
+        let r = http.Response.text(401, move "Log in first.")
+        // The browser's own password box is only for BF_PASSWORD.
+        return if accounts { r } else { r.with_header("www-authenticate", "Basic realm=\"bloodflow\"") }
+    }
+    // Another site's page cannot send this header without permission, so it cannot act as the user.
+    if bare { return http.Response.text(403, move "Missing x-bloodflow header.") }
+    let route = req.route_id()
+    if route != 0 && w.role < role_for(route) { return http.Response.text(403, move "Your account is not allowed to do that.") }
+    let out = answer(req, folders, w)?
+    if req.method() is .Post && out.status < 300 && !action_name(route).is_empty() { note(w.name, action_name(route), subject(req))? }
+    out
 }

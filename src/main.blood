@@ -8,20 +8,20 @@ fn env_number(name: str, fallback: u64, max: u64) -> u64 needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs, LiveSessions } {
         let f = Folders.under(std.sys.Env.var("BF_DATA") ?? "/data")
         let password = std.sys.Env.var("BF_PASSWORD") ?? ""
         let open = (std.sys.Env.var("BF_HOST") ?? "127.0.0.1") == "0.0.0.0"
         let port = env_number("BF_PORT", 19200, 65535).to_u16()
         let workers = env_number("BF_WORKERS", 1, 32)
-        if open && password.is_empty() {
-            std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD: flows can run programs, so an open page would let anyone on the network do that")
-            return 2
-        }
         try {
             f.create()?
             provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{}) } {
                 let _ = sql.migrate(migrations())?
+                if open && password.is_empty() && user_count()? == 0 {
+                    std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD or a user account: flows can run programs, so an open page would let anyone on the network do that")
+                    return 2
+                }
                 let back = requeue_interrupted()?
                 if back > 0 { std.sys.Stdio.eprintln("$back interrupted files are back in the queue") }
                 provide { WebApp(f, password) } {

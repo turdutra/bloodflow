@@ -96,6 +96,10 @@ CREATE TABLE tidy_moves(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL
   dev INTEGER NOT NULL, inode INTEGER NOT NULL, made INTEGER NOT NULL);
 CREATE INDEX tidy_moves_by_hash ON tidy_moves(hash);
 "# },
+        sql.Migration { version: 8, name: "users and activity", up: r#"
+CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, role INTEGER NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE activity(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, who TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
+"# },
     ]
 }
 

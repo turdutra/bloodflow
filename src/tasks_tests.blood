@@ -15,7 +15,7 @@ test "tasks are due at the right time" {
 }
 
 test "a task gets what caused it, and its result is kept" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs, LiveSessions } {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
         let _ = sql.migrate(migrations())?
@@ -52,7 +52,7 @@ test "a cancelled program is stopped at once" {
 }
 
 test "a webhook needs only its own secret, and everything else still needs the password" {
-    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
         let _ = sql.migrate(migrations())?
         let token = "0123456789abcdef0123456789abcdef"
         let id = save_task(a_task("webhook", 1, "true"), token)?

@@ -1,7 +1,7 @@
 namespace bloodflow
 
 test "routes agree, writes need the header, and a password is enforced" {
-    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
         let _ = sql.migrate(migrations())?
         provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
             assert http.call(.Get, "/api/state").status == 200
