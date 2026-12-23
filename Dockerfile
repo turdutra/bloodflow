@@ -27,6 +27,6 @@ USER 568:568
 ENV BF_DATA=/data BF_HOST=0.0.0.0 BF_PORT=19200
 EXPOSE 19200
 VOLUME /data
-# Any answer counts, a login request included. A node has no page, so it is only checked as a server.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD [ -n "$BF_SERVER" ] || curl -s -o /dev/null "http://127.0.0.1:${BF_PORT}/"
+# Any answer counts, a login request included.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD curl -s -o /dev/null "http://127.0.0.1:${BF_PORT}/"
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bloodflow"]

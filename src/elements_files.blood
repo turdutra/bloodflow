@@ -140,7 +140,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             let dir = if below.is_empty() || below == "/" || below == "." { to } else { std.path.join(to, below) }
             let target = std.path.join(dir, name)
             r.may_change(target)?
-            copy_marked(r.working, target, r.mark, "", "")?
+            copy_checked(r.working, target, "", "")?
             1
         },
         "file.zip" => {
@@ -162,7 +162,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
                 // Everything counts here, hidden files too.
                 let found = entry_files(parent_dir(folder), file_name(folder))?
                 for x in found { if exists(std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone())) { fail step_error("${x.name} already exists in $to") } }
-                for x in found { copy_marked(std.path.join(parent_dir(folder), x.name), std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone()), r.mark, "", "")? }
+                for x in found { copy_checked(std.path.join(parent_dir(folder), x.name), std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone()), "", "")? }
                 return .Some(1)
             }
             let _ = capture("python3", ["-I", "-c", UNPACK, r.working.clone(), to], 86400)?

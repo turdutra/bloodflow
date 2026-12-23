@@ -1,10 +1,11 @@
 /// A backup file to download and restore, and a daily copy of the database.
 namespace bloodflow
 
+@derive(std.Json) pub struct NamedFlow { name: str, doc: str }
 @derive(std.Json) pub struct BackupLibrary { flow: str, library: Library }
 
 /// Everything a person set up. It holds passwords and keys, as a restore would be useless without
-/// them. Not in it: the file queue, torrents, users and nodes; the daily copy has those.
+/// them. Not in it: the file queue, torrents and users; the daily copy has those.
 @derive(std.Json)
 pub struct Backup {
     app: str,

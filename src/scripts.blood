@@ -48,7 +48,7 @@ pub fn delete_script(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     ""
 }
 
-/// Puts the code into the steps that ask for it, just before a flow runs, so a node needs nothing else.
+/// Puts the code into the steps that ask for it, just before a flow runs.
 pub fn with_scripts(doc: str) -> str needs { sql.Db } fails { sql.Error } {
     if !doc.contains("tool.shared_script") { return doc.clone() }
     let f = try { std.json.decode<Flow>(doc)? } catch { _ => return doc.clone() }

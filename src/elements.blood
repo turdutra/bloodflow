@@ -58,7 +58,6 @@ fn core_steps() -> Vec<Element> {
         el("input.video", "Input", "Video file", next, []),
         el("flow.goto", "Logic", "Go to flow", [], [f("flow", "Flow", "flow", "")]),
         el("flow.run", "Logic", "Run flow, then continue", next, [f("flow", "Flow name", "text", "")]),
-        el("logic.node", "Logic", "Running on node", yes_no, [f("list", "Node names, separated by commas (server is this machine)", "text", "server")]),
         el("logic.complete", "Logic", "Complete flow", [], []),
         el("logic.fail", "Logic", "Fail flow", [], [f("reason", "Reason", "text", "Stopped by the flow")]),
         el("logic.extension", "Logic", "File extension is", yes_no, [f("list", "Extensions, separated by commas", "text", "mkv,mp4")]),
@@ -112,7 +111,6 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             1
         },
         "logic.complete" => 0,
-        "logic.node" => yes(list_has(n.opt("list", "server"), r.lookup("node") ?? "server")),
         "flow.goto" | "flow.run" => fail step_error("this step only works inside a running flow"),
         "logic.fail" => fail StepError { message: r.expand(n.opt("reason", "Stopped by the flow")) },
         "logic.extension" => yes(list_has(n.opt("list", ""), extension(r.working))),
@@ -147,13 +145,13 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "tool.command" => command_step(n, mut r)?,
         "file.copy" => {
-            copy_marked(r.working, destination(n, r)?, r.mark, "", "")?
+            copy_checked(r.working, destination(n, r)?, "", "")?
             1
         },
         "file.move" => {
             let to = destination(n, r)?
             r.may_change(r.working)?
-            copy_marked(r.working, to, r.mark, "", "")?
+            copy_checked(r.working, to, "", "")?
             try { std.sys.Fs.remove(r.working)? } catch { e => fail io_step(e, "copied, but could not remove the source") }
             r.working = to
             1
@@ -166,7 +164,7 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "file.replace" => {
             r.may_change(r.original)?
-            r.working = replace_original(r.working, r.original, r.trash, r.mark)?
+            r.working = replace_original(r.working, r.original, r.trash)?
             1
         },
         "file.reset" => {

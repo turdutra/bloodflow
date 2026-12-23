@@ -45,8 +45,6 @@ pub struct Run {
     /// Numbers the scratch files, so no two steps share a name.
     serial: u64,
     guard: Guard,
-    /// Set on a node: the start of its lease.
-    mark: str,
     /// Minutes to wait before trying again; 0 means done.
     later: i64,
 }
@@ -82,7 +80,6 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         builder: Builder.empty(),
         serial: 0,
         guard: Guard { folders: [], except: [] },
-        mark: "",
         later: 0,
     }
 }

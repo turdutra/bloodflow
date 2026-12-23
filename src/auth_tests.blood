@@ -7,7 +7,7 @@ fn as_user(token: str) -> str { "${POST_HEAD}cookie: other=1; bf_session=$token\
 fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
 
 /// An address with its parameter filled in by something harmless.
-fn sample(path: str) -> str { path.replace("{id}", "999").replace("{at}", "0").replace("{token}", "ffffffffffffffffffffffffffffffff") }
+fn sample(path: str) -> str { path.replace("{id}", "999").replace("{token}", "ffffffffffffffffffffffffffffffff") }
 
 test "every address is closed to strangers and to roles below its own" {
     provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
@@ -20,13 +20,6 @@ test "every address is closed to strangers and to roles below its own" {
             for r in route_list() {
                 let path = sample(r.1)
                 let open = r.2 == 0 || r.2 == LOGIN_ROUTE || r.2 == HOOK_ROUTE
-                if node_route(r.2) {
-                    // Nodes have their own token; neither a stranger nor an admin gets in without it.
-                    Sessions.open("adm", Who { id: 1, name: "boss", role: ADMIN }, now)
-                    assert http.call(r.0, path, as_user("adm"), "{}").status == 401
-                    assert http.call(r.0, path, "authorization: Bearer ffffffffffffffffffffffffffffffffffffffff\r\n", "{}").status == 401
-                    continue
-                }
                 let stranger = http.call(r.0, path, "${POST_HEAD}host: localhost\r\n", "{}").status
                 if open { assert stranger != 403 } else { assert stranger == 401 }
                 if open { continue }

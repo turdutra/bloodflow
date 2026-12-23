@@ -12,11 +12,10 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Careful replacing.** A new file is decoded from start to end and compared with the original before it takes its place. Originals go to a trash folder.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.
-- **Nodes.** Other machines can do the work.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
 - **Accounts**, tasks, webhooks, schedules and reports.
 
-A fresh server uses about 11 MB of memory when idle. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026.
+A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own and the rest is the program file. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026.
 
 ## Install on TrueNAS or with Docker
 
@@ -42,16 +41,15 @@ Open `http://your-server:19200`. The browser asks for a login: any name, and the
 | `BF_HOST` | `127.0.0.1`, or `0.0.0.0` to open it to the network | `127.0.0.1`, in the image `0.0.0.0` |
 | `BF_PORT` | Port of the web page | `19200` |
 | `BF_PASSWORD` | A password for full access without an account | none |
-| `BF_WORKERS` | Files processed at once; `0` leaves all work to nodes | `1` |
+| `BF_WORKERS` | Files processed at once | `1` |
 | `BF_GPU_JOBS`, `BF_CPU_JOBS` | Video encodes at once on the graphics card, and on the processor. Other files wait their turn | no limit |
-| `BF_SERVER`, `BF_NODE_TOKEN`, `BF_NODE_NAME` | Makes this a node of another server | none |
 
 Opened to the network, it refuses to start without a password or an account, because flows can run programs.
 
 ## Good to know
 
 - **The trash grows** until you set a number of days under Settings. Give `/data` enough room for it and for the file being encoded.
-- **Use HTTPS**, through a reverse proxy, if others share your network. Passwords and node tokens are readable otherwise.
+- **Use HTTPS**, through a reverse proxy, if others share your network. Passwords are readable otherwise.
 - **Keep `/data` private.** Keys for other services are stored there unencrypted.
 - **Backups:** BloodFlow copies its database once a day to `backups` in its data folder and keeps seven. To go back to one, stop BloodFlow, remove `bloodflow.db-wal`, and put the copy in place of `bloodflow.db`. Settings can also save everything you set up to one file, to move to another server.
 - **On ZFS**, replacing a file right after an encode can pause for some seconds. It is waiting for the pool.

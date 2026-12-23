@@ -369,7 +369,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             for p in pages_in(folder)? {
                 let target = std.path.join(to, p[folder.len() + 1..p.len()].clone())
                 if exists(target) { fail step_error("$target already exists") }
-                copy_marked(p, target, r.mark, "", "")?
+                copy_checked(p, target, "", "")?
             }
             1
         },

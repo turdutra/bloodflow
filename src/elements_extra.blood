@@ -136,7 +136,7 @@ fn trickplay(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
         return
     }
     let folder = stills(n, ",tile=10x10", "%d.jpg", mut r)?
-    for p in files_in(folder, "jpg", false)? { copy_marked(p, std.path.join(to, file_name(p)), r.mark, "", "")? }
+    for p in files_in(folder, "jpg", false)? { copy_checked(p, std.path.join(to, file_name(p)), "", "")? }
 }
 
 /// Roku's BIF format, which Emby reads: a header, an index of times and offsets, then the pictures.
@@ -153,7 +153,7 @@ fn bif(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails
     let folder = stills(n, "", "%d.jpg", mut r)?
     let made = r.scratch("bif")
     let _ = tool("python3", "python3", ["-I", "-c", MAKE_BIF, folder, made.clone(), "${(every * 1000.0).to_u64()}"], 600)?
-    copy_marked(made, to, r.mark, "", "")?
+    copy_checked(made, to, "", "")?
 }
 
 @derive(std.Json) struct MbArtist { name: str = "", joinphrase: str = "" }

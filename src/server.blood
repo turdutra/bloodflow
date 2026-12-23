@@ -71,8 +71,6 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
             if n > 0 { std.sys.Stdio.eprintln("${l.name}: $n files queued") }
             last.insert(l.id, now_s())
         }
-        let taken = expire_leases(f) ?? 0
-        if taken > 0 { std.sys.Stdio.eprintln("$taken files taken back from nodes that stopped answering") }
         if now_s() - swept >= 3600 {
             let days = try { read_settings()?.trash_days } catch { _ => 0 }
             let gone = empty_trash(f.trash, days)
@@ -101,7 +99,6 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
 }
 
 /// What a run came to. `at` is the path to remember the file by.
-@derive(std.Json)
 pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0 }
 
 /// Properties travel as variables called prop.name while a flow runs.
@@ -116,7 +113,7 @@ fn kept_props(r: Run) -> Map<str, str> {
     out
 }
 
-/// Sends one file through a flow, on the server or on a node.
+/// Sends one file through a flow.
 pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
     let path = r.original.clone()
     std.sys.Fs.remove_tree(r.temp) ?? ()
@@ -180,8 +177,7 @@ fn stat_pair(path: str) -> (i64, i64) needs { std.sys.Fs } {
 
 /// Runs `n` workers until the server stops.
 pub fn run_workers(f: Folders, n: u64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } {
-    if n == 0 { return }
-    if n == 1 { return work_loop(f) }
+    if n <= 1 { return work_loop(f) }
     scope {
         let one = fork { work_loop(f) }
         run_workers(f, n - 1)

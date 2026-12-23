@@ -207,3 +207,24 @@ test "seek previews have the layout the players read" {
         assert out == "True 0 5 5000" || out == "True 0 6 5000"
     }
 }
+
+test "two passes reach the wanted size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 12)?
+        put(t, ["run/x"])?
+        for codec in ["hevc", "h264"] {
+            let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+            build([("ff.video", [("codec", codec.clone()), ("skip_same", "no"), ("preset", "veryfast")]), ("ff.bitrate", [("kbps", "300"), ("passes", "2")])], mut r)?
+            let bits = size_of(r.working)?.to_f64() * 8.0 / 12.0 / 1000.0
+            assert bits > 200.0 && bits < 480.0
+        }
+        let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.video", [("device", "nvidia"), ("skip_same", "no")], mut r)?
+        let _ = step("ff.bitrate", [("passes", "2")], mut r)?
+        assert refuses("ff.run", [], mut r)
+    }
+}
