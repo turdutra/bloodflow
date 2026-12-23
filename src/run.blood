@@ -39,6 +39,26 @@ pub struct Run {
     builder: Builder,
     /// Numbers the scratch files, so no two steps share a name.
     serial: u64,
+    guard: Guard,
+}
+
+/// Folders whose files belong to torrents. Nothing there may be moved, replaced or deleted.
+pub struct Guard {
+    folders: Vec<str>,
+    /// Library folders, which stay writable even when a downloads folder contains them.
+    except: Vec<str>,
+}
+
+fn inside(path: str, folder: str) -> bool { !folder.is_empty() && (path == folder || path.starts_with(if folder == "/" { "/" } else { "$folder/" })) }
+
+pub fn Guard.covers(g: Guard, path: str) -> bool {
+    let p = std.path.normalize(path)
+    g.folders.any({ f => inside(p, f) }) && !g.except.any({ e => inside(p, e) })
+}
+
+/// Refuses to change a file a torrent client looks after.
+pub fn Run.may_change(r: Run, path: str) fails { StepError } {
+    if r.guard.covers(path) { fail step_error("$path is in a torrent's download folder, so it is left alone") }
 }
 
 pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
@@ -52,6 +72,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         fail_reason: "",
         builder: Builder.empty(),
         serial: 0,
+        guard: Guard { folders: [], except: [] },
     }
 }
 

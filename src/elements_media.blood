@@ -146,6 +146,7 @@ pub fn media_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sy
         "video.extract_subs" => extract_subtitles(n, mut r)?,
         "video.thumbnail" => {
             let to = full_path(r.expand(n.opt("path", "")))?
+            if exists(to) { r.may_change(to)? }
             let at = probe(r.working)?.seconds() * std.num.clamp(number(n, "percent", "20"), 0.0, 99.0) / 100.0
             let film = r.working.clone()
             make(mut r, "jpg", ["-ss", "$at"], ["-map", "0:v:0", "-frames:v", "1", "-update", "1", "-vf", "scale=${number(n, "width", "640").to_u64()}:-2"], 0.0)?

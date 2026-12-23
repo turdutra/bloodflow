@@ -33,6 +33,7 @@ pub fn file_steps() -> Vec<Element> {
             pick("language", "Language", "sh", ["sh", "bash", "python3", "node"]),
             f("code", "Code. BF_FILE in the environment is the file; print var:name=value to set a variable", "area", ""),
             f("timeout", "Time limit (seconds)", "number", "3600"),
+            own_copy_field(),
         ]),
     ]
 }
@@ -105,12 +106,14 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             1
         },
         "file.delete_original" => {
+            r.may_change(r.original)?
             Monitor.log("original kept at ${keep_in_trash(r.original, r.trash)?}")
             try { std.sys.Fs.remove(r.original)? } catch { e => fail io_step(e, "could not remove the original") }
             1
         },
         "file.delete_empty" => {
             let dir = parent_dir(r.original)
+            r.may_change(dir)?
             // The library's own folder always stays. rmdir refuses a folder with anything in it, so a
             // file that arrives at the last moment is safe; listing first and then removing is not.
             if dir == r.library_root || !dir.starts_with("${r.library_root}/") { 2 } else {
@@ -124,6 +127,9 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             }
         },
         "file.touch" => {
+            // Every name of a hard-linked file shares one time.
+            if names_of(r.working)? > 1 { fail step_error("this file shares its data with another name (a hard link), so its time is left alone") }
+            r.may_change(r.working)?
             try { std.sys.Fs.set_times(r.working, .Omit, .Now)? } catch { e => fail io_step(e, "could not change the time") }
             1
         },
@@ -132,7 +138,9 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             let below = if r.original.starts_with("${r.library_root}/") { parent_dir(r.original[r.library_root.len() + 1..r.original.len()].clone()) } else { "" }
             let name = if r.working == r.original { file_name(r.original) } else { "${stem(r.original)}.${extension(r.working)}" }
             let dir = if below.is_empty() || below == "/" || below == "." { to } else { std.path.join(to, below) }
-            copy_safely(r.working, std.path.join(dir, name))?
+            let target = std.path.join(dir, name)
+            r.may_change(target)?
+            copy_safely(r.working, target)?
             1
         },
         "file.zip" => {
@@ -192,7 +200,20 @@ fn rename_working(name: str, mut r: Run) needs { std.sys.Fs } fails { StepError 
 }
 
 /// Values reach the script through its environment, never pasted into its code.
+/// A script can write into the file it is given. When that file's data is shared with another name,
+/// such as a torrent that is still seeding, the script works on a copy instead.
+fn own_copy(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if n.opt("own_copy", "yes") != "yes" || !exists(r.working) { return }
+    if names_of(r.working)? < 2 && !r.guard.covers(r.working) { return }
+    Monitor.log("this file is shared with a torrent or another name, so the script gets a copy")
+    r.serial += 1
+    let to = std.path.join(std.path.join(r.temp, "own-${r.serial}"), file_name(r.working))
+    copy_safely(r.working, to)?
+    r.working = to
+}
+
 fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    own_copy(n, mut r)?
     let language = n.opt("language", "sh")
     let path = r.scratch("script")
     let env: Vec<str> = ["BF_FILE=${r.working}", "BF_ORIGINAL=${r.original}", "BF_LIBRARY=${r.library_root}", "BF_TEMP=${r.temp}"]

@@ -1,0 +1,129 @@
+/// Makes and undoes the hard links between a finished torrent and the library.
+/// It only ever adds names in the library, and only removes names it added itself.
+namespace bloodflow
+
+@derive(sql.Row)
+pub struct MadeLink { id: i64, hash: str, source: str, target: str, dev: i64, inode: i64 }
+
+@derive(sql.Row) struct LinkId { id: i64 }
+
+pub fn made_links(hash: str) -> Vec<MadeLink> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, hash, source, target, dev, inode FROM torrent_links WHERE hash = $hash ORDER BY id".query_as<MadeLink>()?
+}
+
+/// Library files that are still shared with a torrent. Flows leave them alone.
+pub fn linked_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out = Set.new<str>()
+    for t in sql"SELECT target FROM torrent_links".query_as<TargetRow>()? { let _ = out.insert(t.target.clone()) }
+    out
+}
+
+@derive(sql.Row) struct TargetRow { target: str }
+
+@derive(Copy, Eq) struct FileId { dev: i64, inode: i64 }
+
+/// Which data a name points at. A symbolic link is not followed, and does not count as a file.
+fn file_id(path: str) -> Option<FileId> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) || st.inode == 0 { return .None }
+    .Some(FileId { dev: st.dev.to_i64(), inode: st.inode.to_i64() })
+}
+
+/// The real place of `folder/name`, refused when a link inside the torrent leads out of it.
+fn real_source(folder: str, name: str) -> str needs { std.sys.Fs } fails { StepError } {
+    let path = std.path.join(folder, name)
+    let (real, top) = try { (std.sys.Fs.resolve(path)?, std.sys.Fs.resolve(folder)?) } catch { e => fail io_step(e, "could not find $path") }
+    if !real.starts_with(if top == "/" { "/" } else { "$top/" }) { fail step_error("$path leads outside the torrent's folder") }
+    real
+}
+
+/// The same check for the library side, on the part of the path that already exists.
+fn check_target(root: str, target: str) needs { std.sys.Fs } fails { StepError } {
+    let top = try { std.sys.Fs.resolve(root)? } catch { e => fail io_step(e, "could not find the library $root") }
+    let dir = parent_dir(target)
+    while !exists(dir) && dir.len() > root.len() { dir = parent_dir(dir) }
+    let real = try { std.sys.Fs.resolve(dir)? } catch { e => fail io_step(e, "could not read $dir") }
+    if real != top && !real.starts_with("$top/") { fail step_error("$dir leads outside the library") }
+}
+
+/// Links every planned file, or none. An existing library file is never replaced.
+pub fn link_plan(hash: str, plan: Plan, folder: str, root: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { StepError, sql.Error } {
+    if !plan.doubt.is_empty() { fail StepError { message: "not linked: ${plan.doubt}" } }
+    let todo: Vec<(str, str, FileId)> = []
+    for l in plan.links {
+        if !sound_source(l.from) || !sound_path(l.to) { fail step_error("'${l.to}' is not a usable name") }
+        let source = real_source(folder, l.from)?
+        let target = std.path.join(root, l.to)
+        check_target(root, target)?
+        let .Some(id) = file_id(source) else { fail step_error("$source is not a plain file") }
+        if exists(target) {
+            let same = file_id(target) is .Some(there) && there == id
+            if !same { fail step_error("$target already exists, so nothing was linked") }
+        }
+        todo.push((source, target, id))
+    }
+    let made: Vec<MadeLink> = []
+    let now = now_s()
+    for t in todo {
+        // Already the same file, perhaps linked by hand: not ours to undo.
+        if exists(t.1) { continue }
+        // Recorded first, so a crash can never leave a link nobody knows about.
+        let id = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES($hash, ${t.0}, ${t.1}, ${t.2.dev}, ${t.2.inode}, $now) RETURNING id".returning_one<LinkId>()?.id
+        made.push(MadeLink { id, hash: hash.clone(), source: t.0.clone(), target: t.1.clone(), dev: t.2.dev, inode: t.2.inode })
+        let failed = try {
+            std.sys.Fs.make_dir_all(parent_dir(t.1))?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(t.0), std.path.OsPath.from_str(t.1))?
+            ""
+        } catch { std.sys.IoError { kind, path } => std.text.show(std.sys.io(kind, path)) }
+        if !failed.is_empty() {
+            for m in made { let _ = unlink(m)? }
+            let why = link_trouble(folder, root)
+            fail StepError { message: if why.is_empty() { "could not link ${t.1}: $failed" } else { why } }
+        }
+    }
+    todo.len()
+}
+
+/// Takes one library name away again. Says why when it must stay.
+fn unlink(m: MadeLink) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ours = FileId { dev: m.dev, inode: m.inode }
+    let why = match file_id(m.target) {
+        .None => if exists(m.target) { "${m.target} is no longer a plain file, so it stays" } else { "" },
+        .Some(there) => {
+            if there != ours { "${m.target} has been replaced since, so it stays" }
+            // The last name of the data is never removed.
+            else if !(file_id(m.source) is .Some(s) && s == ours) { "${m.target} may be the only copy left, so it stays" }
+            else {
+                try {
+                    std.sys.Fs.remove(m.target)?
+                    ""
+                } catch { std.sys.IoError { .. } => "${m.target} could not be removed" }
+            }
+        },
+    }
+    if why.is_empty() { let _ = sql"DELETE FROM torrent_links WHERE id = ${m.id}".exec()? }
+    why
+}
+
+/// Undoes every link of a torrent and tidies folders that became empty.
+pub fn undo_links(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let kept: Vec<str> = []
+    for m in made_links(hash)? {
+        let why = unlink(m)?
+        if !why.is_empty() {
+            kept.push(why)
+            continue
+        }
+        // rmdir refuses a folder with anything in it; the library folder itself is never tried.
+        let dir = parent_dir(m.target)
+        while dir.starts_with("$root/") {
+            let gone = try {
+                let _ = capture("rmdir", ["--", dir.clone()], 30)?
+                true
+            } catch { StepError { .. } => false }
+            if !gone { break }
+            dir = parent_dir(dir)
+        }
+    }
+    kept
+}

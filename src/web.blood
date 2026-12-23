@@ -188,6 +188,10 @@ fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, 
             put_setting("torrents", std.json.encode(s))?
             done()
         },
+        29 | 30 => {
+            Jobs.ask_torrent(if req.route_id() == 29 { "link" } else { "undo" }, req.param(0) ?? "")
+            done()
+        },
         HOOK_ROUTE => {
             let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
             let body = body_text(req)?
@@ -242,6 +246,8 @@ pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs
         b.add(.Post, "/api/torrents/check", 26)?
         b.add(.Get, "/api/torrents/settings", 27)?
         b.add(.Post, "/api/torrents/settings", 28)?
+        b.add(.Post, "/api/torrents/{id}/link", 29)?
+        b.add(.Post, "/api/torrents/{id}/undo", 30)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

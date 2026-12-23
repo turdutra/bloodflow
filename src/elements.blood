@@ -30,6 +30,9 @@ fn pick(key: str, label: str, default: str, options: Vec<str>) -> Field {
     Field { key: key.clone(), label: label.clone(), input: "select", default: default.clone(), options: options.clone() }
 }
 
+/// Shared by the steps that run other people's code.
+fn own_copy_field() -> Field { pick("own_copy", "Work on a copy if the file is hard-linked or seeding", "yes", ["yes", "no"]) }
+
 fn el(kind: str, group: str, label: str, outputs: Vec<str>, fields: Vec<Field>) -> Element {
     Element { kind: kind.clone(), group: group.clone(), label: label.clone(), outputs: outputs.clone(), fields: fields.clone() }
 }
@@ -64,7 +67,7 @@ fn core_steps() -> Vec<Element> {
         el("tool.log", "Tools", "Write to log", next, [f("text", "Text", "text", "{file.Name}")]),
         el("tool.sleep", "Tools", "Wait", next, [f("seconds", "Seconds", "number", "1")]),
         el("tool.command", "Tools", "Run a program", ["Exit code 0", "Other exit code"], [
-            f("program", "Program", "text", ""), f("args", "Arguments, one per line", "area", ""), f("timeout", "Time limit (seconds)", "number", "3600"),
+            f("program", "Program", "text", ""), f("args", "Arguments, one per line", "area", ""), f("timeout", "Time limit (seconds)", "number", "3600"), own_copy_field(),
         ]),
         el("file.copy", "Files", "Copy file", next, [f("to", "Destination folder", "text", ""), f("name", "File name", "text", "{file.Name}")]),
         el("file.move", "Files", "Move file", next, [f("to", "Destination folder", "text", ""), f("name", "File name", "text", "{file.Name}")]),
@@ -137,24 +140,27 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             }
             1
         },
-        "tool.command" => command_step(n, r)?,
+        "tool.command" => command_step(n, mut r)?,
         "file.copy" => {
             copy_safely(r.working, destination(n, r)?)?
             1
         },
         "file.move" => {
             let to = destination(n, r)?
+            r.may_change(r.working)?
             copy_safely(r.working, to)?
             try { std.sys.Fs.remove(r.working)? } catch { e => fail io_step(e, "copied, but could not remove the source") }
             r.working = to
             1
         },
         "file.write_text" => {
-            let path = r.expand(n.opt("path", ""))
-            try { std.sys.write_text(path, r.expand(n.opt("text", "")))? } catch { e => fail io_step(e, "could not write $path") }
+            let path = full_path(r.expand(n.opt("path", "")))?
+            if exists(path) { r.may_change(path)? }
+            write_fresh(path, r.expand(n.opt("text", "")))?
             1
         },
         "file.replace" => {
+            r.may_change(r.original)?
             r.working = replace_original(r.working, r.original, r.trash)?
             1
         },
@@ -187,7 +193,9 @@ fn destination(n: Node, r: Run) -> str fails { StepError } {
     if !dir.starts_with("/") { fail step_error("the destination must be a full path") }
     let name = r.expand(n.opt("name", "{file.Name}"))
     if name.contains("/") || name.is_empty() || name == ".." { fail step_error("'$name' is not a file name") }
-    std.path.join(dir, name)
+    let to = std.path.join(dir, name)
+    r.may_change(to)?
+    to
 }
 
 fn remember_video(p: Probe, mut r: Run) {
@@ -203,7 +211,8 @@ fn remember_video(p: Probe, mut r: Run) {
 }
 
 /// Runs a program directly, never through a shell, so a file name cannot become a command.
-fn command_step(n: Node, r: Run) -> i64 needs { std.sys.Process, Monitor } fails { StepError } {
+fn command_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    own_copy(n, mut r)?
     let program = r.expand(n.opt("program", ""))
     let cmd = std.sys.command(program)
     for line in n.opt("args", "").lines() { if !line.is_empty() { std.sys.arg(mut cmd, r.expand(line)) } }

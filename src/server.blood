@@ -34,7 +34,10 @@ pub fn walk(root: str) -> Vec<str> needs { std.sys.Fs, Jobs } {
 pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
     let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
     let queued: u64 = 0
+    let shared = linked_targets()?
     for path in walk(l.path) {
+        // Still seeding: a flow would only make a second copy.
+        if shared.contains(path) { continue }
         // The app's own folders may sit inside a library.
         if path.starts_with("${f.data}/") { continue }
         if !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
@@ -93,6 +96,7 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
     let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
     let r = Run.new(file.path, root, temp, f.trash)
+    r.guard = torrent_guard()?
     let end: Outcome = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } {
         Monitor.log("file ${file.path}")
         if doc is .Some(text) {

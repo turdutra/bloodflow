@@ -1,0 +1,186 @@
+/// Everything here happens inside the test's own temporary folder.
+namespace bloodflow
+
+fn simple_plan(links: Vec<(str, str)>) -> Plan { Plan { links: [Link { from: l.0.clone(), to: l.1.clone() } for l in links], left: [], doubt: "" } }
+
+fn why_not(hash: str, p: Plan, folder: str, root: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    try {
+        let _ = link_plan(hash, p, folder, root)?
+        ""
+    } catch {
+        StepError { message } => message.clone(),
+        _ => ?,
+    }
+}
+
+test "links share the data, and undo removes only what was made" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let dl = t.join("dl")?
+        let lib = t.join("lib")?
+        std.sys.Fs.make_dir_all(t.join("dl/F")?)?
+        std.sys.Fs.make_dir_all(t.join("lib/Kept (1999)")?)?
+        std.sys.write_text(t.join("dl/F/a.mkv")?, "film")?
+        std.sys.write_text(t.join("dl/F/a.srt")?, "subs")?
+        let p = simple_plan([("F/a.mkv", "F (2020)/F (2020).mkv"), ("F/a.srt", "F (2020)/F (2020).eng.srt")])
+        assert link_plan("h", p, dl, lib)? == 2
+        assert file_id(t.join("lib/F (2020)/F (2020).mkv")?) == file_id(t.join("dl/F/a.mkv")?)
+        assert linked_targets()?.contains(t.join("lib/F (2020)/F (2020).mkv")?)
+        assert link_plan("h", p, dl, lib)? == 2
+        assert made_links("h")?.len() == 2
+
+        // Someone's own file in the same folder keeps the folder alive.
+        std.sys.write_text(t.join("lib/F (2020)/poster.jpg")?, "mine")?
+        assert undo_links("h", lib)?.is_empty()
+        assert made_links("h")?.is_empty()
+        assert std.sys.Fs.list(t.join("lib/F (2020)")?)?.len() == 1
+        assert std.sys.Fs.read_text(t.join("dl/F/a.mkv")?)? == "film"
+        std.sys.Fs.remove(t.join("lib/F (2020)/poster.jpg")?)?
+        let _ = link_plan("h", p, dl, lib)?
+        assert undo_links("h", lib)?.is_empty()
+        assert !exists(t.join("lib/F (2020)")?)
+        assert exists(t.join("lib/Kept (1999)")?)
+        assert exists(t.join("dl/F/a.srt")?)
+    }
+}
+
+test "an existing library file is never replaced, and a half-made set is taken back" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        std.sys.Fs.make_dir_all(t.join("dl")?)?
+        std.sys.Fs.make_dir_all(t.join("lib/B")?)?
+        std.sys.write_text(t.join("dl/a")?, "a")?
+        std.sys.write_text(t.join("dl/b")?, "b")?
+        std.sys.write_text(t.join("lib/B/b")?, "someone else's")?
+        assert why_not("h", simple_plan([("a", "A/a"), ("b", "B/b")]), t.join("dl")?, t.join("lib")?)?.contains("already exists")
+        assert !exists(t.join("lib/A")?)
+        assert std.sys.Fs.read_text(t.join("lib/B/b")?)? == "someone else's"
+        // The second target needs a folder where the first put a file, so it fails half way.
+        assert !why_not("h", simple_plan([("a", "C"), ("b", "C/b")]), t.join("dl")?, t.join("lib")?)?.is_empty()
+        assert !exists(t.join("lib/C")?)
+        assert made_links("h")?.is_empty()
+    }
+}
+
+test "undo keeps a replaced file and the last copy" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let (dl, lib) = (t.join("dl")?, t.join("lib")?)
+        std.sys.Fs.make_dir_all(dl)?
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.write_text(t.join("dl/a")?, "a")?
+        std.sys.write_text(t.join("dl/b")?, "b")?
+        let _ = link_plan("h", simple_plan([("a", "a"), ("b", "b")]), dl, lib)?
+        write_fresh(t.join("lib/a")?, "transcoded")?
+        std.sys.Fs.remove(t.join("dl/b")?)?
+        let kept = undo_links("h", lib)?
+        assert kept.len() == 2
+        assert std.sys.Fs.read_text(t.join("lib/a")?)? == "transcoded"
+        assert std.sys.Fs.read_text(t.join("lib/b")?)? == "b"
+        assert std.sys.Fs.read_text(t.join("dl/a")?)? == "a"
+    }
+}
+
+test "links cannot lead out of the torrent or the library" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let (dl, lib) = (t.join("dl")?, t.join("lib")?)
+        for d in ["dl", "lib", "secret"] { std.sys.Fs.make_dir_all(t.join(d)?)? }
+        std.sys.write_text(t.join("secret/key")?, "x")?
+        std.sys.write_text(t.join("dl/a")?, "a")?
+        std.sys.Fs.symlink(t.join("secret")?, t.join("dl/out")?)?
+        std.sys.Fs.symlink(t.join("secret")?, t.join("lib/out")?)?
+        assert why_not("h", simple_plan([("out/key", "key")]), dl, lib)?.contains("outside the torrent")
+        assert why_not("h", simple_plan([("a", "out/a")]), dl, lib)?.contains("outside the library")
+        assert why_not("h", simple_plan([("../secret/key", "key")]), dl, lib)?.contains("not a usable name")
+        assert std.sys.Fs.list(t.join("secret")?)?.len() == 1
+    }
+}
+
+test "steps leave a torrent's files and shared data alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for d in ["dl", "lib", "run"] { std.sys.Fs.make_dir_all(t.join(d)?)? }
+        let seed = t.join("dl/seed.txt")?
+        let shared = t.join("lib/shared.txt")?
+        std.sys.write_text(seed, "seed")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(seed), std.path.OsPath.from_str(shared))?
+        let r = Run.new(seed, t.join("dl")?, t.join("run")?, t.join("trash")?)
+        r.guard = Guard { folders: [t.join("dl")?], except: [] }
+        assert refuses("file.move", [("to", t.join("lib")?)], mut r)
+        assert refuses("file.delete_original", [], mut r)
+        assert refuses("file.touch", [], mut r)
+        assert refuses("file.write_text", [("path", seed.clone()), ("text", "bad")], mut r)
+        std.sys.write_text(t.join("run/made.txt")?, "made")?
+        r.working = t.join("run/made.txt")?
+        assert refuses("file.replace", [], mut r)
+        assert !exists(t.join("trash")?)
+
+        // Outside the downloads, a hard-linked name may be replaced, but never written through.
+        let l = Run.new(shared, t.join("lib")?, t.join("run")?, t.join("trash")?)
+        assert refuses("file.touch", [], mut l)
+        assert step("tool.script", [("code", "echo ruined > \"$$BF_FILE\"")], mut l)? == 1
+        assert std.sys.Fs.read_text(l.working)? == "ruined\n"
+        assert step("file.write_text", [("path", shared.clone()), ("text", "new")], mut l)? == 1
+        assert std.sys.Fs.read_text(shared)? == "new"
+        assert std.sys.Fs.read_text(seed)? == "seed"
+        assert Guard { folders: ["/media"], except: ["/media/films"] }.covers("/media/dl/a")
+        assert Guard { folders: ["/media/dl"], except: [] }.covers("/media/films/../dl/a")
+        assert !Guard { folders: ["/media"], except: ["/media/films"] }.covers("/media/films/a")
+        assert !Guard { folders: ["/media/dl"], except: [] }.covers("/media/dl2/a")
+    }
+}
+
+test "a checked torrent is linked, tagged, skipped by scans, undone and then held back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert link_torrent("a1", s)?
+        assert !link_torrent("a8", s)?
+        assert row("a1")?.status == "linked"
+        let film = std.path.join(s.movies, "Film One (2020) [tmdbid-11]/Film One (2020) [tmdbid-11].mkv")
+        assert exists(film)
+        sync_tags(s, f)?
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert log.contains("POST /api/v2/torrents/addTags hashes=a1&tags=bf-linked")
+        assert log.contains("tags=bf-review")
+        assert !log.contains("delete")
+        assert list_has(row("a1")?.labels, "bf-linked")
+        sync_tags(s, f)?
+        assert std.sys.Fs.read_text(t.join("log")?)? == log
+
+        let films = Library { name: "films", path: s.movies.clone(), flow_id: 1, settle_s: 0 }
+        assert scan(films, f)? == 0
+        assert torrent_guard()?.covers(t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?)
+        assert !torrent_guard()?.covers(film)
+
+        // A new check keeps it linked; undo takes it out and holds it back.
+        let _ = check_torrents(f)?
+        assert row("a1")?.status == "linked"
+        assert undo_torrent("a1", s)?
+        assert !exists(film)
+        sync_tags(s, f)?
+        assert std.sys.Fs.read_text(t.join("log")?)?.contains("removeTags hashes=a1&tags=bf-linked")
+        assert std.sys.Fs.list(s.movies)?.is_empty()
+        let _ = check_torrents(f)?
+        assert row("a1")?.status == "ready"
+        assert row("a1")?.hold
+        assert exists(t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?)
+    }
+}

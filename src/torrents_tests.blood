@@ -17,12 +17,19 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
     def go(self):
         body=self.rfile.read(int(self.headers.get('content-length') or 0)).decode();p=u.urlparse(self.path);q=dict(u.parse_qsl(p.query))
-        open(out+'/log','a').write(self.command+' '+p.path+'\n')
+        open(out+'/log','a').write(self.command+' '+p.path+(' '+body if 'Tags' in p.path else '')+'\n')
         if p.path=='/api/v2/auth/login':
             f=dict(u.parse_qsl(body))
             return self.send(204,'',{'Set-Cookie':'QBT_SID_8080=good; path=/'}) if f=={'username':'admin','password':'p&w=1 "x'} else self.send(401,'')
         if p.path.startswith('/api/v2/'):
             if 'QBT_SID_8080=good' not in (self.headers.get('cookie') or ''): return self.send(403,'Forbidden')
+            if p.path.endswith('Tags'):
+                f=dict(u.parse_qsl(body))
+                for x in T:
+                    if x['hash'] in f['hashes'].split('|'):
+                        k=[y for y in x['tags'].split(', ') if y and y!=f['tags']]
+                        x['tags']=', '.join(k+[f['tags']] if 'add' in p.path else k)
+                return self.send(200,'')
             if p.path.endswith('/info'): return self.send(200,T)
             if p.path.endswith('/files'): return self.send(200,[dict(index=i,name=n,size=10 if 'ample' in n else 1000,priority=0 if 'unwanted' in n else 1,progress=1,is_seed=True) for i,n in enumerate(F.get(q['hash'],[]))])
         if self.headers.get('authorization')!='Bearer tok': return self.send(401,{})
@@ -37,6 +44,36 @@ open(out+'/port.tmp','w').write(str(s.server_port));os.rename(out+'/port.tmp',ou
 s.serve_forever()
 "#
 
+/// Downloads, libraries and settings for the stand-in. The address is filled in once it runs.
+fn fake_setup(t: std.r#test.TempDir) -> (TorrentSettings, Folders) needs { sql.Db, std.sys.Fs } fails { std.sys.IoError, sql.Error } {
+    let dl = t.join("downloads")?
+    for d in ["Film.One.2020.1080p-GRP/Sample", "Show.Name.S01.1080p", "Part.2020"] { std.sys.Fs.make_dir_all(std.path.join(dl, d))? }
+    for x in ["Film.One.2020.1080p-GRP/film.one.mkv", "Film.One.2020.1080p-GRP/Sample/sample.mkv", "Film.One.2020.1080p-GRP/film.one.en.srt", "Loose.Film.2019.mkv", "Show.Name.S01.1080p/Show.Name.S01E01.mkv", "Show.Name.S01.1080p/Show.Name.S01E02.mkv", "Twin.Film.2001.mkv", "Part.2020/part.mkv"] { std.sys.write_text(std.path.join(dl, x), x)? }
+    std.sys.Fs.make_dir_all(t.join("lib/movies")?)?
+    std.sys.Fs.make_dir_all(t.join("lib/tv")?)?
+    let _ = sql.migrate(migrations())?
+    let f = Folders.under(t.join("data")?)
+    f.create()?
+    (TorrentSettings { password: "p&w=1 \"x", map_from: "/qb/downloads/", map_to: dl, movies: t.join("lib/movies")?, shows: t.join("lib/tv")?, tmdb_token: "tok" }, f)
+}
+
+fn start_fake(t: std.r#test.TempDir) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    for a in ["-I", "-c", FAKE, t.path(), t.path()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 90_000_000_000)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+/// Waits for the stand-in to say which port it got.
+fn fake_port(t: std.r#test.TempDir) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.tasks.Cancelled } {
+    let tries: u64 = 0
+    while !exists(t.join("port")?) && tries < 100 {
+        std.tasks.sleep(std.time.millis(50))?
+        tries += 1
+    }
+    std.sys.Fs.read_text(t.join("port")?)?
+}
+
 fn row(hash: str) -> TorrentRow needs { sql.Db } fails { sql.Error, std.NotFound } {
     for t in torrents()? { if t.hash == hash { return t.clone() } }
     fail std.NotFound {}
@@ -46,26 +83,13 @@ test "finished torrents are previewed, and nothing is changed" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
-        let dl = t.join("downloads")?
-        for d in ["Film.One.2020.1080p-GRP/Sample", "Show.Name.S01.1080p", "Part.2020"] { std.sys.Fs.make_dir_all(std.path.join(dl, d))? }
-        for x in ["Film.One.2020.1080p-GRP/film.one.mkv", "Film.One.2020.1080p-GRP/Sample/sample.mkv", "Film.One.2020.1080p-GRP/film.one.en.srt", "Loose.Film.2019.mkv", "Show.Name.S01.1080p/Show.Name.S01E01.mkv", "Show.Name.S01.1080p/Show.Name.S01E02.mkv", "Twin.Film.2001.mkv", "Part.2020/part.mkv"] { std.sys.write_text(std.path.join(dl, x), x)? }
-        std.sys.Fs.make_dir_all(t.join("lib/movies")?)?
-        std.sys.Fs.make_dir_all(t.join("lib/tv")?)?
-        let cmd = std.sys.command("python3")
-        for a in ["-I", "-c", FAKE, t.path(), dl.clone()] { std.sys.arg(mut cmd, a) }
-        std.sys.timeout(mut cmd, 90_000_000_000)
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        let (s, f) = fake_setup(t)?
+        let dl = s.map_to.clone()
+        let child = start_fake(t)?
         defer child.abort()
-        let tries: u64 = 0
-        while !exists(t.join("port")?) && tries < 100 {
-            std.tasks.sleep(std.time.millis(50))?
-            tries += 1
-        }
-        let at = "http://127.0.0.1:${std.sys.Fs.read_text(t.join("port")?)?}"
-        let _ = sql.migrate(migrations())?
-        let f = Folders.under(t.join("data")?)
-        f.create()?
-        let s = TorrentSettings { url: "$at/", password: "wrong", map_from: "/qb/downloads/", map_to: dl.clone(), movies: t.join("lib/movies")?, shows: t.join("lib/tv")?, tmdb_token: "tok", tmdb_url: "$at/3" }
+        s.url = "http://127.0.0.1:${fake_port(t)?}/"
+        s.tmdb_url = "${s.url}3"
+        s.password = "wrong"
         put_setting("torrents", std.json.encode(s))?
         let refused = try {
             let _ = check_torrents(f)?

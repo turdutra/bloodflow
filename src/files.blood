@@ -43,6 +43,28 @@ fn free_name(dir: str, name: str) -> str needs { std.sys.Fs } {
     std.path.join(dir, "$n-$name")
 }
 
+/// Writes a whole text file beside `path` and renames it into place. Never writes into an existing
+/// file, because its data may be shared with another name through a hard link.
+pub fn write_fresh(path: str, text: str) needs { std.sys.Fs } fails { StepError } {
+    let part = std.path.join(parent_dir(path), ".${file_name(path)}.ffpart")
+    try {
+        std.sys.Fs.remove(part) ?? ()
+        std.sys.write_text(part, text)?
+        std.sys.Fs.rename(part, path)?
+    } catch { e => {
+        std.sys.Fs.remove(part) ?? ()
+        fail io_step(e, "could not write $path")
+    } }
+}
+
+/// How many names share this file's data.
+pub fn names_of(path: str) -> u64 needs { std.sys.Process } fails { StepError } {
+    try { std.num.parse_u64(capture("stat", ["-c", "%h", "--", path.clone()], 30)?.trim())? } catch {
+        StepError { message } => fail StepError { message },
+        _ => fail step_error("could not count the links of $path"),
+    }
+}
+
 /// Keeps a second name (or a copy, across filesystems) of `path` in the trash folder.
 pub fn keep_in_trash(path: str, trash: str) -> str needs { std.sys.Fs } fails { StepError } {
     try { std.sys.Fs.make_dir_all(trash)? } catch { e => fail io_step(e, "could not make the trash folder") }
