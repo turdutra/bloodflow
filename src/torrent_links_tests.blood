@@ -184,3 +184,56 @@ test "a checked torrent is linked, tagged, skipped by scans, undone and then hel
         assert exists(t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?)
     }
 }
+
+test "a doubtful torrent is searched for, corrected, linked, and the show is remembered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert row("a8")?.status == "review"
+        let answer = run_search(SearchAsk { show: false, title: "Twin Film", year: 0 }, s, f)
+        assert answer.contains("1950")
+        assert run_search(SearchAsk { show: false, title: "x", year: 0 }, TorrentSettings { tmdb_token: "bad", ..s.clone() }, f).contains("refused the token")
+
+        let fix = TorrentFix { kind: "movie", title: " Twin Film ", year: 2001, tmdb: "32" }
+        let p = preview_fix("a8", fix)? ?? Plan { links: [], left: [], doubt: "none" }
+        assert p.doubt == ""
+        assert p.links[0].to == "Twin Film (2001) [tmdbid-32]/Twin Film (2001) [tmdbid-32].mkv"
+        assert row("a8")?.status == "review"
+        assert preview_fix("nope", fix)?.is_none()
+        assert save_fix("a8", fix)?
+        assert row("a8")?.status == "ready"
+        let _ = check_torrents(f)?
+        assert row("a8")?.fixed
+        assert row("a8")?.status == "ready"
+        assert link_torrent("a8", s)?
+        assert !save_fix("a8", fix)?
+        assert !drop_fix("a8")?
+        assert undo_torrent("a8", s)?
+        assert row("a8")?.hold
+        assert save_fix("a8", fix)?
+        assert !row("a8")?.hold
+        assert drop_fix("a8")?
+        let _ = check_torrents(f)?
+        assert row("a8")?.status == "review"
+        assert !row("a8")?.fixed
+
+        // Another title for the show, kept for later seasons; one episode left out.
+        let show = TorrentFix { kind: "show", title: "Real Name", year: 2014, tmdb: "99", remember: true, files: [FileFix { file: "Show.Name.S01.1080p/Show.Name.S01E02.mkv", skip: true }] }
+        assert save_fix("a3", show)?
+        assert (torrent_fix("a3")? ?? fix).files.len() == 1
+        assert std.json.decode<Plan>(row("a3")?.plan)?.links.len() == 1
+        let (m, unsure) = identify(guess_torrent("Show Name S04 2160p", true), true, s, t.join("x")?)?
+        assert unsure == ""
+        assert m == Match { title: "Real Name", year: 2014, tmdb: "99" }
+        assert drop_fix("a3")?
+        let (again, _) = identify(guess_torrent("Show Name S04 2160p", true), true, s, t.join("x")?)?
+        assert again.title == "Show Name"
+    }
+}

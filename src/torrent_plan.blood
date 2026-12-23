@@ -1,7 +1,12 @@
 /// Works out where a torrent's files belong in a library. Nothing here touches a disk.
 namespace bloodflow
 
+@derive(std.Json)
 pub struct TorrentFile { name: str, size: u64 }
+
+/// A person's word about one file. `first` of 0 leaves the episode to be read from the name.
+@derive(std.Json)
+pub struct FileFix { file: str, skip: bool = false, season: u64 = 0, first: u64 = 0, last: u64 = 0 }
 
 /// What a torrent turned out to be. `tmdb` is empty when it was not looked up.
 @derive(std.Json, Eq, Show)
@@ -219,9 +224,16 @@ fn sound_source(name: str) -> bool {
     true
 }
 
-/// Plans the links for one torrent. `from` paths are as the torrent lists them; `to` paths are
+pub fn plan_torrent(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming) -> Plan { plan_fixed(files, tv, m, n, []) }
+
+fn fix_for(fixes: Vec<FileFix>, file: str) -> Option<FileFix> {
+    for x in fixes { if x.file == file { return .Some(x.clone()) } }
+    .None
+}
+
+/// Plans the links for one torrent, following any corrections. `from` paths are as the torrent lists them; `to` paths are
 /// relative to the library folder.
-pub fn plan_torrent(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming) -> Plan {
+pub fn plan_fixed(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming, fixes: Vec<FileFix>) -> Plan {
     let p = Plan { links: [], left: [], doubt: "" }
     let videos: Vec<TorrentFile> = []
     let subs: Vec<TorrentFile> = []
@@ -229,7 +241,9 @@ pub fn plan_torrent(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming) -> P
         if !sound_source(x.name) {
             p.left.push(Left { file: x.name.clone(), why: "unsafe path" })
             p.doubt = "the torrent lists a file outside its own folder"
-        } else if unwanted(x.name) is .Some(why) { p.left.push(Left { file: x.name.clone(), why: why.clone() }) }
+        } else if fix_for(fixes, x.name) is .Some(y) && y.skip { p.left.push(Left { file: x.name.clone(), why: "left out by you" }) }
+        // Naming a file's episode by hand also says that it is wanted.
+        else if fix_for(fixes, x.name).is_none() && unwanted(x.name) is .Some(why) { p.left.push(Left { file: x.name.clone(), why: why.clone() }) }
         else if list_has(VIDEO, extension(x.name)) { videos.push(x.clone()) }
         else if list_has(TEXT_SUBS, extension(x.name)) { subs.push(x.clone()) }
         else { p.left.push(Left { file: x.name.clone(), why: "not video or subtitles" }) }
@@ -242,7 +256,7 @@ pub fn plan_torrent(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming) -> P
         p.doubt = "no title could be read from the name"
         return p
     }
-    if tv { plan_episodes(videos, subs, m, n, mut p) } else { plan_movie(videos, subs, m, n, mut p) }
+    if tv { plan_episodes(videos, subs, m, n, fixes, mut p) } else { plan_movie(videos, subs, m, n, mut p) }
     let taken = Set.new<str>()
     for l in p.links {
         if !sound_path(l.to) && p.doubt.is_empty() { p.doubt = "'${l.to}' is not a usable name" }
@@ -264,10 +278,18 @@ fn plan_movie(videos: Vec<TorrentFile>, subs: Vec<TorrentFile>, m: Match, n: Nam
     add_subtitles(subs, stem(videos[main].name), base, mut p)
 }
 
-fn plan_episodes(videos: Vec<TorrentFile>, subs: Vec<TorrentFile>, m: Match, n: Naming, mut p: Plan) {
+/// Whether a subtitle is named after this video: the same name, then nothing or a separator.
+fn named_after(sub: str, video: str) -> bool {
+    let (s, v) = (stem(sub), stem(video))
+    s == v || (s.starts_with(v) && !letter_or_digit(s.byte(v.len())))
+}
+
+fn plan_episodes(videos: Vec<TorrentFile>, subs: Vec<TorrentFile>, m: Match, n: Naming, fixes: Vec<FileFix>, mut p: Plan) {
     let used: Vec<str> = []
     for v in videos {
-        let .Some(e) = find_episode(file_name(v.name)) else {
+        let read = find_episode(file_name(v.name))
+        let told: Option<EpisodeName> = if fix_for(fixes, v.name) is .Some(x) && x.first > 0 { .Some(EpisodeName { season: x.season, first: x.first, last: std.num.max(x.last, x.first), at: 0 }) } else { .None }
+        let .Some(e) = (if told.is_some() { told } else { read }) else {
             p.left.push(Left { file: v.name.clone(), why: "no episode number found" })
             p.doubt = "some files have no episode number"
             continue
@@ -277,8 +299,10 @@ fn plan_episodes(videos: Vec<TorrentFile>, subs: Vec<TorrentFile>, m: Match, n: 
         let mine: Vec<TorrentFile> = []
         for s in subs {
             // Either the file itself or its folder (Subs/Show.S01E02/2_English.srt) names the episode.
+            // They are compared with what the video's name says, even when that was corrected.
             let hit = find_episode(file_name(s.name)) ?? find_episode(file_name(parent_dir(s.name))) ?? EpisodeName { season: 0, first: 0, last: 0, at: 0 }
-            if hit.season == e.season && hit.first == e.first && !used.contains(s.name) {
+            let same = read is .Some(o) && hit.first > 0 && hit.season == o.season && hit.first == o.first
+            if (same || named_after(s.name, v.name)) && !used.contains(s.name) {
                 mine.push(s.clone())
                 used.push(s.name.clone())
             }

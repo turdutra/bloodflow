@@ -94,3 +94,24 @@ test "titles cannot break out of the library or act as placeholders" {
     assert !sound_path("/a")
     assert sound_path("Film (2020)/Film (2020).mkv")
 }
+
+test "corrections decide the episode, leave files out and settle doubts" {
+    let m = Match { title: "Show", year: 2018, tmdb: "4" }
+    let files: Vec<TorrentFile> = [tf("Show/Show 1.mkv", 900), tf("Show/Show 1.en.srt", 0), tf("Show/Show 10.mkv", 900), tf("Show/Show 10.srt", 0), tf("Show/NCOP.mkv", 90)]
+    assert !plan_torrent(files, true, m, jelly()).doubt.is_empty()
+    let p = plan_fixed(files, true, m, jelly(), [FileFix { file: "Show/Show 1.mkv", season: 0, first: 1 }, FileFix { file: "Show/Show 10.mkv", season: 2, first: 10, last: 11 }, FileFix { file: "Show/NCOP.mkv", skip: true }])
+    assert p.doubt == ""
+    assert to_of(p, "Show/Show 1.mkv").ends_with("Season 00/Show S00E01.mkv")
+    assert to_of(p, "Show/Show 1.en.srt").ends_with("Season 00/Show S00E01.eng.srt")
+    assert to_of(p, "Show/Show 10.mkv").ends_with("Season 02/Show S02E10-E11.mkv")
+    assert to_of(p, "Show/Show 10.srt").ends_with("Season 02/Show S02E10-E11.srt")
+
+    // Numbered S01 in the torrent, but really season 3: its subtitles follow.
+    let moved = plan_fixed([tf("a.S01E05.mkv", 9), tf("b.S01E05.srt", 0)], true, m, jelly(), [FileFix { file: "a.S01E05.mkv", season: 3, first: 5 }])
+    assert to_of(moved, "b.S01E05.srt").ends_with("Season 03/Show S03E05.srt")
+
+    let two: Vec<TorrentFile> = [tf("T/One.mkv", 4000), tf("T/Two.mkv", 3900)]
+    let one = plan_fixed(two, false, film("One", 2001), jelly(), [FileFix { file: "T/Two.mkv", skip: true }])
+    assert one.doubt == ""
+    assert one.links.len() == 1
+}

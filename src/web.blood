@@ -109,6 +109,23 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.F
     s
 }
 
+fn read_fix(req: http.Request) -> TorrentFix fails { BadInput } {
+    let x = try { std.json.decode<TorrentFix>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the correction could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    if x.kind != "movie" && x.kind != "show" { fail bad("choose movie or TV show") }
+    if x.year > 2200 || x.files.any({ y => y.season > 9999 || y.first > 9999 || y.last > 9999 }) { fail bad("a number is too large") }
+    for i in 0..x.tmdb.len() { if !digit(x.tmdb.byte(i)) { fail bad("the TMDb id must be a number") } }
+    x
+}
+
+fn read_search(req: http.Request) -> TorrentFix fails { BadInput } {
+    let x = read_fix(req)?
+    if x.title.trim().is_empty() { fail bad("type a title to look for") }
+    x
+}
+
 fn done() -> http.Response { http.Response.no_content() }
 fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
 
@@ -192,6 +209,35 @@ fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, 
             Jobs.ask_torrent(if req.route_id() == 29 { "link" } else { "undo" }, req.param(0) ?? "")
             done()
         },
+        31 => {
+            let x = read_search(req)?
+            Jobs.ask_search(SearchAsk { show: x.kind == "show", title: x.title.trim(), year: x.year })
+            done()
+        },
+        32 => {
+            let a = Jobs.search_answer()
+            http.Response.text(200, if a.is_empty() { "null" } else { a }).with_content_type("application/json")
+        },
+        33 => {
+            let .Some(p) = preview_fix(req.param(0) ?? "", read_fix(req)?)? else { return http.Response.text(404, move "That torrent is gone.") }
+            http.Response.json(200, p)
+        },
+        34 => {
+            let x = read_fix(req)?
+            if x.title.trim().is_empty() { fail bad("give it a title") }
+            if !save_fix(req.param(0) ?? "", x)? { fail bad("undo this torrent before correcting it") }
+            if x.remember { Jobs.ask_torrent_check() }
+            done()
+        },
+        35 => {
+            if !drop_fix(req.param(0) ?? "")? { fail bad("undo this torrent before changing its correction") }
+            Jobs.ask_torrent_check()
+            done()
+        },
+        36 => {
+            let .Some(x) = torrent_fix(req.param(0) ?? "")? else { return http.Response.text(404, move "This torrent has no correction.") }
+            http.Response.json(200, x)
+        },
         HOOK_ROUTE => {
             let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
             let body = body_text(req)?
@@ -248,6 +294,12 @@ pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs
         b.add(.Post, "/api/torrents/settings", 28)?
         b.add(.Post, "/api/torrents/{id}/link", 29)?
         b.add(.Post, "/api/torrents/{id}/undo", 30)?
+        b.add(.Post, "/api/torrents/search", 31)?
+        b.add(.Get, "/api/torrents/search", 32)?
+        b.add(.Post, "/api/torrents/{id}/preview", 33)?
+        b.add(.Post, "/api/torrents/{id}/fix", 34)?
+        b.add(.Post, "/api/torrents/{id}/unfix", 35)?
+        b.add(.Get, "/api/torrents/{id}/fix", 36)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

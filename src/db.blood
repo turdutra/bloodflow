@@ -85,6 +85,11 @@ CREATE TABLE torrent_links(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT N
   dev INTEGER NOT NULL, inode INTEGER NOT NULL, made INTEGER NOT NULL);
 CREATE INDEX torrent_links_by_hash ON torrent_links(hash);
 "# },
+        sql.Migration { version: 6, name: "torrent corrections", up: r#"
+ALTER TABLE torrents ADD COLUMN files TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE torrents ADD COLUMN fixed INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE fixes(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+"# },
     ]
 }
 
