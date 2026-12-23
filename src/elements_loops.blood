@@ -1,0 +1,308 @@
+/// Loops, folders as items, lasting properties, and finding the right quality.
+namespace bloodflow
+
+pub fn loop_steps() -> Vec<Element> {
+    let next: Vec<str> = ["Next"]
+    let yes_no: Vec<str> = ["Yes", "No"]
+    let each: Vec<str> = ["Next one", "No more"]
+    [
+        el("input.folder", "Input", "Folder", next, []),
+        el("each.file", "Loops", "For each file in folder", each, [
+            f("folder", "Folder", "text", "{folder.Orig.FullName}"), f("extensions", "Extensions, separated by commas (empty for all)", "text", ""),
+            pick("deep", "Also in subfolders", "no", ["no", "yes"]), f("name", "Variable for its path", "text", "item"),
+        ]),
+        el("each.line", "Loops", "For each entry in list", each, [f("list", "Entries, one per line or separated by commas", "area", ""), f("name", "Variable for the entry", "text", "item")]),
+        el("logic.matches_all", "Logic", "All patterns match", yes_no, [f("rules", "One per line: text = regular expression", "area", "{file.Name} = ")]),
+        el("logic.folder_age", "Logic", "Folder is older than", yes_no, [f("folder", "Folder", "text", "{folder.Orig.FullName}"), f("days", "Days since its newest file changed", "number", "30")]),
+        el("logic.tag", "Logic", "File has tag", yes_no, [f("tag", "Tag", "text", "")]),
+        el("logic.later", "Logic", "Try again later", [], [f("minutes", "Minutes to wait", "number", "60")]),
+        el("prop.set", "Variables", "Set lasting property", next, [f("name", "Name", "text", ""), f("value", "Value (empty removes it)", "text", "")]),
+        el("prop.tag", "Variables", "Tag file", next, [f("tags", "Tags, separated by commas", "text", "")]),
+        el("file.move_folder", "Files", "Move folder", next, [f("to", "New parent folder", "text", "")]),
+        el("ff.auto", "FFmpeg Builder", "Find quality by samples", next, [
+            pick("target", "Picture should look", "very good", ["good", "very good", "excellent"]), f("best", "Never better than quality", "number", "16"), f("worst", "Never worse than quality", "number", "36"),
+        ]),
+        el("ff.trim_silence", "FFmpeg Builder", "Trim silence at both ends", next, [f("db", "Quieter than (dB)", "number", "-50"), f("seconds", "For at least (seconds)", "number", "1")]),
+    ]
+}
+
+/// Total size and newest change of a file, or of everything in a folder.
+pub fn measure(path: str) -> (i64, i64) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return (0, 0) }
+    if !(st.kind is .Dir) { return (st.len.to_i64(), st.modified.ns / 1_000_000_000) }
+    let (size, newest): (i64, i64) = (0, 0)
+    let todo: Vec<str> = [path.clone()]
+    while todo.len() > 0 {
+        let dir = todo.pop() ?? ""
+        for e in (std.sys.Fs.list(dir) ?? []) {
+            let p = std.path.join(dir, e.name)
+            if e.kind is .Dir { todo.push(p.clone()) }
+            if e.kind is .File {
+                let (s, m) = measure(p)
+                size += s
+                newest = std.num.max(newest, m)
+            }
+        }
+    }
+    (size, newest)
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false } }
+
+fn tag_list(r: Run) -> str { r.vars.get_cloned("prop.tags") ?? "" }
+
+/// Hands out a loop's entries one by one. The list is made on the first visit and forgotten at the end,
+/// so a loop inside a loop starts afresh.
+fn next_entry(n: Node, mut r: Run, first: Vec<str>) -> i64 {
+    let left_key = "loop.${n.id}.left"
+    let entries: Vec<str> = if r.vars.get_cloned(left_key) is .Some(text) { if text.is_empty() { [] } else { text.split("\n") } } else { first.clone() }
+    let name = n.opt("name", "item")
+    if entries.is_empty() {
+        let _ = r.vars.remove(left_key)
+        let _ = r.vars.remove(name)
+        return 2
+    }
+    let rest: Vec<str> = [entries[i].clone() for i in 1..entries.len()]
+    r.vars.insert(name, entries[0].clone())
+    // A last entry leaves an empty text, which means "finished next time" rather than "not begun".
+    r.vars.insert(left_key, std.text.join(rest, "\n"))
+    1
+}
+
+fn files_in(folder: str, extensions: str, deep: bool) -> Vec<str> needs { std.sys.Fs } fails { StepError } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [folder.clone()]
+    while todo.len() > 0 {
+        let dir = todo.pop() ?? ""
+        let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_step(e, "could not read $dir") }
+        for e in entries {
+            // A name with a line break would come out as two entries.
+            if e.name.starts_with(".") || e.name.contains("\n") { continue }
+            let p = std.path.join(dir, e.name)
+            if e.kind is .Dir && deep { todo.push(p.clone()) }
+            if e.kind is .File && (extensions.is_empty() || list_has(extensions, extension(p))) { out.push(p) }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn loop_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Monitor } fails { StepError } {
+    let out: i64 = match n.kind {
+        "input.folder" => {
+            if !is_folder(r.original) { fail step_error("this is a file: turn on \"each folder is one item\" for the library") }
+            1
+        },
+        "each.file" => {
+            let begun = r.vars.contains("loop.${n.id}.left")
+            next_entry(n, mut r, if begun { [] } else { files_in(full_path(r.expand(n.opt("folder", "{folder.Orig.FullName}")))?, n.opt("extensions", ""), n.opt("deep", "no") == "yes")? })
+        },
+        "each.line" => {
+            let text = r.expand(n.opt("list", ""))
+            next_entry(n, mut r, [x.trim() for x in (if text.contains("\n") { text.lines() } else { text.split(",") }) if !x.trim().is_empty()])
+        },
+        "logic.matches_all" => {
+            let all = true
+            for line in n.opt("rules", "").lines() {
+                if line.trim().is_empty() { continue }
+                let at = line.find(" = ") ?? line.len()
+                if at == line.len() { fail step_error("'$line' should look like: {file.Name} = pattern") }
+                if !matches_text(line[at + 3..line.len()].clone(), r.expand(line[0..at].clone().trim()))? { all = false }
+            }
+            yes(all)
+        },
+        "logic.folder_age" => {
+            let folder = full_path(r.expand(n.opt("folder", "")))?
+            let (_, newest) = measure(folder)
+            if newest == 0 { fail step_error("$folder has no files") }
+            yes((now_s() - newest).to_f64() / 86400.0 >= number(n, "days", "30"))
+        },
+        "logic.tag" => yes(list_has(tag_list(r), r.expand(n.opt("tag", "")))),
+        "logic.later" => {
+            r.later = std.num.clamp(number(n, "minutes", "60"), 1.0, 525600.0).to_i64()
+            Monitor.log("trying again in ${r.later} minutes")
+            0
+        },
+        "prop.set" => {
+            let name = n.opt("name", "").trim()
+            if name.is_empty() { fail step_error("give the property a name") }
+            let value = r.expand(n.opt("value", ""))
+            if value.is_empty() { let _ = r.vars.remove("prop.$name") } else { r.vars.insert("prop.$name", value) }
+            1
+        },
+        "prop.tag" => {
+            let tags = tag_list(r)
+            for t in r.expand(n.opt("tags", "")).split(",") { if !t.trim().is_empty() && !list_has(tags, t) { tags = if tags.is_empty() { t.trim() } else { "$tags,${t.trim()}" } } }
+            r.vars.insert("prop.tags", tags)
+            1
+        },
+        "file.move_folder" => {
+            move_folder(n, mut r)?
+            1
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// Moves the item's folder as a whole. Only by renaming, so nothing is ever half moved.
+fn move_folder(n: Node, mut r: Run) needs { std.sys.Fs, Monitor } fails { StepError } {
+    let from = if is_folder(r.original) { r.original.clone() } else { parent_dir(r.original) }
+    if from == no_slash(r.library_root) { fail step_error("this would move the library's own folder") }
+    let parent = full_path(r.expand(n.opt("to", "")))?
+    let to = std.path.join(parent, file_name(from))
+    if inside(parent, from) { fail step_error("a folder cannot move into itself") }
+    r.may_change(from)?
+    r.may_change(to)?
+    if exists(to) { fail step_error("$to already exists, so nothing was moved") }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.rename(from, to)?
+    } catch { e => {
+        if device(from) != device(parent) { fail step_error("$parent is on another filesystem, where a folder cannot be moved in one go") }
+        fail io_step(e, "could not move $from")
+    } }
+    if inside(r.working, from) { r.working = "$to${r.working[from.len()..r.working.len()].clone()}" }
+    r.original = "$to${r.original[from.len()..r.original.len()].clone()}"
+    Monitor.log("moved to $to")
+}
+
+// ---- quality by samples ----
+
+/// How close to the source the samples have to be, as SSIM (1 is identical).
+fn wanted_ssim(target: str) -> f64 { match target { "good" => 0.970, "excellent" => 0.992, _ => 0.984 } }
+
+/// The overall value in ffmpeg's `SSIM ... All:0.987654 (19.1)` line.
+pub fn read_ssim(text: str) -> Option<f64> {
+    let at = text.find(" All:") ?? text.len()
+    if at == text.len() { return .None }
+    let rest = text[at + 5..text.len()].clone()
+    let end = rest.find(" ") ?? rest.len()
+    try { .Some(std.num.parse_f64(rest[0..end].clone().trim())?) } catch { _ => .None }
+}
+
+/// Encodes one short sample and returns how close it came, and its size.
+fn try_sample(r: Run, encode: Vec<str>, filters: str, at: f64, seconds: f64, out: str) -> (f64, u64) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let input: Vec<str> = ["-hide_banner", "-nostdin", "-y", "-protocol_whitelist", "file", "-ss", seconds_text(at), "-t", seconds_text(seconds), "-i", r.builder.input.clone()]
+    let one = std.sys.command("ffmpeg")
+    for a in input { std.sys.arg(mut one, a) }
+    for a in ["-v", "error", "-map", "0:v:0", "-c:v"] { std.sys.arg(mut one, a) }
+    for a in encode { std.sys.arg(mut one, a) }
+    for a in ["-vf", if filters.is_empty() { "null" } else { filters.clone() }, out.clone()] { std.sys.arg(mut one, a) }
+    std.sys.timeout(mut one, 1800 * SECOND_NS)
+    let made = run_watched(one)?
+    if !(made.status is .Code { code: 0 }) { fail StepError { message: "a sample could not be encoded: ${tail(made.stderr, 500)}" } }
+    let two = std.sys.command("ffmpeg")
+    for a in input { std.sys.arg(mut two, a) }
+    for a in ["-protocol_whitelist", "file", "-i", out.clone(), "-lavfi", "[0:v:0]${if filters.is_empty() { "null" } else { filters.clone() }},setpts=PTS-STARTPTS[a];[1:v:0]setpts=PTS-STARTPTS[b];[a][b]ssim", "-f", "null", "-"] { std.sys.arg(mut two, a) }
+    std.sys.timeout(mut two, 1800 * SECOND_NS)
+    let seen = run_watched(two)?
+    let .Some(value) = read_ssim(seen.stderr) else { fail StepError { message: "a sample could not be compared: ${tail(seen.stderr, 500)}" } }
+    (value, size_of(out)?)
+}
+
+/// Finds the highest quality number (the smallest file) whose worst sample is still good enough.
+pub fn find_quality(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if r.builder.wanted.len() < 3 || !list_has("-crf,-cq,-global_quality", r.builder.wanted[1]) { fail step_error("put an Encode video step with a quality before this one") }
+    let track: Option<Track> = r.builder.tracks.find({ t => t.kind == "video" && !t.removed && (!t.encode.is_empty() || !t.filters.is_empty()) })
+    let .Some(t) = track else {
+        Monitor.log("the video is not being encoded, so there is no quality to find")
+        return
+    }
+    let total = r.builder.seconds
+    if total <= 0.0 { fail step_error("the length of this video is not known") }
+    let length = std.num.min(4.0, total)
+    let count: u64 = if total < 20.0 { 1 } else { 3 }
+    let want = wanted_ssim(n.opt("target", "very good"))
+    let filters = std.text.join(t.filters, ",")
+    let (low, high) = (number(n, "best", "16").to_u64(), number(n, "worst", "36").to_u64())
+    if low < 1 || high > 63 || low > high { fail step_error("the qualities must be between 1 and 63, the best one first") }
+    let chosen = low
+    let bytes: u64 = 0
+    let (a, b) = (low, high)
+    let round: u64 = 0
+    while a <= b {
+        let q = (a + b) / 2
+        let encode = r.builder.wanted.clone()
+        encode[2] = "$q"
+        let worst: f64 = 1.0
+        let size: u64 = 0
+        for i in 0..count {
+            let at = r.builder.start + std.num.max(total - length, 0.0) * (i + 1).to_f64() / (count + 1).to_f64()
+            let (value, made) = try_sample(r, encode, filters, at, length, std.path.join(r.temp, "sample.mkv"))?
+            worst = std.num.min(worst, value)
+            size += made
+        }
+        round += 1
+        Monitor.progress(std.num.min(round.to_f64() * 18.0, 95.0))
+        Monitor.log("quality $q: SSIM $worst, about ${(size.to_f64() / (length * count.to_f64()) * total / 1048576.0).to_u64()} MB")
+        if worst >= want {
+            chosen = q
+            bytes = size
+            a = q + 1
+        } else {
+            if q == 0 { break }
+            b = q - 1
+        }
+    }
+    std.sys.Fs.remove(std.path.join(r.temp, "sample.mkv")) ?? ()
+    if bytes == 0 { Monitor.log("even quality $low misses the target, so $low is used") } else { Monitor.log("chose quality $chosen") }
+    r.builder.wanted[2] = "$chosen"
+    for x in mut r.builder.tracks { if x.kind == "video" && !x.encode.is_empty() { x.encode = r.builder.wanted.clone() } }
+    r.vars.insert("video.Quality", "$chosen")
+}
+
+/// The first and last moment that are not silent, or nothing when the ends are not silent.
+pub fn loud_part(text: str, total: f64) -> Option<(f64, f64)> {
+    let from: f64 = 0.0
+    let to = total
+    let open: Option<f64> = .None
+    for line in text.lines() {
+        if after(line, "silence_start: ") is .Some(x) { open = .Some(x) }
+        if after(line, "silence_end: ") is .Some(end) {
+            if open is .Some(s) {
+                if s <= 0.1 { from = end }
+                if end >= total - 0.3 { to = s }
+            }
+            open = .None
+        }
+    }
+    if open is .Some(s) { to = s }
+    if from <= 0.0 && to >= total { return .None }
+    // All of it is quiet: better leave the file alone.
+    if to - from < 0.5 { return .None }
+    .Some((from, to))
+}
+
+fn after(line: str, mark: str) -> Option<f64> {
+    let at = line.find(mark) ?? line.len()
+    if at == line.len() { return .None }
+    let rest = line[at + mark.len()..line.len()].clone().trim()
+    let end = rest.find(" ") ?? rest.len()
+    try { .Some(std.num.parse_f64(rest[0..end].clone())?) } catch { _ => .None }
+}
+
+pub fn trim_silence(n: Node, mut r: Run) needs { std.sys.Process, Monitor } fails { StepError } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-i", r.builder.input.clone(), "-map", "0:a:0", "-af", "silencedetect=noise=${number(n, "db", "-50")}dB:d=${number(n, "seconds", "1")}", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 7200 * SECOND_NS)
+    let out = run_watched(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail StepError { message: "could not listen for silence: ${tail(out.stderr, 400)}" } }
+    let .Some(part) = loud_part(out.stderr, r.builder.seconds) else {
+        Monitor.log("no silence at either end")
+        return
+    }
+    Monitor.log("keeping ${seconds_text(part.0)}s to ${seconds_text(part.1)}s")
+    cut_to(part.0, part.1 - part.0, mut r)
+}
+
+/// Keeps `left` seconds from `from` on.
+pub fn cut_to(from: f64, left: f64, mut r: Run) {
+    r.builder.before.push("-ss")
+    r.builder.before.push(seconds_text(from))
+    r.builder.before.push("-t")
+    r.builder.before.push(seconds_text(left))
+    r.builder.seconds = left
+    r.builder.start = from
+    r.builder.changed = true
+}

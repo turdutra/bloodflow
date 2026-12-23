@@ -40,6 +40,7 @@ pub struct NodeJob {
     /// A file the server has just put in the trash folder, to prove both see the same one.
     proof: str,
     doc: str,
+    props: str = "{}",
     flows: Vec<NamedFlow>,
     guard: Vec<str>,
     except: Vec<str>,
@@ -128,7 +129,7 @@ pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { s
     Jobs.begin(file.id, "${file.path} (on ${n.name})")
     .Some(NodeJob {
         file_id: file.id, lease: lease.clone(), path: map_path(file.path, n.maps, false), size: file.size_before, root: map_path(root, n.maps, false),
-        trash: map_path(f.trash, n.maps, false), proof: map_path(proof, n.maps, false), doc: doc ?? "",
+        trash: map_path(f.trash, n.maps, false), proof: map_path(proof, n.maps, false), doc: doc ?? "", props: file.props.clone(),
         flows: [NamedFlow { name: x.name.clone(), doc: x.doc.clone() } for x in flows()?],
         guard: [map_path(x, n.maps, false) for x in guard.folders], except: [map_path(x, n.maps, false) for x in guard.except],
     })
@@ -185,7 +186,7 @@ pub fn accept(n: NodeRow, x: NodeResult, f: Folders) -> bool needs { sql.Db, std
         let _ = sql"UPDATE nodes SET problem = $why WHERE id = ${n.id}".exec()?
         return true
     }
-    if !list_has("done,failed,cancelled", x.result.status) { return false }
+    if !list_has("done,failed,cancelled,queued", x.result.status) { return false }
     let at = map_path(x.result.at, n.maps, true)
     // A path outside the file's library is where a flow moved it to; keep the old one if it is odd.
     let sound = at.starts_with("/") && !at.contains("/../") && at.len() < 4096
@@ -338,6 +339,7 @@ pub fn node_job(j: NodeJob, c: NodeConfig) needs { std.sys.Fs, std.sys.Process, 
         let r = Run.new(j.path, j.root, std.path.join(c.folders.temp, "run-${j.file_id}"), j.trash)
         r.guard = Guard { folders: j.guard.clone(), except: j.except.clone() }
         r.mark = mark_of(j.lease)
+        load_props(j.props, mut r)
         r.vars.insert("node", c.name.clone())
         out.result = provide { NodeMonitor(j.file_id), GivenFlows(j.flows.clone()) } { run_file(mut r, if j.doc.is_empty() { .None } else { .Some(j.doc.clone()) }) }
         out.log = Wire.take_log(j.file_id)

@@ -1,0 +1,128 @@
+namespace bloodflow
+
+test "loops hand out every entry once, also inside each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["d/b.txt", "d/a.txt", "d/skip.jpg", "d/deep/c.txt", "d/.hidden.txt"])?
+        let r = Run.new(t.join("d/a.txt")?, t.join("d")?, t.join("run")?, t.join("trash")?)
+        // For each file, for each of two words: add both to a growing text.
+        let f = Flow {
+            nodes: [node("i", "input.file", []), node("f", "each.file", [("extensions", "txt"), ("deep", "yes"), ("name", "file")]), node("w", "each.line", [("list", "x, y"), ("name", "word")]), node("s", "var.set", [("name", "all"), ("value", "{all}|{file}{word}")]), node("e", "var.set", [("name", "end"), ("value", "yes")])],
+            edges: [Edge { from: "i", out: 1, to: "f" }, Edge { from: "f", out: 1, to: "w" }, Edge { from: "w", out: 1, to: "s" }, Edge { from: "s", out: 1, to: "w" }, Edge { from: "w", out: 2, to: "f" }, Edge { from: "f", out: 2, to: "e" }],
+        }
+        r.vars.insert("all", "")
+        assert run_flow(f, mut r) is .Completed
+        assert (r.lookup("end") ?? "") == "yes"
+        let d = t.join("d")?
+        assert (r.lookup("all") ?? "") == "|$d/a.txtx|$d/a.txty|$d/b.txtx|$d/b.txty|$d/deep/c.txtx|$d/deep/c.txty"
+        assert step("each.line", [("list", "")], mut r)? == 2
+    }
+}
+
+test "properties and tags last, and a waiting file is left alone until its time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/a.txt"])?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let flow = Flow {
+            nodes: [node("i", "input.file", []), node("q", "logic.tag", [("tag", "seen")]), node("t", "prop.tag", [("tags", "seen, new")]), node("p", "prop.set", [("name", "first"), ("value", "{file.Name}")]), node("l", "logic.later", [("minutes", "10")]), node("d", "prop.set", [("name", "second"), ("value", "{prop.first}!")])],
+            edges: [Edge { from: "i", out: 1, to: "q" }, Edge { from: "q", out: 2, to: "t" }, Edge { from: "t", out: 1, to: "p" }, Edge { from: "p", out: 1, to: "l" }, Edge { from: "q", out: 1, to: "d" }],
+        }
+        let l = set_up(t.join("lib")?, flow)?
+        assert scan(l, f)? == 1
+        process(claim()? ?? files("")?[0].clone(), f)?
+        let w = files("queued")?[0]
+        assert w.hold > now_s() + 590
+        assert w.props.contains("\"tags\":\"seen,new\"")
+        assert claim()?.is_none()
+        assert scan(l, f)? == 0
+        let _ = sql"UPDATE files SET hold = 1".exec()?
+        process(claim()? ?? files("")?[0].clone(), f)?
+        assert files("done")?[0].props.contains("\"second\":\"a.txt!\"")
+        // Asked for by hand, it does not wait.
+        assert set_queued(w.id)? == 1
+        assert claim()?.is_some()
+    }
+}
+
+test "a folder is one item, noticed again only when something in it changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/Book/1.txt", "lib/Book/x/2.txt", "lib/loose.txt"])?
+        std.sys.Fs.make_dir_all(t.join("lib/Empty")?)?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let l = set_up(t.join("lib")?, chain([node("a", "input.folder", []), node("m", "file.move_folder", [("to", t.join("out")?)])]))?
+        l.folders = true
+        let _ = save_library(l)?
+        assert scan(libraries()?[0], f)? == 1
+        let .Some(item) = claim()? else { fail std.NotFound {} }
+        assert item.path == t.join("lib/Book")?
+        process(item, f)?
+        assert files("done")?[0].path == t.join("out/Book")?
+        assert exists(t.join("out/Book/x/2.txt")?)
+        assert !exists(t.join("lib/Book")?)
+        put(t, ["lib/Two/1.txt"])?
+        assert scan(libraries()?[0], f)? == 1
+        let r = Run.new(t.join("lib/Two")?, t.join("lib")?, t.join("run")?, t.join("trash")?)
+        provide { QuietMonitor } {
+            put(t, ["out/Two/other.txt"])?
+            assert refuses("file.move_folder", [("to", t.join("out")?)], mut r)
+            assert refuses("file.move_folder", [("to", t.join("lib/Two/in")?)], mut r)
+            // Steps made for files refuse a folder instead of harming it.
+            for k in ["file.delete_original", "file.replace", "file.zip"] { let _ = refuses(k, [], mut r) }
+            assert exists(t.join("lib/Two/1.txt")?)
+        }
+    }
+}
+
+test "samples find a quality that meets the target, and no better than needed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=8", "-vf", "noise=alls=12:allf=t", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", film.clone()], 60)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        let quality_for = Map.new<str, u64>()
+        for target in ["good", "excellent"] {
+            let _ = step("ff.start", [], mut r)?
+            let _ = step("ff.video", [("codec", "h264"), ("skip_same", "no"), ("preset", "ultrafast")], mut r)?
+            let _ = step("ff.scale", [("height", "240")], mut r)?
+            let _ = step("ff.auto", [("target", target.clone()), ("best", "10"), ("worst", "40")], mut r)?
+            quality_for.insert(target.clone(), std.num.parse_u64(r.lookup("video.Quality") ?? "0")?)
+        }
+        assert (quality_for.get_cloned("good") ?? 0) > (quality_for.get_cloned("excellent") ?? 99)
+        assert r.builder.tracks[0].encode[2] == (r.lookup("video.Quality") ?? "")
+        assert !exists(t.join("sample.mkv")?)
+        assert step("ff.run", [], mut r)? == 1
+        let _ = step("ff.start", [], mut r)?
+        assert refuses("ff.auto", [], mut r)
+        let _ = step("ff.video", [("codec", "prores"), ("skip_same", "no")], mut r)?
+        assert refuses("ff.auto", [], mut r)
+        let _ = step("ff.container", [("ext", "mov")], mut r)?
+        assert step("ff.run", [], mut r)? == 1
+        assert probe(r.working)?.streams[0].codec_name == "prores"
+    }
+}
+
+test "silence is trimmed at the ends only" {
+    let log = "x silence_start: 0\nx silence_end: 2.5 | silence_duration: 2.5\nx silence_start: 5\nx silence_end: 6 | d\nx silence_start: 9.2\n"
+    assert loud_part(log, 10.0) == .Some((2.5, 9.2))
+    assert loud_part("silence_start: 4\nsilence_end: 5 | d", 10.0).is_none()
+    assert loud_part("silence_start: 0", 10.0).is_none()
+    assert read_ssim("[x] SSIM Y:0.99 (20) All:0.987654 (19.1)") == .Some(0.987654)
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let song = t.join("s.flac")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=4", "-af", "adelay=2000,apad=pad_dur=3", song.clone()], 30)?
+        let r = Run.new(song, t.path(), t.path(), t.join("trash")?)
+        build([("ff.trim_silence", [])], mut r)?
+        let s = probe(r.working)?.seconds()
+        assert s > 3.8 && s < 4.4
+    }
+}

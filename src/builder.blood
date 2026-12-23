@@ -163,8 +163,11 @@ pub fn Builder.prepare(mut b: Builder) fails { StepError } {
     let wanted = b.wanted.clone()
     // A cut moves the film's clock but not the other file's, so its subtitles would be out of step.
     if !b.extra.is_empty() && !b.before.is_empty() { fail step_error("trim in a separate run: it cannot be combined with added subtitles or chapters") }
+    let cut = !b.before.is_empty()
     for t in mut b.tracks {
         if t.removed { continue }
+        // A copied FLAC keeps the uncut length in its header. Encoding it anew loses nothing.
+        if cut && t.codec == "flac" && t.encode.is_empty() { t.encode = ["flac"] }
         if t.kind == "video" && !t.filters.is_empty() && t.encode.is_empty() {
             if wanted.is_empty() { fail step_error("a video filter needs an Encode video step") }
             t.encode = wanted.clone()

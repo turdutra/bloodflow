@@ -31,21 +31,25 @@ pub fn walk(root: str) -> Vec<str> needs { std.sys.Fs, Jobs } {
     found
 }
 
+/// The folders directly inside `root`, for libraries whose items are folders.
+fn folders_in(root: str) -> Vec<str> needs { std.sys.Fs } {
+    [std.path.join(root, e.name) for e in (std.sys.Fs.list(root) ?? []) if e.kind is .Dir && !e.name.starts_with(".")]
+}
+
 pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
     let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
     let queued: u64 = 0
     let shared = linked_targets()?
-    for path in walk(l.path) {
+    for path in (if l.folders { folders_in(l.path) } else { walk(l.path) }) {
         // Still seeding: a flow would only make a second copy.
-        if shared.contains(path) { continue }
+        if shared.contains(path) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
         // The app's own folders may sit inside a library.
         if path.starts_with("${f.data}/") { continue }
-        if !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
+        if !l.folders && !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
         if skip is .Some(m) { if regex.is_match(m, path) { continue } }
-        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
-        let mtime = st.modified.ns / 1_000_000_000
-        if st.len == 0 || now_s() - mtime < l.settle_s { continue }
-        if offer(l, path, st.len.to_i64(), mtime)? { queued += 1 }
+        let (size, mtime) = measure(path)
+        if size == 0 || now_s() - mtime < l.settle_s { continue }
+        if offer(l, path, size, mtime)? { queued += 1 }
     }
     queued
 }
@@ -91,7 +95,19 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
 
 /// What a run came to. `at` is the path to remember the file by.
 @derive(std.Json)
-pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64 }
+pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0 }
+
+/// Properties travel as variables called prop.name while a flow runs.
+pub fn load_props(text: str, mut r: Run) {
+    let all: Map<str, str> = try { std.json.decode<Map<str, str>>(text)? } catch { _ => Map.new<str, str>() }
+    all.for_each({ k, v => r.vars.insert("prop.$k", v.clone()) })
+}
+
+fn kept_props(r: Run) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    r.vars.for_each({ k, v => if k.starts_with("prop.") && v.len() < 10_000 { out.insert(k[5..k.len()].clone(), v.clone()) } })
+    out
+}
 
 /// Sends one file through a flow, on the server or on a node.
 pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
@@ -116,7 +132,9 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     let (seen, mtime) = stat_pair(at)
     let (size, _) = stat_pair(r.working)
     std.sys.Fs.remove_tree(r.temp) ?? ()
-    RunResult { status, reason, at, size, seen, mtime }
+    // Asked to come back: neither done nor failed, and nothing to report yet.
+    if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, props: kept_props(r), later: r.later } }
+    RunResult { status, reason, at, size, seen, mtime, props: kept_props(r) }
 }
 
 pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Jobs } fails { sql.Error } {
@@ -128,6 +146,7 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
+    load_props(file.props, mut r)
     let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } { run_file(mut r, doc) }
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
@@ -139,16 +158,17 @@ pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails
     // A new extension gives the library file a new name; the torrent's record has to follow it.
     let old = sql"SELECT path FROM files WHERE id = $id".scalar_opt<str>()? ?? ""
     if x.status == "done" && !old.is_empty() && old != x.at { let _ = sql"UPDATE torrent_links SET target = ${x.at} WHERE target = $old".exec()? }
+    // Before the status, so that a waiting file is never free for a moment.
+    let props = std.json.encode(x.props)
+    let hold = if x.status == "queued" && x.later > 0 { now_s() + x.later * 60 } else { 0 }
+    let _ = sql"UPDATE files SET props = $props, hold = $hold WHERE id = $id".exec()?
     finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)?
     if x.status == "done" { raise("file_done", x.at, "") }
     if x.status == "failed" { raise("file_failed", x.at, x.reason) }
 }
 
 fn stat_pair(path: str) -> (i64, i64) needs { std.sys.Fs } {
-    try {
-        let st = std.sys.Fs.stat(path)?
-        (st.len.to_i64(), st.modified.ns / 1_000_000_000)
-    } catch { _ => (0, 0) }
+    measure(path)
 }
 
 /// Runs `n` workers until the server stops.

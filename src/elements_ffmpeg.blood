@@ -8,12 +8,13 @@ pub fn builder_steps() -> Vec<Element> {
     [
         el("ff.start", g, "FFmpeg: start", next, []),
         el("ff.video", g, "Encode video", next, [
-            pick("codec", "Codec", "hevc", ["hevc", "av1", "h264"]),
+            pick("codec", "Codec", "hevc", ["hevc", "av1", "h264", "prores"]),
             pick("device", "Encode on", "cpu", ["cpu", "nvidia", "intel"]),
             f("quality", "Quality (lower is better)", "number", "24"),
             f("preset", "Preset", "text", ""),
             pick("ten_bit", "10-bit", "no", ["no", "yes"]),
             pick("skip_same", "Skip if already this codec", "yes", ["yes", "no"]),
+            f("gpu", "NVIDIA card number, with several cards", "text", ""),
         ]),
         el("ff.scale", g, "Scale down to height", next, [f("height", "Height", "number", "1080")]),
         el("ff.crop", g, "Crop black bars", next, []),
@@ -187,6 +188,11 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
         "ff.video" => {
             let codec = n.opt("codec", "hevc")
             r.builder.wanted = video_encoder(codec, n.opt("device", "cpu"), n.opt("quality", "24"), n.opt("preset", ""), n.opt("ten_bit", "no") == "yes")?
+            let gpu = n.opt("gpu", "").trim()
+            if n.opt("device", "cpu") == "nvidia" && !gpu.is_empty() {
+                r.builder.wanted.push("-gpu")
+                r.builder.wanted.push(gpu)
+            }
             for i in 0..r.builder.tracks.len() {
                 if r.builder.tracks[i].kind != "video" { continue }
                 if n.opt("skip_same", "yes") == "yes" && r.builder.tracks[i].codec == codec {
@@ -291,15 +297,11 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
             let left = r.builder.seconds - from - number(n, "end", "0")
             if left <= 0.0 { fail step_error("trimming would leave nothing of the file") }
             if left < r.builder.seconds {
-                r.builder.before.push("-ss")
-                r.builder.before.push(seconds_text(from))
-                r.builder.before.push("-t")
-                r.builder.before.push(seconds_text(left))
-                r.builder.seconds = left
-                r.builder.start = from
-                r.builder.changed = true
+                cut_to(from, left, mut r)
             }
         },
+        "ff.auto" => find_quality(n, mut r)?,
+        "ff.trim_silence" => trim_silence(n, mut r)?,
         "ff.run" => return run_builder(n, mut r)?,
         _ => more_builder(n, mut r)?,
     }
@@ -328,6 +330,8 @@ fn remove_languages(n: Node, mut r: Run) needs { Monitor } fails { StepError } {
 }
 
 fn video_encoder(codec: str, device: str, quality: str, preset: str, ten_bit: bool) -> Vec<str> needs { std.tasks.Tasks } fails { StepError } {
+    // ProRes has fixed grades instead of a quality number: 3 is HQ.
+    if codec == "prores" { return ["prores_ks", "-profile", "3", "-pix_fmt", "yuv422p10le"] }
     let a: Vec<str> = []
     match device {
         "cpu" => {

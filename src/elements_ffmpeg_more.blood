@@ -4,7 +4,7 @@ namespace bloodflow
 pub fn more_builder(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     match n.kind {
         "ff.bitrate" => {
-            if r.builder.wanted.len() < 3 { fail step_error("put an Encode video step before the bitrate") }
+            if r.builder.wanted.len() < 3 || !list_has("-crf,-cq,-global_quality", r.builder.wanted[1]) { fail step_error("put an Encode video step before the bitrate") }
             let kbps = number(n, "kbps", "4000").to_u64()
             if kbps == 0 { fail step_error("the bitrate must be more than 0") }
             // An encoder's second and third arguments are its quality option and value.
