@@ -88,6 +88,27 @@ fn new_token() -> str needs { std.sys.Random } fails { BadInput } {
     out.to_str() ?? ""
 }
 
+@derive(std.Json)
+struct TorrentPage { status: str, rows: Vec<TorrentRow> }
+
+fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.Fs } fails { BadInput } {
+    let s = try { std.json.decode<TorrentSettings>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the settings could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    if !s.url.starts_with("http://") && !s.url.starts_with("https://") { fail bad("qBittorrent's address must start with http:// or https://") }
+    if s.minutes < 1 { fail bad("it can check at most once a minute") }
+    for folder in [s.movies.clone(), s.shows.clone(), s.map_to.clone()] {
+        if !folder.is_empty() && (!folder.starts_with("/") || !exists(folder)) { fail bad("the folder $folder does not exist on this server") }
+    }
+    if s.preset == "custom" {
+        let sample = Match { title: "Title", year: 2020, tmdb: "1" }
+        for t in [s.movie_name.clone(), s.episode_name.clone()] { if !sound_path(fill(t, sample, 1, 2, 2)) || !t.contains("{title}") { fail bad("'$t' is not a usable name: it needs {title}, and no empty or hidden parts") } }
+        if !s.episode_name.contains("{season}") || !s.episode_name.contains("{episode}") { fail bad("episode names need {season} and {episode}") }
+    }
+    s
+}
+
 fn done() -> http.Response { http.Response.no_content() }
 fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
 
@@ -156,6 +177,17 @@ fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, 
             done()
         },
         23 => hit(Jobs.ask_task(TaskAsk { id: id_of(req)?, file: "", reason: "", body: "" })),
+        25 => http.Response.json(200, TorrentPage { status: Jobs.torrent_status(), rows: torrents()? }),
+        26 => {
+            Jobs.ask_torrent_check()
+            done()
+        },
+        27 => http.Response.json(200, view_settings(torrent_settings()?)),
+        28 => {
+            let s = merge_settings(read_torrent_settings(req)?, torrent_settings()?)
+            put_setting("torrents", std.json.encode(s))?
+            done()
+        },
         HOOK_ROUTE => {
             let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
             let body = body_text(req)?
@@ -206,6 +238,10 @@ pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs
         b.add(.Post, "/api/tasks/{id}/delete", 22)?
         b.add(.Post, "/api/tasks/{id}/run", 23)?
         b.add(.Post, "/hook/{token}", HOOK_ROUTE)?
+        b.add(.Get, "/api/torrents", 25)?
+        b.add(.Post, "/api/torrents/check", 26)?
+        b.add(.Get, "/api/torrents/settings", 27)?
+        b.add(.Post, "/api/torrents/settings", 28)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

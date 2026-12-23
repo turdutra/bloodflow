@@ -1,0 +1,300 @@
+/// Works out where a torrent's files belong in a library. Nothing here touches a disk.
+namespace bloodflow
+
+pub struct TorrentFile { name: str, size: u64 }
+
+/// What a torrent turned out to be. `tmdb` is empty when it was not looked up.
+@derive(std.Json, Eq, Show)
+pub struct Match { title: str, year: u64, tmdb: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Link { from: str, to: str }
+
+@derive(std.Json)
+pub struct Left { file: str, why: str }
+
+/// `doubt` says why a person should look first; empty means the plan can be trusted.
+@derive(std.Json)
+pub struct Plan { links: Vec<Link>, left: Vec<Left>, doubt: str }
+
+@derive(Eq, Show)
+pub struct EpisodeName { season: u64, first: u64, last: u64, at: u64 }
+
+const VIDEO: str = "mkv,mp4,m4v,avi,mov,ts,m2ts,wmv,webm,mpg,mpeg"
+const TEXT_SUBS: str = "srt,ass,ssa,vtt,sub,idx,sup"
+
+/// Finds S01E02, S01E02E03, S01E02-E03, S01E02-03 and 1x02.
+pub fn find_episode(name: str) -> Option<EpisodeName> {
+    for i in 0..name.len() {
+        if i > 0 && letter_or_digit(name.byte(i - 1)) { continue }
+        let c = name.byte(i)
+        if c == 'S' || c == 's' {
+            let (season, a) = read_number(name, i + 1)
+            if a == i + 1 { continue }
+            let e = if a < name.len() && (name.byte(a) == '.' || name.byte(a) == ' ' || name.byte(a) == '_') { a + 1 } else { a }
+            if e >= name.len() || (name.byte(e) != 'E' && name.byte(e) != 'e') { continue }
+            let (first, b) = read_number(name, e + 1)
+            if b == e + 1 { continue }
+            let (last, _) = run_on(name, first, b)
+            return .Some(EpisodeName { season, first, last, at: i })
+        }
+        if digit(c) {
+            let (season, a) = read_number(name, i)
+            // Two digits at most, so 1920x1080 is not an episode.
+            if a - i > 2 || a >= name.len() || (name.byte(a) != 'x' && name.byte(a) != 'X') { continue }
+            let (first, b) = read_number(name, a + 1)
+            if b - a - 1 < 2 || b - a - 1 > 3 || (b < name.len() && letter_or_digit(name.byte(b))) { continue }
+            return .Some(EpisodeName { season, first, last: first, at: i })
+        }
+    }
+    .None
+}
+
+/// Follows `E03`, `-E03` or `-03` after an episode number. The next number must be a little larger,
+/// so `S01E02-1080p` stays one episode.
+fn run_on(name: str, first: u64, from: u64) -> (u64, u64) {
+    let last = first
+    let at = from
+    loop {
+        let p = at
+        let dash = p < name.len() && name.byte(p) == '-'
+        if dash { p += 1 }
+        let e = p < name.len() && (name.byte(p) == 'E' || name.byte(p) == 'e')
+        if e { p += 1 }
+        if !dash && !e { break }
+        let (n, end) = read_number(name, p)
+        if end == p || n <= last || n > last + 10 || (end < name.len() && letter_or_digit(name.byte(end)) && name.byte(end) != 'E' && name.byte(end) != 'e') { break }
+        last = n
+        at = end
+        continue
+    }
+    (last, at)
+}
+
+/// `Show.S02.1080p` names a whole season. Returns the season and where it is written.
+pub fn find_season(name: str) -> Option<(u64, u64)> {
+    let low = lower(name)
+    for i in 0..low.len() {
+        if i > 0 && letter_or_digit(low.byte(i - 1)) { continue }
+        let after = if low.byte(i) == 's' { i + 1 } else { continue }
+        let (n, end) = read_number(low, after)
+        if end > after && end - after <= 2 && (end == low.len() || !letter_or_digit(low.byte(end))) { return .Some((n, i)) }
+        if low[i..low.len()].clone().starts_with("season") {
+            let gap = i + 6
+            while gap < low.len() && (low.byte(gap) == ' ' || low.byte(gap) == '.' || low.byte(gap) == '_') { gap += 1 }
+            let (m, stop) = read_number(low, gap)
+            if stop > gap && stop - gap <= 2 { return .Some((m, i)) }
+        }
+    }
+    .None
+}
+
+/// Drops a leading `[Group]` or `www.site.org - `.
+fn without_prefix(name: str) -> str {
+    let t = name.trim()
+    if t.starts_with("[") {
+        let end = t.find("]") ?? 0
+        if end > 0 && end + 1 < t.len() { return t[end + 1..t.len()].clone().trim() }
+    }
+    if lower(t).starts_with("www.") {
+        let end = t.find(" - ") ?? 0
+        if end > 0 { return t[end + 3..t.len()].clone().trim() }
+    }
+    t
+}
+
+/// The title and year a torrent's name suggests.
+pub fn guess_torrent(raw: str, tv: bool) -> Guess {
+    let name = without_prefix(raw)
+    if !tv { return guess_name(name) }
+    let cut = name.len()
+    let season: u64 = 0
+    let episode: u64 = 0
+    if find_episode(name) is .Some(e) {
+        cut = e.at
+        season = e.season
+        episode = e.first
+    } else if find_season(name) is .Some(s) {
+        cut = s.1
+        season = s.0
+    }
+    if cut == 0 { return Guess { title: "", year: 0, season, episode } }
+    let g = guess_name(name[0..cut].clone())
+    Guess { title: g.title, year: g.year, season, episode }
+}
+
+/// Letters and digits only, in lower case, so punctuation and spacing do not matter.
+pub fn plain_title(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { if letter_or_digit(s.byte(i)) { out.push_byte(s.byte(i)) } }
+    let t = lower(out.to_str() ?? "")
+    if t.starts_with("the") && t.len() > 3 { t[3..t.len()].clone() } else { t }
+}
+
+fn words(s: str) -> Vec<str> {
+    let t = lower(s)
+    for c in [".", "_", "-", "(", ")", "[", "]", ","] { t = t.replace(c, " ") }
+    [w.clone() for w in t.split(" ") if !w.is_empty()]
+}
+
+/// Whether a file is a sample or an extra, by its own name or the folder it is in.
+fn unwanted(path: str) -> Option<str> {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let w = words(parts[i])
+        let is_folder = i + 1 < parts.len()
+        // The first folder is the torrent's own name, which may well contain such a word.
+        if is_folder && i == 0 { continue }
+        if w.contains("sample") && (is_folder || w.len() <= 1 || parts[i].len() > 0 && (w[0] == "sample" || w[w.len() - 2] == "sample")) { return .Some("sample") }
+        if is_folder && w.len() <= 4 {
+            for x in ["extras", "featurettes", "featurette", "trailers", "trailer", "interviews", "scenes", "bonus"] { if w.contains(x) { return .Some("extra") } }
+        }
+    }
+    .None
+}
+
+/// `.en.forced` and the like, read from the end of a subtitle's name.
+pub fn subtitle_marks(path: str, video_stem: str) -> str {
+    let s = stem(path)
+    let rest = if !video_stem.is_empty() && s.starts_with(video_stem) { s[video_stem.len()..s.len()].clone() } else { s.clone() }
+    let w = words(rest)
+    let language = ""
+    let forced = false
+    let impaired = false
+    let i = w.len()
+    let looked: u64 = 0
+    while i > 0 && looked < 4 {
+        i -= 1
+        looked += 1
+        let x = w[i]
+        if x == "forced" || x == "foreign" { forced = true }
+        else if x == "sdh" || x == "cc" || (x == "hi" && i > 0 && !language_codes(w[i - 1]).is_empty()) { impaired = true }
+        else if language.is_empty() { language = language_codes(x).split(",").get(0) ?? "" }
+    }
+    let out = ""
+    if !language.is_empty() { out.push(".$language") }
+    if forced { out.push(".forced") }
+    if impaired { out.push(".sdh") }
+    out
+}
+
+pub struct Naming { movie: str, episode: str }
+
+pub fn naming(preset: str, movie: str, episode: str) -> Naming {
+    match preset {
+        "plex" => Naming {
+            movie: "{title} ({year}) {tmdb-{tmdb}}/{title} ({year}) {tmdb-{tmdb}}",
+            episode: "{title} ({year}) {tmdb-{tmdb}}/Season {season}/{title} ({year}) - s{season}e{episode}",
+        },
+        "custom" => Naming { movie: movie.clone(), episode: episode.clone() },
+        _ => Naming {
+            movie: "{title} ({year}) [tmdbid-{tmdb}]/{title} ({year}) [tmdbid-{tmdb}]",
+            episode: "{title} ({year}) [tmdbid-{tmdb}]/Season {season}/{title} S{season}E{episode}",
+        },
+    }
+}
+
+/// Fills in a template. Parts whose value is unknown disappear along with their brackets.
+pub fn fill(template: str, m: Match, season: u64, first: u64, last: u64) -> str {
+    let t = template.clone()
+    if m.year == 0 { t = t.replace(" ({year})", "").replace("({year})", "").replace("{year}", "") }
+    if m.tmdb.is_empty() { for x in [" [tmdbid-{tmdb}]", " {tmdb-{tmdb}}", " [tmdb-{tmdb}]", "{tmdb}"] { t = t.replace(x, "") } }
+    let episodes = if last > first { "${two(first)}-E${two(last)}" } else { two(first) }
+    // The title goes in last, so braces inside it are never read as a placeholder.
+    t.replace("{year}", "${m.year}").replace("{tmdb}", m.tmdb).replace("{season}", two(season)).replace("{episode}", episodes).replace("{title}", clean_name(m.title))
+}
+
+/// A path inside the library that every system can hold: no empty, hidden or overlong parts.
+pub fn sound_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") { return false }
+    for part in p.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(" ") || part.ends_with(".") || part.len() > 240 || part.contains("\n") { return false }
+    }
+    true
+}
+
+fn sound_source(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") { return false }
+    for part in name.split("/") { if part == ".." || part == "." || part.is_empty() { return false } }
+    true
+}
+
+/// Plans the links for one torrent. `from` paths are as the torrent lists them; `to` paths are
+/// relative to the library folder.
+pub fn plan_torrent(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming) -> Plan {
+    let p = Plan { links: [], left: [], doubt: "" }
+    let videos: Vec<TorrentFile> = []
+    let subs: Vec<TorrentFile> = []
+    for x in files {
+        if !sound_source(x.name) {
+            p.left.push(Left { file: x.name.clone(), why: "unsafe path" })
+            p.doubt = "the torrent lists a file outside its own folder"
+        } else if unwanted(x.name) is .Some(why) { p.left.push(Left { file: x.name.clone(), why: why.clone() }) }
+        else if list_has(VIDEO, extension(x.name)) { videos.push(x.clone()) }
+        else if list_has(TEXT_SUBS, extension(x.name)) { subs.push(x.clone()) }
+        else { p.left.push(Left { file: x.name.clone(), why: "not video or subtitles" }) }
+    }
+    if videos.is_empty() {
+        p.doubt = "there is no video in this torrent"
+        return p
+    }
+    if plain_title(m.title).is_empty() && m.title.trim().is_empty() {
+        p.doubt = "no title could be read from the name"
+        return p
+    }
+    if tv { plan_episodes(videos, subs, m, n, mut p) } else { plan_movie(videos, subs, m, n, mut p) }
+    let taken = Set.new<str>()
+    for l in p.links {
+        if !sound_path(l.to) && p.doubt.is_empty() { p.doubt = "'${l.to}' is not a usable name" }
+        if !taken.insert(lower(l.to)) && p.doubt.is_empty() { p.doubt = "two files would both become ${l.to}" }
+    }
+    p
+}
+
+fn plan_movie(videos: Vec<TorrentFile>, subs: Vec<TorrentFile>, m: Match, n: Naming, mut p: Plan) {
+    let main: u64 = 0
+    for i in 1..videos.len() { if videos[i].size > videos[main].size { main = i } }
+    for i in 0..videos.len() {
+        if i == main { continue }
+        p.left.push(Left { file: videos[i].name.clone(), why: "smaller than the film" })
+        if videos[i].size * 2 > videos[main].size { p.doubt = "there is more than one film in this torrent" }
+    }
+    let base = fill(n.movie, m, 0, 0, 0)
+    p.links.push(Link { from: videos[main].name.clone(), to: "$base.${extension(videos[main].name)}" })
+    add_subtitles(subs, stem(videos[main].name), base, mut p)
+}
+
+fn plan_episodes(videos: Vec<TorrentFile>, subs: Vec<TorrentFile>, m: Match, n: Naming, mut p: Plan) {
+    let used: Vec<str> = []
+    for v in videos {
+        let .Some(e) = find_episode(file_name(v.name)) else {
+            p.left.push(Left { file: v.name.clone(), why: "no episode number found" })
+            p.doubt = "some files have no episode number"
+            continue
+        }
+        let base = fill(n.episode, m, e.season, e.first, e.last)
+        p.links.push(Link { from: v.name.clone(), to: "$base.${extension(v.name)}" })
+        let mine: Vec<TorrentFile> = []
+        for s in subs {
+            // Either the file itself or its folder (Subs/Show.S01E02/2_English.srt) names the episode.
+            let hit = find_episode(file_name(s.name)) ?? find_episode(file_name(parent_dir(s.name))) ?? EpisodeName { season: 0, first: 0, last: 0, at: 0 }
+            if hit.season == e.season && hit.first == e.first && !used.contains(s.name) {
+                mine.push(s.clone())
+                used.push(s.name.clone())
+            }
+        }
+        add_subtitles(mine, stem(v.name), base, mut p)
+    }
+    for s in subs { if !used.contains(s.name) { p.left.push(Left { file: s.name.clone(), why: "its episode is not known" }) } }
+}
+
+fn add_subtitles(subs: Vec<TorrentFile>, video_stem: str, base: str, mut p: Plan) {
+    let taken = Map.new<str, u64>()
+    for s in subs {
+        let key = "${subtitle_marks(s.name, video_stem)}.${extension(s.name)}"
+        let n = (taken.get_cloned(key) ?? 0) + 1
+        taken.insert(key.clone(), n)
+        // A second track in the same language gets a number, which players show as its title.
+        p.links.push(Link { from: s.name.clone(), to: if n == 1 { "$base$key" } else { "$base.$n$key" } })
+    }
+}

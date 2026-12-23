@@ -73,6 +73,11 @@ CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, tri
   language TEXT NOT NULL, code TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, token TEXT NOT NULL UNIQUE,
   last_run INTEGER NOT NULL DEFAULT 0, last_ok INTEGER NOT NULL DEFAULT 1, last_output TEXT NOT NULL DEFAULT '');
 "# },
+        sql.Migration { version: 4, name: "torrent previews", up: r#"
+CREATE TABLE torrents(hash TEXT PRIMARY KEY, name TEXT NOT NULL, labels TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL,
+  title TEXT NOT NULL, year INTEGER NOT NULL, tmdb TEXT NOT NULL, plan TEXT NOT NULL, checked INTEGER NOT NULL);
+CREATE TABLE lookups(name TEXT PRIMARY KEY, value TEXT NOT NULL, saved INTEGER NOT NULL);
+"# },
     ]
 }
 

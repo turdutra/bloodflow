@@ -1,0 +1,96 @@
+namespace bloodflow
+
+fn tf(name: str, mb: u64) -> TorrentFile { TorrentFile { name: name.clone(), size: mb * 1048576 } }
+fn film(title: str, year: u64) -> Match { Match { title: title.clone(), year, tmdb: "7" } }
+fn jelly() -> Naming { naming("jellyfin", "", "") }
+
+fn to_of(p: Plan, from: str) -> str {
+    for l in p.links { if l.from == from { return l.to.clone() } }
+    ""
+}
+
+test "episode numbers are read in every common form" {
+    assert find_episode("Show.S01E02.1080p") == .Some(EpisodeName { season: 1, first: 2, last: 2, at: 5 })
+    assert find_episode("Show S01E02E03E04 x") == .Some(EpisodeName { season: 1, first: 2, last: 4, at: 5 })
+    assert find_episode("Show S01E02-E03") == .Some(EpisodeName { season: 1, first: 2, last: 3, at: 5 })
+    assert find_episode("Show S01E02-03") == .Some(EpisodeName { season: 1, first: 2, last: 3, at: 5 })
+    assert find_episode("Show S01E02-1080p") == .Some(EpisodeName { season: 1, first: 2, last: 2, at: 5 })
+    assert find_episode("Show S01E02-720p") == .Some(EpisodeName { season: 1, first: 2, last: 2, at: 5 })
+    assert find_episode("Show 3x07 Name") == .Some(EpisodeName { season: 3, first: 7, last: 7, at: 5 })
+    assert find_episode("Show s01.e02") == .Some(EpisodeName { season: 1, first: 2, last: 2, at: 5 })
+    assert find_episode("Film 1920x1080 x264").is_none()
+    assert find_episode("Class1E2").is_none()
+}
+
+test "torrent names give a title" {
+    assert guess_torrent("Show.Name.S02.1080p.WEB-GRP", true) == Guess { title: "Show Name", year: 0, season: 2, episode: 0 }
+    assert guess_torrent("Show Name (2018) Season 3 Complete", true) == Guess { title: "Show Name", year: 2018, season: 3, episode: 0 }
+    assert guess_torrent("[Group] Show Name - S01E05 [1080p]", true) == Guess { title: "Show Name", year: 0, season: 1, episode: 5 }
+    assert guess_torrent("www.Site.org - Film.Name.2020.1080p", false).title == "Film Name"
+    assert guess_torrent("S01E01.mkv", true).title == ""
+    assert plain_title("The Matrix: Reloaded!") == plain_title("matrix reloaded")
+}
+
+test "a loose film gets its own folder" {
+    let p = plan_torrent([tf("Film.2020.mkv", 4000)], false, film("Film", 2020), jelly())
+    assert p.doubt == ""
+    assert p.links == [Link { from: "Film.2020.mkv", to: "Film (2020) [tmdbid-7]/Film (2020) [tmdbid-7].mkv" }]
+    let q = plan_torrent([tf("Film.2020.mkv", 4000)], false, film("Film", 2020), naming("plex", "", ""))
+    assert q.links[0].to == "Film (2020) {tmdb-7}/Film (2020) {tmdb-7}.mkv"
+    let bare = plan_torrent([tf("Film.mkv", 4000)], false, Match { title: "Film", year: 0, tmdb: "" }, jelly())
+    assert bare.links[0].to == "Film/Film.mkv"
+}
+
+test "samples and extras stay behind, subtitles come along" {
+    let r = "Film.2020.1080p-GRP"
+    let p = plan_torrent([
+        tf("$r/film.mkv", 4000), tf("$r/Sample/film-sample.mkv", 40), tf("$r/grp-film.sample.mkv", 40), tf("$r/Featurettes/Making of.mkv", 300), tf("$r/film.nfo", 0),
+        tf("$r/film.srt", 0), tf("$r/Subs/2_English.srt", 0), tf("$r/Subs/3_English.srt", 0), tf("$r/film.fr.forced.srt", 0), tf("$r/film.en.hi.srt", 0), tf("$r/film.hi.srt", 0),
+    ], false, film("Film", 2020), jelly())
+    let base = "Film (2020) [tmdbid-7]/Film (2020) [tmdbid-7]"
+    assert p.doubt == ""
+    assert p.links.len() == 7
+    assert to_of(p, "$r/film.mkv") == "$base.mkv"
+    assert to_of(p, "$r/film.srt") == "$base.srt"
+    assert to_of(p, "$r/Subs/2_English.srt") == "$base.eng.srt"
+    assert to_of(p, "$r/Subs/3_English.srt") == "$base.2.eng.srt"
+    assert to_of(p, "$r/film.fr.forced.srt") == "$base.fre.forced.srt"
+    assert to_of(p, "$r/film.en.hi.srt") == "$base.eng.sdh.srt"
+    assert to_of(p, "$r/film.hi.srt") == "$base.hin.srt"
+}
+
+test "a film whose own name says sample or scenes is kept" {
+    let p = plan_torrent([tf("Behind the Scenes 2019/Behind the Scenes 2019.mkv", 4000)], false, film("Behind the Scenes", 2019), jelly())
+    assert p.links.len() == 1
+}
+
+test "a season keeps every episode with its own subtitles" {
+    let p = plan_torrent([
+        tf("Show.S01/Show.S01E01.mkv", 900), tf("Show.S01/Show.S01E02-E03.mkv", 1800), tf("Show.S01/Subs/Show.S01E01/2_English.srt", 0), tf("Show.S01/Show.S01E02-E03.en.srt", 0),
+    ], true, Match { title: "Show", year: 2018, tmdb: "456" }, jelly())
+    let base = "Show (2018) [tmdbid-456]/Season 01/Show S01E"
+    assert p.doubt == ""
+    assert to_of(p, "Show.S01/Show.S01E01.mkv") == "${base}01.mkv"
+    assert to_of(p, "Show.S01/Show.S01E02-E03.mkv") == "${base}02-E03.mkv"
+    assert to_of(p, "Show.S01/Subs/Show.S01E01/2_English.srt") == "${base}01.eng.srt"
+    assert to_of(p, "Show.S01/Show.S01E02-E03.en.srt") == "${base}02-E03.eng.srt"
+}
+
+test "anything doubtful asks for a person" {
+    assert !plan_torrent([tf("Trilogy/One.mkv", 4000), tf("Trilogy/Two.mkv", 3900)], false, film("Trilogy", 0), jelly()).doubt.is_empty()
+    assert !plan_torrent([tf("Show/Show.S01E01.720p.mkv", 1), tf("Show/Show.S01E01.1080p.mkv", 2)], true, film("Show", 0), jelly()).doubt.is_empty()
+    assert !plan_torrent([tf("Show/Show 01.mkv", 1)], true, film("Show", 0), jelly()).doubt.is_empty()
+    assert !plan_torrent([tf("Game/setup.exe", 1)], false, film("Game", 0), jelly()).doubt.is_empty()
+    let bad = plan_torrent([tf("Film/../../etc/film.mkv", 9), tf("Film/film.mkv", 9)], false, film("Film", 0), jelly())
+    assert !bad.doubt.is_empty()
+    assert bad.links.len() == 1
+}
+
+test "titles cannot break out of the library or act as placeholders" {
+    let p = plan_torrent([tf("a.mkv", 9)], false, Match { title: "../../{year}/x", year: 2020, tmdb: "7" }, jelly())
+    assert !p.doubt.is_empty() || !p.links[0].to.contains("../")
+    assert fill("{title}", Match { title: "A {year} B", year: 2020, tmdb: "" }, 0, 0, 0) == "A {year} B"
+    assert !sound_path("a/../b")
+    assert !sound_path("/a")
+    assert sound_path("Film (2020)/Film (2020).mkv")
+}

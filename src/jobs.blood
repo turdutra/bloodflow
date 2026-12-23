@@ -10,7 +10,7 @@ pub struct TaskAsk { id: i64, file: str, reason: str, body: str }
 /// Beyond this many waiting requests, new ones are turned away.
 const MAX_ASKS: u64 = 1000
 
-struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, stopping: bool, paused: bool, scan_now: bool }
+struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, stopping: bool, paused: bool, scan_now: bool }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -28,10 +28,14 @@ pub shareable service Jobs {
     fn take_scan() -> bool
     fn ask_task(ask: TaskAsk) -> bool
     fn take_task() -> Option<TaskAsk>
+    fn ask_torrent_check()
+    fn take_torrent_check() -> bool
+    fn torrent_note(text: str)
+    fn torrent_status() -> str
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], stopping: false, paused: false, scan_now: true })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", stopping: false, paused: false, scan_now: true })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -64,6 +68,16 @@ pub layer LiveJobs: Jobs {
     fn pause(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.paused = on }) }
     fn paused() -> bool { std.sync.Shared.with_mutex(board, { b => b.paused }) }
     fn ask_scan() { std.sync.Shared.with_mutex(board, { mut b => b.scan_now = true }) }
+    fn ask_torrent_check() { std.sync.Shared.with_mutex(board, { mut b => b.check = true }) }
+    fn take_torrent_check() -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let was = b.check
+            b.check = false
+            was
+        })
+    }
+    fn torrent_note(text: str) { std.sync.Shared.with_mutex(board, { mut b => b.note = text.clone() }) }
+    fn torrent_status() -> str { std.sync.Shared.with_mutex(board, { b => b.note.clone() }) }
     fn ask_task(ask: TaskAsk) -> bool {
         std.sync.Shared.with_mutex(board, { mut b =>
             let room = b.asks.len() < MAX_ASKS

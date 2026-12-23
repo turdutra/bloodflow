@@ -33,10 +33,12 @@ pub fn main() -> u8 {
                     scope {
                         let s = fork { scan_loop(f) }
                         let k = fork { task_loop(f) }
+                        let q = fork { torrent_loop(f) }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
                             std.tasks.Task.join_ok(move w)
+                            std.tasks.Task.join_ok(move q)
                             std.tasks.Task.join_ok(move k)
                             std.tasks.Task.join_ok(move s)
                         }

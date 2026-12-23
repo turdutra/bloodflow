@@ -43,9 +43,14 @@ pub fn curl_quote(s: str) -> str {
     "\"$out\""
 }
 
-/// Sends one request. The address and headers may hold secrets, so they go in a private file in the
-/// run's folder rather than on the command line, and never in the log.
 pub fn send(c: WebCall, mut r: Run) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    try { std.sys.Fs.make_dir_all(r.temp)? } catch { e => fail io_step(e, "could not prepare the request") }
+    send_from(c, std.path.join(r.temp, "web"), false)?
+}
+
+/// Sends one request, working in `folder`. With `session`, cookies are kept there between calls. The address and headers may hold secrets, so they go in a private file in the
+/// run's folder rather than on the command line, and never in the log.
+pub fn send_from(c: WebCall, folder: str, session: bool) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     if !c.url.starts_with("http://") && !c.url.starts_with("https://") { fail step_error("the address must start with http:// or https://") }
     let conf = "url = ${curl_quote(c.url)}\nrequest = ${curl_quote(c.method)}\n"
     for h in c.headers {
@@ -54,12 +59,14 @@ pub fn send(c: WebCall, mut r: Run) -> WebAnswer needs { std.sys.Fs, std.sys.Pro
         if h.starts_with("@") { fail step_error("a header cannot start with @") }
         conf.push("header = ${curl_quote(h)}\n")
     }
-    let folder = std.path.join(r.temp, "web")
+    if session {
+        let jar = curl_quote(std.path.join(folder, "cookies"))
+        conf.push("cookie = $jar\ncookie-jar = $jar\n")
+    }
     let conf_path = std.path.join(folder, "request")
     let body_path = std.path.join(folder, "body")
     try {
         if !exists(folder) {
-            std.sys.Fs.make_dir_all(r.temp)?
             std.sys.Fs.create_dir_mode(folder, 448)?
         }
         if !c.body.is_empty() {
