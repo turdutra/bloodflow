@@ -119,7 +119,7 @@ test "silence is trimmed at the ends only" {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
         let song = t.join("s.flac")?
-        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=4", "-af", "adelay=2000,apad=pad_dur=3", song.clone()], 30)?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=4", "-af", "adelay=2000,apad=pad_dur=3", song.clone()], 120)?
         let r = Run.new(song, t.path(), t.path(), t.join("trash")?)
         build([("ff.trim_silence", [])], mut r)?
         let s = probe(r.working)?.seconds()

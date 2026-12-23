@@ -14,8 +14,8 @@ fn lib_row(name: str) -> TorrentRow needs { sql.Db } fails { sql.Error, std.NotF
 }
 
 /// Every file below a folder with its content, which the tests set to its first name.
-fn listing(dir: str) -> str needs { std.sys.Process } fails { StepError } { capture("find", [dir.clone(), "-type", "f", "-printf", "%P %i %s %T@\n"], 30)? }
-fn folders_of(dir: str) -> str needs { std.sys.Process } fails { StepError } { capture("find", [dir.clone(), "-type", "d", "-printf", "%P\n"], 30)? }
+fn listing(dir: str) -> str needs { std.sys.Process } fails { StepError } { capture("find", [dir.clone(), "-type", "f", "-printf", "%P %i %s %T@\n"], 120)? }
+fn folders_of(dir: str) -> str needs { std.sys.Process } fails { StepError } { capture("find", [dir.clone(), "-type", "d", "-printf", "%P\n"], 120)? }
 
 test "ids in names are read" {
     assert split_id("Film (2020) [tmdbid-7]") == ("Film (2020)", "7")

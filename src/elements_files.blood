@@ -64,7 +64,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         "logic.docker" => yes(exists("/.dockerenv") || exists("/run/.containerenv")),
         "logic.temp" => yes(r.working.starts_with("${r.temp}/")),
         "logic.hard_links" => {
-            let count = std.num.parse_u64(capture("stat", ["-c", "%h", "--", r.original.clone()], 30)?.trim()) ?? 1
+            let count = std.num.parse_u64(capture("stat", ["-c", "%h", "--", r.original.clone()], 120)?.trim()) ?? 1
             yes(count > 1)
         },
         "logic.video" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "video" && !s.flag("attached_pic") && s.height.to_f64() >= number(n, "height", "1080") })),
@@ -118,7 +118,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             // file that arrives at the last moment is safe; listing first and then removing is not.
             if dir == r.library_root || !dir.starts_with("${r.library_root}/") { 2 } else {
                 try {
-                    let _ = capture("rmdir", ["--", dir], 30)?
+                    let _ = capture("rmdir", ["--", dir], 120)?
                     1
                 } catch { StepError { message } => {
                     Monitor.log("folder kept: $message")

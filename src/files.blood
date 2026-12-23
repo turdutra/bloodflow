@@ -86,7 +86,7 @@ pub fn write_fresh(path: str, text: str) needs { std.sys.Fs } fails { StepError 
 
 /// How many names share this file's data.
 pub fn names_of(path: str) -> u64 needs { std.sys.Process } fails { StepError } {
-    try { std.num.parse_u64(capture("stat", ["-c", "%h", "--", path.clone()], 30)?.trim())? } catch {
+    try { std.num.parse_u64(capture("stat", ["-c", "%h", "--", path.clone()], 120)?.trim())? } catch {
         StepError { message } => fail StepError { message },
         _ => fail step_error("could not count the links of $path"),
     }

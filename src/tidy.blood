@@ -227,7 +227,7 @@ fn drop_empty(dir_of: str, root: str) needs { std.sys.Process } {
     let dir = parent_dir(dir_of)
     while dir.starts_with("$root/") {
         let gone = try {
-            let _ = capture("rmdir", ["--", dir.clone()], 30)?
+            let _ = capture("rmdir", ["--", dir.clone()], 120)?
             true
         } catch { StepError { .. } => false }
         if !gone { return }

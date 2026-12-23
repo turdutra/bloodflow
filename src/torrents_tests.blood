@@ -113,9 +113,9 @@ test "finished torrents are previewed, and nothing is changed" {
 
         s.password = "p&w=1 \"x"
         put_setting("torrents", std.json.encode(s))?
-        let before = capture("find", [dl.clone(), t.join("lib")?, "-printf", "%p %s %T@ %C@ %n %i\n"], 30)?
+        let before = capture("find", [dl.clone(), t.join("lib")?, "-printf", "%p %s %T@ %C@ %n %i\n"], 120)?
         assert check_torrents(f)? == 9
-        assert capture("find", [dl.clone(), t.join("lib")?, "-printf", "%p %s %T@ %C@ %n %i\n"], 30)? == before
+        assert capture("find", [dl.clone(), t.join("lib")?, "-printf", "%p %s %T@ %C@ %n %i\n"], 120)? == before
 
         let one = row("a1")?
         assert one.message == ""

@@ -90,12 +90,17 @@ pub fn list_has(list: str, want: str) -> bool {
 fn number(n: Node, key: str, fallback: str) -> f64 { std.num.parse_f64(n.opt(key, fallback).trim()) ?? 0.0 }
 fn yes(b: bool) -> i64 { if b { 1 } else { 2 } }
 
-/// Fills in every setting the user never touched with the default the editor shows for it.
+/// Fills in every setting the user never touched with the default the editor shows for it. An emptied
+/// text stays empty, but a number or a choice always needs a value.
 pub fn with_defaults(n: Node) -> Node {
     let full = n.clone()
     for e in catalog() {
         if e.kind != n.kind { continue }
-        for field in e.fields { if !full.config.contains(field.key) { full.config.insert(field.key.clone(), field.default.clone()) } }
+        for field in e.fields {
+            let v = full.config.get_cloned(field.key)
+            let needs_value = field.input == "number" || field.input == "select"
+            if v.is_none() || (needs_value && (v ?? "").trim().is_empty()) { full.config.insert(field.key.clone(), field.default.clone()) }
+        }
     }
     full
 }

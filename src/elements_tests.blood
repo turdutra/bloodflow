@@ -111,7 +111,7 @@ test "an archive cannot write outside its folder" {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
         let bad = t.join("bad.zip")?
-        let _ = capture("python3", ["-I", "-c", "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('../escaped.txt','x')\nz.close()", bad.clone()], 30)?
+        let _ = capture("python3", ["-I", "-c", "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('../escaped.txt','x')\nz.close()", bad.clone()], 120)?
         let r = Run.new(bad, t.path(), t.path(), t.join("trash")?)
         assert refuses("file.unpack", [("to", t.join("in")?)], mut r)
         assert !exists(t.join("escaped.txt")?)

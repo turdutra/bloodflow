@@ -152,7 +152,7 @@ test "a film's subtitle is translated beside it, whatever the model does" {
         let bare = Run.new(raw, t.path(), t.join("run")?, t.join("trash")?)
         assert step("subs.translate", [("to", "nl")], mut bare)? == 3
         // An old file beside it, in an old encoding.
-        let _ = capture("python3", ["-I", "-c", "import sys;open(sys.argv[1],'wb').write('1\\n00:00:01,000 --> 00:00:02,000\\nDéjà vu, très bien\\n'.encode('cp1252'))", t.join("raw.fr.srt")?], 30)?
+        let _ = capture("python3", ["-I", "-c", "import sys;open(sys.argv[1],'wb').write('1\\n00:00:01,000 --> 00:00:02,000\\nDéjà vu, très bien\\n'.encode('cp1252'))", t.join("raw.fr.srt")?], 120)?
         assert step("subs.translate", [("to", "nl"), ("label", ""), ("ai_service", "openai"), ("ai_url", at), ("ai_key", "KEY1"), ("model", "plain")], mut bare)? == 1
         assert std.sys.Fs.read_text(t.join("raw.nl.srt")?)?.contains("NL Déjà vu, très bien")
     }

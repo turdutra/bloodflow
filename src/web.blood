@@ -143,10 +143,17 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         2 => http.Response.json(200, catalog()),
         // A flow can hold keys and scripts, so only an admin gets more than its name.
         3 => http.Response.json(200, if who.role >= ADMIN { flows()? } else { [FlowRow { id: x.id, name: x.name.clone(), doc: "{\"nodes\":[],\"edges\":[]}" } for x in flows()?] }),
-        4 => http.Response.json(200, Saved { id: save_flow(read_flow(req)?)? }),
+        4 => {
+            let (id, why) = store_flow(read_flow(req)?)?
+            if !why.is_empty() { fail BadInput { message: why } }
+            http.Response.json(200, Saved { id })
+        },
         5 => {
             let id = id_of(req)?
             if libraries()?.any({ l => l.flow_id == id }) { fail bad("a library still uses this flow") }
+            let name = if flows()?.find({ x => x.id == id }) is .Some(x) { x.name.clone() } else { "" }
+            let users = [x.name.clone() for x in flow_callers(name)? if x.id != id]
+            if !users.is_empty() { fail BadInput { message: "these flows still run it: ${std.text.join(users, ", ")}" } }
             delete_flow(id)?
             done()
         },
@@ -176,10 +183,12 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             done()
         },
         15 => {
+            put_setting("paused", "1")?
             Jobs.pause(true)
             done()
         },
         16 => {
+            put_setting("paused", "")?
             Jobs.pause(false)
             done()
         },

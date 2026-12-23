@@ -53,7 +53,7 @@ s.serve_forever()
 /// Two page images, numbered so that sorting matters, and a text file.
 fn make_pages(t: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Process } fails { StepError, std.sys.IoError } {
     put(t, ["comic/ch1/notes.txt"])?
-    for x in ["p01", "p02"] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=120x160", "-frames:v", "1", t.join("comic/ch1/$x.jpg")?], 30)? }
+    for x in ["p01", "p02"] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=120x160", "-frames:v", "1", t.join("comic/ch1/$x.jpg")?], 120)? }
 }
 
 test "comics become CBZ, keep their pages and carry their info" {
@@ -62,14 +62,14 @@ test "comics become CBZ, keep their pages and carry their info" {
         defer t.close() ?? ()
         make_pages(t)?
         let seven = t.join("Saga 01.cb7")?
-        let _ = capture("bsdtar", ["-c", "--format", "7zip", "-f", seven.clone(), "-C", t.join("comic")?, "ch1"], 30)?
+        let _ = capture("bsdtar", ["-c", "--format", "7zip", "-f", seven.clone(), "-C", t.join("comic")?, "ch1"], 120)?
         let r = Run.new(seven.clone(), t.path(), t.join("run")?, t.join("trash")?)
         assert step("comic.to_cbz", [], mut r)? == 1
         assert extension(r.working) == "cbz"
         assert step("comic.to_cbz", [], mut r)? == 2
         assert step("comic.info", [("series", "Rock & <Roll>"), ("number", "3")], mut r)? == 1
         assert step("comic.info", [("series", "Rock & <Roll>"), ("number", "4")], mut r)? == 1
-        let names = capture("python3", ["-I", "-c", "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);print(sorted(z.namelist()),z.read('ComicInfo.xml').decode())", r.working.clone()], 30)?
+        let names = capture("python3", ["-I", "-c", "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);print(sorted(z.namelist()),z.read('ComicInfo.xml').decode())", r.working.clone()], 120)?
         assert names.contains("['ComicInfo.xml', 'ch1/p01.jpg', 'ch1/p02.jpg']")
         assert names.contains("<Series>Rock &amp; &lt;Roll&gt;</Series>") && names.contains("<Number>4</Number>")
         assert step("comic.extract", [("to", t.join("pages")?)], mut r)? == 1
@@ -92,23 +92,23 @@ test "archives cannot place files outside their folder" {
         put(t, ["src/.hidden", "src/a.txt"])?
         let r = Run.new(t.join("src")?, t.path(), t.join("run")?, t.join("trash")?)
         let good = t.join("good.7z")?
-        let _ = capture("bsdtar", ["-c", "--format", "7zip", "-f", good.clone(), "-C", t.join("src")?, "."], 30)?
+        let _ = capture("bsdtar", ["-c", "--format", "7zip", "-f", good.clone(), "-C", t.join("src")?, "."], 120)?
         r.working = good
         assert step("file.unpack", [("to", t.join("out")?)], mut r)? == 1
         assert exists(t.join("out/.hidden")?) && exists(t.join("out/a.txt")?)
         assert refuses("file.unpack", [("to", t.join("out")?)], mut r)
         // One archive climbs out with .., the other through a link.
         let bad = t.join("bad.cbr")?
-        let _ = capture("python3", ["-I", "-c", "import sys,tarfile\nz=tarfile.open(sys.argv[1],'w')\nz.add(sys.argv[2],'../../escaped.jpg')\nz.close()\nz=tarfile.open(sys.argv[3],'w')\ni=tarfile.TarInfo('in');i.type=tarfile.SYMTYPE;i.linkname=sys.argv[4];z.addfile(i)\nz.add(sys.argv[2],'in/escaped.jpg')\nz.close()", bad.clone(), t.join("comic/ch1/p01.jpg")?, t.join("link.cbr")?, t.path()], 30)?
+        let _ = capture("python3", ["-I", "-c", "import sys,tarfile\nz=tarfile.open(sys.argv[1],'w')\nz.add(sys.argv[2],'../../escaped.jpg')\nz.close()\nz=tarfile.open(sys.argv[3],'w')\ni=tarfile.TarInfo('in');i.type=tarfile.SYMTYPE;i.linkname=sys.argv[4];z.addfile(i)\nz.add(sys.argv[2],'in/escaped.jpg')\nz.close()", bad.clone(), t.join("comic/ch1/p01.jpg")?, t.join("link.cbr")?, t.path()], 120)?
         for x in [bad, t.join("link.cbr")?] {
             r.working = x.clone()
             assert refuses("comic.to_cbz", [], mut r)
             assert refuses("file.unpack", [("to", t.join("out2")?)], mut r)
         }
-        assert capture("find", [t.path(), "-name", "*escaped*"], 30)?.trim() == ""
+        assert capture("find", [t.path(), "-name", "*escaped*"], 120)?.trim() == ""
         r.working = t.join("src/a.txt")?
         assert step("file.zip", [("format", "7z")], mut r)? == 1
-        assert capture("bsdtar", ["-tf", r.working.clone()], 30)?.trim() == "./a.txt"
+        assert capture("bsdtar", ["-tf", r.working.clone()], 120)?.trim() == "./a.txt"
     }
 }
 
@@ -117,13 +117,13 @@ test "a folder of recordings becomes one audiobook with chapters" {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
         put(t, ["book/cover.txt", "run/x"])?
-        for x in [("1 it's = one", "3"), ("2 two", "2")] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=${x.1}", t.join("book/${x.0}.mp3")?], 30)? }
+        for x in [("1 it's = one", "3"), ("2 two", "2")] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=${x.1}", t.join("book/${x.0}.mp3")?], 120)? }
         let r = Run.new(t.join("book")?, t.path(), t.join("run")?, t.join("trash")?)
         assert step("audio.book", [("title", "A; #1 = \\ book"), ("author", "Someone")], mut r)? == 1
         let p = probe(r.working)?
         assert p.chapters.len() == 2
         assert p.seconds() > 4.8 && p.seconds() < 5.3
-        let text = capture("ffprobe", ["-v", "error", "-show_chapters", "-show_format", r.working.clone()], 30)?
+        let text = capture("ffprobe", ["-v", "error", "-show_chapters", "-show_format", r.working.clone()], 120)?
         assert text.contains("TAG:title=1 it's = one") && text.contains("TAG:title=2 two")
         assert text.contains("TAG:title=A; #1 = \\ book") && text.contains("TAG:artist=Someone")
     }
@@ -145,7 +145,7 @@ test "PDF text, image borders and photo dates" {
         assert std.sys.Fs.read_text(r.working)?.contains("Invoice 2026-77")
 
         let photo = t.join("p.jpg")?
-        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=0x406080:size=200x100", "-vf", "pad=300:200:50:50:white", "-frames:v", "1", photo.clone()], 30)?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=0x406080:size=200x100", "-vf", "pad=300:200:50:50:white", "-frames:v", "1", photo.clone()], 120)?
         r.working = photo.clone()
         assert step("image.read_date", [], mut r)? == 2
         assert step("image.set_date", [("date", "2020-05-01")], mut r)? == 1

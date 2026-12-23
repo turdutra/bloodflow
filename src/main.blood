@@ -18,12 +18,13 @@ pub fn main() -> u8 {
         Jobs.limit("cpu", env_number("BF_CPU_JOBS", 0, 32))
         try {
             f.create()?
-            provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{}) } {
+            provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{ busy_ms: 60_000 }) } {
                 let _ = sql.migrate(migrations())?
                 if open && password.is_empty() && user_count()? == 0 {
                     std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD or a user account: flows can run programs, so an open page would let anyone on the network do that")
                     return 2
                 }
+                Jobs.pause(get_setting("paused")? == "1")
                 let back = requeue_interrupted()?
                 if back > 0 { std.sys.Stdio.eprintln("$back interrupted files are back in the queue") }
                 provide { WebApp(f, password) } {
@@ -31,7 +32,7 @@ pub fn main() -> u8 {
                     defer { std.sys.Net.close(move listener) ?? () }
                     let signals = std.sys.Signals.open([.Int, .Term])?
                     defer signals.close() ?? ()
-                    std.sys.Stdio.eprintln("listening on port $port with $workers workers")
+                    std.sys.Stdio.eprintln("listening on port $port with $workers workers${if Jobs.paused() { ", paused" } else { "" }}")
                     scope {
                         let s = fork { scan_loop(f) }
                         let k = fork { task_loop(f) }

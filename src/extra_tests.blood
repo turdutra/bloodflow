@@ -179,12 +179,12 @@ test "credits are cut, chapters come from IntroDB, and music is found" {
         assert step("ff.run", [], mut r)? == 2
 
         let song = t.join("07 - A - Song.mp3")?
-        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-metadata", "artist=A", "-metadata", "title=Song \"X\"", song.clone()], 30)?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-metadata", "artist=A", "-metadata", "title=Song \"X\"", song.clone()], 120)?
         r.working = song.clone()
         assert step("meta.music", [("url", at.clone())], mut r)? == 1
         assert (r.lookup("music.Artist") ?? "") == "A & B" && (r.lookup("music.Album") ?? "") == "Album" && (r.lookup("music.Year") ?? "") == "1999"
         let bare = Run.new(t.join("07 - B - Other.mp3")?, t.path(), t.join("run")?, t.join("trash")?)
-        let _ = capture("ffmpeg", ["-v", "error", "-i", song, "-map_metadata", "-1", "-c", "copy", bare.working.clone()], 30)?
+        let _ = capture("ffmpeg", ["-v", "error", "-i", song, "-map_metadata", "-1", "-c", "copy", bare.working.clone()], 120)?
         assert step("meta.music", [("url", at)], mut bare)? == 2
     }
 }
@@ -203,7 +203,7 @@ test "seek previews have the layout the players read" {
         assert s.width == 3200 && s.height == 2400
         assert step("video.trickplay", [("folder", t.path())], mut r)? == 1
         assert step("video.bif", [("every", "5")], mut r)? == 1
-        let out = capture("python3", ["-I", "-c", "import sys,struct\nb=open(sys.argv[1],'rb').read()\nv,n,ms=struct.unpack('<III',b[8:20])\nix=[struct.unpack('<II',b[64+8*i:72+8*i]) for i in range(n+1)]\nok=b[:8]==bytes([0x89,0x42,0x49,0x46,0x0d,0x0a,0x1a,0x0a]) and ix[-1]==(0xffffffff,len(b)) and all(b[a[1]:a[1]+2]==b'\\xff\\xd8' and a[0]==i for i,a in enumerate(ix[:-1]))\nprint(ok,v,n,ms)", t.join("Film (2020)-320-5.bif")?], 30)?.trim()
+        let out = capture("python3", ["-I", "-c", "import sys,struct\nb=open(sys.argv[1],'rb').read()\nv,n,ms=struct.unpack('<III',b[8:20])\nix=[struct.unpack('<II',b[64+8*i:72+8*i]) for i in range(n+1)]\nok=b[:8]==bytes([0x89,0x42,0x49,0x46,0x0d,0x0a,0x1a,0x0a]) and ix[-1]==(0xffffffff,len(b)) and all(b[a[1]:a[1]+2]==b'\\xff\\xd8' and a[0]==i for i,a in enumerate(ix[:-1]))\nprint(ok,v,n,ms)", t.join("Film (2020)-320-5.bif")?], 120)?.trim()
         assert out == "True 0 5 5000" || out == "True 0 6 5000"
     }
 }

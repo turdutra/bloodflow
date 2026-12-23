@@ -39,6 +39,7 @@ fn folders_in(root: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
     let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
     let queued: u64 = 0
+    let found: Vec<Found> = []
     let shared = linked_targets()?
     for path in (if l.folders { folders_in(l.path) } else { walk(l.path) }) {
         // Still seeding: a flow would only make a second copy.
@@ -49,9 +50,29 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
         if skip is .Some(m) { if regex.is_match(m, path) { continue } }
         let (size, mtime) = measure(path)
         if size == 0 || now_s() - mtime < l.settle_s { continue }
-        if offer(l, path, size, mtime)? { queued += 1 }
+        found.push(Found { path: path.clone(), size, mtime })
+        if found.len() >= 200 {
+            queued += offer_all(l, found)?
+            found = []
+        }
     }
-    queued
+    queued + offer_all(l, found)?
+}
+
+struct Found { path: str, size: i64, mtime: i64 }
+
+/// Many files in one write: on a busy disk each write may have to wait.
+fn offer_all(l: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if all.is_empty() { return 0 }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { offer_each(l, all)? }
+    })?
+}
+
+fn offer_each(l: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n: u64 = 0
+    for x in all { if offer(l, x.path, x.size, x.mtime)? { n += 1 } }
+    n
 }
 
 fn pause_s(seconds: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.seconds(seconds)) ?? () }
@@ -73,7 +94,7 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
         }
         if now_s() - swept >= 3600 {
             let days = try { read_settings()?.trash_days } catch { _ => 0 }
-            let gone = empty_trash(f.trash, days)
+            let gone = empty_trash(f.trash, days, now_s())
             if gone > 0 { std.sys.Stdio.eprintln("removed $gone originals older than $days days from the trash") }
             let _ = empty_due(f) ?? 0
             try {
@@ -141,7 +162,7 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     RunResult { status, reason, at, size, seen, mtime, props: kept_props(r) }
 }
 
-pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Jobs } fails { sql.Error } {
+pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } {
     Jobs.begin(file.id, file.path)
     defer Jobs.end(file.id)
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
@@ -154,7 +175,24 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } { run_file(mut r, doc) }
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
-    record(file.id, out)?
+    record_surely(file.id, out)
+}
+
+/// Stores a result, however long the disk takes. The work is done by now, and a file whose result got
+/// lost would be worked on again after a restart.
+fn record_surely(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    let tries: u64 = 0
+    loop {
+        let why = try {
+            record(id, x)?
+            ""
+        } catch { e => std.text.show(e) }
+        if why.is_empty() { return }
+        tries += 1
+        std.sys.Stdio.eprintln("could not record the result for ${x.at}, trying again: $why")
+        if Jobs.stopping() && tries >= 3 { return }
+        pause_s(2)
+    }
 }
 
 /// Stores a result and starts the tasks that wait for one.

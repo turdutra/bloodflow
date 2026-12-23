@@ -34,7 +34,7 @@ pub fn Flow.next(f: Flow, id: str, out: i64) -> Option<str> {
     .None
 }
 
+/// A setting, or `fallback` if it was never set. One that was emptied on purpose stays empty.
 pub fn Node.opt(n: Node, key: str, fallback: str) -> str {
-    let v = n.config.get_cloned(key) ?? ""
-    if v.is_empty() { fallback.clone() } else { v }
+    n.config.get_cloned(key) ?? fallback
 }

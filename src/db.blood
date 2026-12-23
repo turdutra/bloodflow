@@ -139,6 +139,10 @@ ALTER TABLE files DROP COLUMN lease;
 ALTER TABLE files DROP COLUMN beat;
 ALTER TABLE files DROP COLUMN arrived;
 "# },
+        sql.Migration { version: 15, name: "faster queue", up: r#"
+DROP INDEX files_by_status;
+CREATE INDEX files_next ON files(status, priority DESC, id);
+"# },
     ]
 }
 
@@ -158,6 +162,39 @@ pub fn save_flow(row: FlowRow) -> i64 needs { sql.Db, std.sys.Clock } fails { sq
     let _ = sql"DELETE FROM flow_history WHERE flow_id = ${row.id} AND id NOT IN (SELECT id FROM flow_history WHERE flow_id = ${row.id} ORDER BY id DESC LIMIT 50)".exec()?
     let _ = sql"UPDATE flows SET name = ${row.name}, doc = ${row.doc} WHERE id = ${row.id}".exec()?
     row.id
+}
+
+/// The flows with a step that runs the flow called `name`.
+pub fn flow_callers(name: str) -> Vec<FlowRow> needs { sql.Db } fails { sql.Error } {
+    [x.clone() for x in flows()? if calls(x.doc, name)]
+}
+
+fn calls(doc: str, name: str) -> bool {
+    let f = try { std.json.decode<Flow>(doc)? } catch { _ => return false }
+    f.nodes.any({ n => (n.kind == "flow.run" || n.kind == "flow.goto") && n.opt("flow", "") == name })
+}
+
+/// Saves a flow under a name of its own. Flows call each other by name, so a new name is also written
+/// into the flows that run this one. Answers its id, or why it cannot be saved.
+pub fn store_flow(row: FlowRow) -> (i64, str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { store_flow_in(row)? }
+    })?
+}
+
+fn store_flow_in(given: FlowRow) -> (i64, str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let row = FlowRow { name: given.name.trim(), ..given.clone() }
+    let old = sql"SELECT name FROM flows WHERE id = ${row.id}".scalar_opt<str>()? ?? ""
+    if row.id != 0 && old.is_empty() { return (0, "this flow was deleted meanwhile; export it, then import it as a new one") }
+    if old != row.name && flows()?.any({ x => x.id != row.id && x.name == row.name }) { return (0, "another flow is already called ${row.name}") }
+    let id = save_flow(row)?
+    if old.is_empty() || old == row.name { return (id, "") }
+    for x in flow_callers(old)? {
+        let f = try { std.json.decode<Flow>(x.doc)? } catch { _ => continue }
+        for n in mut f.nodes { if (n.kind == "flow.run" || n.kind == "flow.goto") && n.opt("flow", "") == old { n.config.insert("flow", row.name.clone()) } }
+        let _ = save_flow(FlowRow { doc: std.json.encode(f), ..x.clone() })?
+    }
+    (id, "")
 }
 
 @derive(sql.Row, std.Json)
@@ -204,18 +241,37 @@ pub fn offer(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql.D
     true
 }
 
-/// Takes the next file. One statement, so two workers never get the same one.
+/// Takes the next file. Two workers may look at the same one, but only one of them gets it.
 pub fn claim() -> Option<FileRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let now = now_s()
     let ids = open_libraries()?
     if ids.is_empty() { return .None }
-    sql"UPDATE files SET status = 'processing', started = $now, finished = 0, reason = '' WHERE id = (SELECT f.id FROM files f JOIN libraries l ON l.id = f.library_id WHERE f.status = 'queued' AND f.hold <= $now AND l.id IN ${sql.list(ids)} ORDER BY f.priority DESC, f.id LIMIT 1) RETURNING ${sql.unsafe_raw(FILE_COLS)}".returning_opt<FileRow>()?
+    for _ in 0..20 {
+        let .Some(id) = next_queued(ids)? else { return .None }
+        let now = now_s()
+        let got = sql"UPDATE files SET status = 'processing', started = $now, finished = 0, reason = '' WHERE id = $id AND status = 'queued' RETURNING ${sql.unsafe_raw(FILE_COLS)}".returning_opt<FileRow>()?
+        if got.is_some() { return got }
+    }
+    .None
+}
+
+/// The first file of the highest priority. Asked in this order, both questions are answered from the
+/// index; sorting the whole queue for each file took 90 ms with 10,000 of them.
+fn next_queued(ids: Vec<i64>) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let priority = sql"SELECT priority FROM files WHERE status = 'queued' ORDER BY priority DESC LIMIT 1".scalar_opt<i64>()?
+    while priority is .Some(p) {
+        let first = sql"SELECT id FROM files WHERE status = 'queued' AND priority = $p AND hold <= $now AND library_id IN ${sql.list(ids)} ORDER BY id LIMIT 1".scalar_opt<i64>()?
+        if first.is_some() { return first }
+        priority = sql"SELECT priority FROM files WHERE status = 'queued' AND priority < $p ORDER BY priority DESC LIMIT 1".scalar_opt<i64>()?
+    }
+    .None
 }
 
 /// Records the result, and the file as the flow left it, so the next scan does not queue it again.
 pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64, mtime: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
-    let _ = sql"DELETE FROM files WHERE path = $path AND id <> $id".exec()?
+    // Looked up first, because a DELETE with both conditions reads the whole table.
+    if sql"SELECT id FROM files WHERE path = $path".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
     let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, finished = $now WHERE id = $id".exec()?
 }
 

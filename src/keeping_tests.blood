@@ -1,0 +1,177 @@
+/// What may be deleted, and what must never be. Everything here lives in temporary folders.
+namespace bloodflow
+
+test "the original goes to the trash whole, and only then leaves the library" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/a/film.txt", "lib/a/other.txt", "lib/b/film.txt", "dl/film.txt", "run/x"])?
+        for x in ["a", "b"] {
+            std.sys.write_text(t.join("lib/$x/film.txt")?, "from $x")?
+            let r = Run.new(t.join("lib/$x/film.txt")?, t.join("lib")?, t.join("run")?, t.join("trash")?)
+            assert step("file.delete_original", [], mut r)? == 1
+            assert !exists(t.join("lib/$x/film.txt")?)
+            // It is gone already, so a second time fails instead of touching anything else.
+            assert refuses("file.delete_original", [], mut r)
+        }
+        // The same name twice: neither copy overwrote the other.
+        assert std.sys.Fs.read_text(t.join("trash/film.txt")?)? == "from a"
+        assert std.sys.Fs.read_text(t.join("trash/1-film.txt")?)? == "from b"
+        assert exists(t.join("lib/a/other.txt")?)
+        // Files a torrent client looks after stay.
+        let seed = Run.new(t.join("dl/film.txt")?, t.join("dl")?, t.join("run")?, t.join("trash")?)
+        seed.guard = Guard { folders: [t.join("dl")?], except: [] }
+        assert refuses("file.delete_original", [], mut seed)
+        assert exists(t.join("dl/film.txt")?)
+        // Without a trash folder to keep it in, the original stays.
+        std.sys.write_text(t.join("blocked")?, "a file where the folder should be")?
+        let stuck = Run.new(t.join("lib/a/other.txt")?, t.join("lib")?, t.join("run")?, t.join("blocked")?)
+        assert refuses("file.delete_original", [], mut stuck)
+        assert exists(t.join("lib/a/other.txt")?)
+    }
+}
+
+test "only an empty folder inside the library is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/full/film.txt", "lib/full/.hidden", "lib/empty/film.txt", "lib/top.txt", "beside/film.txt", "library2/x/film.txt"])?
+        for x in [("lib/full/film.txt", 2i64, "lib/full"), ("lib/empty/film.txt", 1, "lib/empty"), ("lib/top.txt", 2, "lib"), ("beside/film.txt", 2, "beside"), ("library2/x/film.txt", 2, "library2/x")] {
+            let film = t.join(x.0)?
+            let r = Run.new(film.clone(), t.join("lib")?, t.join("run")?, t.join("trash")?)
+            // With the film in it, no folder goes.
+            assert step("file.delete_empty", [], mut r)? == 2
+            std.sys.Fs.remove(film)?
+            assert step("file.delete_empty", [], mut r)? == x.1
+            assert exists(t.join(x.2)?) == (x.1 == 2)
+        }
+        // The hidden file is what kept this one.
+        assert exists(t.join("lib/full/.hidden")?)
+        // A folder reached through a link outside the library is not emptied either.
+        std.sys.Fs.make_dir_all(t.join("outside")?)?
+        std.sys.Fs.symlink(t.join("outside")?, t.join("lib/link")?)?
+        let r = Run.new(t.join("lib/link/film.txt")?, t.join("lib")?, t.join("run")?, t.join("trash")?)
+        assert step("file.delete_empty", [], mut r)? == 2
+        assert exists(t.join("outside")?)
+    }
+}
+
+test "the trash loses old files only, and only its own" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["trash/old.txt", "trash/folder/inside.txt", "elsewhere/film.txt"])?
+        std.sys.Fs.symlink(t.join("elsewhere/film.txt")?, t.join("trash/link.txt")?)?
+        // A film from 1999 that arrived just now is not old: its arrival counts.
+        let _ = capture("touch", ["-d", "1999-01-01", t.join("trash/old.txt")?], 120)?
+        let trash = t.join("trash")?
+        let now = now_s()
+        assert empty_trash(trash, 0, now + 1000 * 86400) == 0
+        assert empty_trash(trash, 30, now) == 0
+        assert empty_trash(trash, 30, now + 29 * 86400) == 0
+        assert exists(t.join("trash/old.txt")?)
+        assert empty_trash(trash, 30, now + 31 * 86400) == 1
+        assert !exists(t.join("trash/old.txt")?)
+        assert exists(t.join("trash/folder/inside.txt")?) && exists(t.join("elsewhere/film.txt")?) && exists(t.join("trash/link.txt")?)
+    }
+}
+
+test "a renamed flow takes its callers along, and one in use stays" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        let inner = std.json.encode(hevc_flow())
+        let (a, _) = store_flow(FlowRow { name: " inner ", doc: inner.clone() })?
+        let outer = chain([node("a", "input.file", []), node("b", "flow.run", [("flow", "inner")]), node("c", "flow.goto", [("flow", "other")])])
+        let (b, _) = store_flow(FlowRow { name: "outer", doc: std.json.encode(outer) })?
+        assert store_flow(FlowRow { name: "outer", doc: inner.clone() })?.1.contains("already called")
+        assert store_flow(FlowRow { id: a, name: "outer", doc: inner.clone() })?.1.contains("already called")
+        assert store_flow(FlowRow { id: 99, name: "gone", doc: inner.clone() })?.1.contains("deleted")
+        assert store_flow(FlowRow { id: a, name: "inner", doc: inner.clone() })? == (a, "")
+        assert store_flow(FlowRow { id: a, name: "renamed", doc: inner.clone() })? == (a, "")
+        let now = std.json.decode<Flow>(flow_doc(b)? ?? "")?
+        assert now.nodes[1].opt("flow", "") == "renamed" && now.nodes[2].opt("flow", "") == "other"
+        assert flow_versions(b)?.len() == 1
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            let no = http.call(.Post, "/api/flows/$a/delete", POST_HEAD, "{}")
+            assert no.status == 422 && body_of(no).contains("outer")
+            assert http.call(.Post, "/api/flows/$b/delete", POST_HEAD, "{}").status == 204
+            assert http.call(.Post, "/api/flows/$a/delete", POST_HEAD, "{}").status == 204
+        }
+        assert flows()?.is_empty()
+    }
+}
+
+test "an emptied text stays empty, but numbers and choices keep a value" {
+    let n = with_defaults(node("a", "ff.keep_original", [("also", ""), ("track", "")]))
+    assert n.opt("also", "eng") == "" && n.opt("track", "x") == "audio"
+    let s = with_defaults(node("a", "tool.script", [("timeout", " "), ("code", "")]))
+    assert s.opt("timeout", "") == "3600" && s.opt("code", "x") == ""
+    assert with_defaults(node("a", "notify.gotify", [])).opt("title", "") == "BloodFlow"
+}
+
+fn hold_the_database(seconds: i64) needs { sql.Db, std.tasks.Tasks } {
+    sql.tx_write({ mut t =>
+        let _ = t.id()
+        pause_s(seconds)
+    }) ?? ()
+}
+
+test "a result is recorded even when the database is busy for long" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/a.txt"])?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        // Others give up after a tenth of a second here.
+        provide { sql.sqlite.Open(t.join("data/bloodflow.db")?, .{ busy_ms: 100 }) } {
+            let l = set_up(t.join("lib")?, chain([node("a", "input.file", []), node("b", "tool.sleep", [("seconds", "1")])]))?
+            assert scan(l, f)? == 1
+            let .Some(file) = claim()? else { return }
+            scope {
+                let work = fork { process(file, f) ?? () }
+                pause_s(1)
+                hold_the_database(3)
+                std.tasks.Task.join_ok(move work)
+            }
+            assert files("done")?.len() == 1
+        }
+    }
+}
+
+test "many files are queued once each, and Pause outlives a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/x/${i}.txt" for i in 0..450])?
+        let f = Folders.under(t.join("data")?)
+        let l = set_up(t.join("lib")?, chain([node("a", "input.file", [])]))?
+        assert scan(l, f)? == 450 && scan(l, f)? == 0
+        assert counts()?[0].files == 450
+        provide { WebApp(f, ""), http.Call.Loopback } {
+            assert http.call(.Post, "/api/pause", POST_HEAD, "{}").status == 204
+            assert get_setting("paused")? == "1" && Jobs.paused()
+            assert http.call(.Post, "/api/resume", POST_HEAD, "{}").status == 204
+            assert get_setting("paused")? == "" && !Jobs.paused()
+        }
+    }
+}
+
+test "the next file goes by priority, then by age, and skips what may not run" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        let low = Library { id: 0, name: "low", priority: -5, ..l.clone() }
+        low.id = save_library(low)?
+        let high = Library { id: 0, name: "high", priority: 9, ..l.clone() }
+        high.id = save_library(high)?
+        let off = Library { id: 0, name: "off", priority: 20, enabled: false, ..l.clone() }
+        off.id = save_library(off)?
+        for x in [(low.clone(), "/l1"), (l.clone(), "/n1"), (off, "/o1"), (l.clone(), "/n2"), (high.clone(), "/h1"), (high, "/h2")] { let _ = offer(x.0, x.1, 5, 5)? }
+        // The first of the high ones has to wait.
+        let _ = sql"UPDATE files SET hold = 9999999999 WHERE path = '/h1'".exec()?
+        let order: Vec<str> = []
+        while claim()? is .Some(x) { order.push(x.path.clone()) }
+        assert order == ["/h2", "/n1", "/n2", "/l1"]
+        assert claim()?.is_none()
+    }
+}

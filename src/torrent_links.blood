@@ -119,7 +119,7 @@ pub fn undo_links(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, 
         let dir = parent_dir(m.target)
         while dir.starts_with("$root/") {
             let gone = try {
-                let _ = capture("rmdir", ["--", dir.clone()], 30)?
+                let _ = capture("rmdir", ["--", dir.clone()], 120)?
                 true
             } catch { StepError { .. } => false }
             if !gone { break }
