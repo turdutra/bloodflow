@@ -1,0 +1,124 @@
+namespace bloodflow
+
+/// Stands in for OpenAI, DeepSeek and Anthropic. What it answers depends on the last message.
+const LLM: str = r#"
+import http.server,json,sys,os
+out=sys.argv[1]
+GOOD={"message":"Converts to HEVC.","flow":{"name":"To HEVC","nodes":[{"id":"n1","kind":"input.video"},{"id":"b","kind":"ff.start","config":{}},{"id":"c","kind":"ff.video","config":{"codec":"hevc","quality":26}},{"id":"d","kind":"ff.run"},{"id":"e","kind":"file.replace"},{"id":"g","kind":"notify.gotify","config":{"url":"(kept private)","token":"(kept private)"}}],"edges":[{"from":"n1","out":1,"to":"b"},{"from":"b","to":"c"},{"from":"c","to":"d"},{"from":"d","to":"e"},{"from":"e","to":"g"}]}}
+BAD=json.loads(json.dumps(GOOD));BAD["flow"]["nodes"][2]["config"]={"codec":"vp9","speed":"5"};BAD["flow"]["edges"][3]["out"]=7;BAD["flow"]["nodes"].append({"id":"z","kind":"magic.step"})
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def send(self,c,b):
+        b=json.dumps(b).encode();self.send_response(c);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
+    def ok(self): return self.headers.get('x-api-key')=='KEY1' or self.headers.get('authorization')=='Bearer KEY1'
+    def do_GET(self): self.send(200,{'data':[{'id':'m-b'},{'id':'m-a'}]}) if self.ok() else self.send(401,{'error':{'message':'bad key KEYX'}})
+    def do_POST(self):
+        raw=self.rfile.read(int(self.headers['content-length'])).decode();q=json.loads(raw)
+        open(out+'/log','a').write(json.dumps({'path':self.path,'v':self.headers.get('anthropic-version'),'beta':self.headers.get('anthropic-beta'),'body':q})+'\n')
+        if not self.ok(): return self.send(401,{'error':{'message':'Incorrect key KEYX given'}})
+        last=q['messages'][-1]['content']
+        if 'always wrong' in raw or ('first wrong' in last): a=json.dumps(BAD)
+        elif 'chatty' in last: a='Sure! Here you go:\n```json\n'+json.dumps(GOOD)+'\n```\nEnjoy'
+        elif 'question' in last: a=json.dumps({"message":"Which card do you have?"})
+        elif 'nonsense' in raw: a='I like trains'
+        else: a=json.dumps(GOOD)
+        if self.path.endswith('/messages'):
+            if 'refuse' in last: return self.send(200,{'content':[],'stop_reason':'refusal'})
+            return self.send(200,{'type':'message','content':[{'type':'thinking','thinking':''},{'type':'text','text':a}],'stop_reason':'end_turn','usage':{}})
+        self.send(200,{'id':'x','choices':[{'index':0,'message':{'role':'assistant','content':a,'refusal':None},'finish_reason':'length' if 'too long' in last else 'stop'}]})
+s=http.server.HTTPServer(('127.0.0.1',0),H)
+open(out+'/port.tmp','w').write(str(s.server_port));os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+fn say_it(text: str, flow: Option<Flow>) -> AssistantAsk { AssistantAsk { lines: [ChatLine { role: "user", text: text.clone() }], flow: flow.clone() } }
+
+test "every service gets its own format, and drafts are checked and repaired" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", LLM, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 90_000_000_000)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let at = "http://127.0.0.1:${fake_port(t)?}"
+        let w = t.join("w")?
+        let old = Flow { nodes: [node("n1", "input.video", []), node("g", "notify.gotify", [("url", "http://gotify.secret.lan"), ("token", "TOPSECRET"), ("message", "hi")]), node("s", "tool.script", [("code", "curl -H key:HIDDEN")])], edges: [] }
+        for service in ["openai", "deepseek", "anthropic", "other"] {
+            let s = AssistantSettings { service: service.clone(), url: "$at/v1/", key: "KEY1", model: if service == "anthropic" { "claude-opus-5-5" } else { "m-a" } }
+            let a = assist(say_it("make it hevc", .Some(old.clone())), s, w)
+            assert a.error == ""
+            assert a.name == "To HEVC"
+            let f = a.flow ?? Flow { nodes: [], edges: [] }
+            assert check_flow(f).is_none()
+            assert f.nodes[2].opt("quality", "") == "26"
+            // The private values came home; the edge without "out" means output 1.
+            assert f.nodes[5].opt("url", "") == "http://gotify.secret.lan"
+            assert f.nodes[5].opt("token", "") == "TOPSECRET"
+            assert f.edges[1].out == 1
+            assert a.careful.len() == 2
+            assert assist(say_it("chatty", .None), s, w).flow.is_some()
+            assert assist(say_it("question", .None), s, w).message == "Which card do you have?"
+            // Wrong once: repaired. Wrong twice: explained, and no flow.
+            assert assist(say_it("first wrong", .None), s, w).flow.is_some()
+            let never = assist(say_it("always wrong", .None), s, w)
+            assert never.flow.is_none()
+            assert never.error.contains("magic.step") && never.error.contains("codec must be one of") && never.error.contains("no setting 'speed'")
+            assert assist(say_it("nonsense", .None), s, w).error.contains("not the JSON")
+            let refused = assist(say_it("hi", .None), AssistantSettings { key: "KEYX", ..s.clone() }, w)
+            assert refused.error.contains("refused the key")
+            assert !refused.error.contains("KEYX")
+            assert list_models(s, w).0 == ["m-a", "m-b"]
+            assert !list_models(AssistantSettings { key: "KEYX", ..s.clone() }, w).1.contains("KEYX")
+        }
+        // No key: nothing leaves the machine.
+        let sent = std.sys.Fs.read_text(t.join("log")?)?
+        assert assist(say_it("hi", .None), AssistantSettings { service: "openai", url: at.clone(), model: "m" }, w).error == NO_KEY
+        assert list_models(AssistantSettings { service: "anthropic", url: at.clone(), model: "m" }, w).1 == NO_KEY
+        assert std.sys.Fs.read_text(t.join("log")?)? == sent
+        let an = AssistantSettings { service: "anthropic", url: "$at/v1", key: "KEY1", model: "claude-haiku-5-5" }
+        assert assist(say_it("refuse", .None), an, w).error.contains("declined")
+        assert assist(say_it("too long", .None), AssistantSettings { service: "openai", url: at.clone(), key: "KEY1", model: "m" }, w).error.contains("cut off")
+
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        for secret in ["TOPSECRET", "HIDDEN", "secret.lan", "KEY1"] { assert !log.contains(secret) }
+        assert log.contains("(kept private)")
+        let n: u64 = 0
+        for line in log.lines() {
+            if line.contains("\"/v1/messages\"") {
+                n += 1
+                assert line.contains("\"v\": \"2026-10-21\"")
+                assert !line.contains("response_format") && !line.contains("temperature")
+                assert line.contains("claude-haiku-5-5") == line.contains("\"beta\": null")
+            }
+        }
+        assert n > 5
+    }
+}
+
+test "drafts with loose ends are refused" {
+    let d = std.json.decode<Draft>(r#"{"flow":{"nodes":[{"id":"a","kind":"input.file"},{"id":"b","kind":"tool.log"},{"id":"c","kind":"ff.video"}],"edges":[{"from":"a","to":"b"}]}}"#)?
+    let (_, wrong) = build_draft(d.flow ?? DraftFlow {})
+    assert wrong.any({ w => w.contains("ff.start") })
+    let e = std.json.decode<Draft>(r#"{"flow":{"nodes":[{"id":"a","kind":"input.file"},{"id":"b","kind":"tool.log","config":{"text":true}}],"edges":[]}}"#)?
+    let (f, lost) = build_draft(e.flow ?? DraftFlow {})
+    assert lost == ["nothing leads to step b"]
+    assert f.nodes[1].opt("text", "") == "yes"
+    assert json_part("x {\"a\":{}} y") == "{\"a\":{}}"
+    assert json_part("none") == ""
+}
+
+test "the placeholder never becomes a real setting, and never moves to another step" {
+    let old = Flow { nodes: [node("g", "notify.gotify", [("token", "T")])], edges: [] }
+    let moved = Flow { nodes: [node("x", "notify.gotify", [("token", KEPT)]), node("g", "notify.discord", [("url", KEPT)])], edges: [] }
+    let back = with_secrets(moved, old)
+    for n in back.nodes { assert n.config.len() == 0 }
+    let s = AssistantSettings { key: "k", ..AssistantSettings {} }
+    assert !std.json.encode(assistant_view(s)).contains("\"k\"")
+    assert merge_assistant(AssistantSettings {}, s).key == "k"
+    assert merge_assistant(AssistantSettings { url: "https://evil" }, s).key == ""
+    assert merge_assistant(AssistantSettings { service: "openai" }, s).key == ""
+    assert !check_assistant(AssistantSettings { service: "openai", url: "http://api.openai.com" }).is_empty()
+    assert check_assistant(AssistantSettings { service: "other", url: "http://localhost:11434/v1", model: "m" }).is_empty()
+}

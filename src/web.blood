@@ -305,6 +305,29 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             delete_node(id_of(req)?)?
             done()
         },
+        52 => http.Response.json(200, assistant_view(assistant_settings()?)),
+        53 => {
+            let new = try { std.json.decode<AssistantSettings>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the settings could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            let why = check_assistant(new)
+            if !why.is_empty() { fail BadInput { message: why } }
+            put_setting("assistant", std.json.encode(merge_assistant(new, assistant_settings()?)))?
+            done()
+        },
+        54 => {
+            let ask = try { std.json.decode<AssistantAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the question could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            Jobs.ask_assist(ask)
+            done()
+        },
+        55 => {
+            let a = Jobs.assist_answer()
+            http.Response.text(200, if a.is_empty() { "null" } else { a }).with_content_type("application/json")
+        },
         HOOK_ROUTE => {
             let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
             let body = body_text(req)?
@@ -453,6 +476,10 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/nodes", 49),
         (.Post, "/api/nodes", 50),
         (.Post, "/api/nodes/{id}/delete", 51),
+        (.Get, "/api/assistant/settings", 52),
+        (.Post, "/api/assistant/settings", 53),
+        (.Post, "/api/assistant", 54),
+        (.Get, "/api/assistant", 55),
         (.Post, "/node/claim", CLAIM_ROUTE),
         (.Post, "/node/beat", BEAT_ROUTE),
         (.Post, "/node/finish", FINISH_ROUTE),

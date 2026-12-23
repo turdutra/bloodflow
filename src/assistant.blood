@@ -1,0 +1,383 @@
+/// Drafts flows with a language model: OpenAI, Anthropic, DeepSeek, or anything that speaks OpenAI's
+/// format. It only ever returns a draft for the editor; saving stays with the person.
+namespace bloodflow
+
+/// Settings for one service. The key never reaches the page.
+@derive(std.Json)
+pub struct AssistantSettings {
+    /// openai, anthropic, deepseek or other.
+    service: str = "anthropic",
+    url: str = "https://api.anthropic.com/v1",
+    key: str = "",
+    model: str = "claude-opus-5-5",
+}
+
+@derive(std.Json)
+pub struct AssistantView { settings: AssistantSettings, has_key: bool }
+
+@derive(std.Json)
+pub struct ChatLine { role: str, text: str }
+
+@derive(std.Json)
+pub struct AssistantAsk { lines: Vec<ChatLine>, flow: Option<Flow> = .None }
+
+/// `flow` is a checked draft. `careful` names the steps worth a second look before saving.
+@derive(std.Json)
+pub struct AssistantAnswer { error: str = "", message: str = "", flow: Option<Flow> = .None, name: str = "", careful: Vec<str> = [] }
+
+@derive(std.Json) struct DraftNode { id: str, kind: str, name: str = "", config: Option<std.json.Value> = .None }
+@derive(std.Json) struct DraftEdge { from: str, out: i64 = 1, to: str }
+@derive(std.Json) struct DraftFlow { name: str = "", nodes: Vec<DraftNode> = [], edges: Vec<DraftEdge> = [] }
+@derive(std.Json) struct Draft { message: str = "", flow: Option<DraftFlow> = .None }
+
+@derive(std.Json) struct OaMessage { role: str, content: str }
+@derive(std.Json) struct OaFormat { r#type: str }
+@derive(std.Json) struct OaAnswerMessage { content: Option<str> = .None, refusal: Option<str> = .None }
+@derive(std.Json) struct OaChoice { message: OaAnswerMessage, finish_reason: Option<str> = .None }
+@derive(std.Json) struct OaAnswer { choices: Vec<OaChoice> = [] }
+@derive(std.Json) struct AnBlock { r#type: str, text: str = "" }
+@derive(std.Json) struct AnAnswer { content: Vec<AnBlock> = [], stop_reason: Option<str> = .None }
+@derive(std.Json) struct ApiProblem { message: str = "" }
+@derive(std.Json) struct ApiError { error: ApiProblem }
+@derive(std.Json) struct ModelId { id: str }
+@derive(std.Json) struct ModelList { data: Vec<ModelId> = [] }
+
+pub fn assistant_settings() -> AssistantSettings needs { sql.Db } fails { sql.Error } {
+    let text = get_setting("assistant")?
+    if text.is_empty() { return AssistantSettings {} }
+    try { std.json.decode<AssistantSettings>(text)? } catch { _ => AssistantSettings {} }
+}
+
+pub fn assistant_view(s: AssistantSettings) -> AssistantView { AssistantView { has_key: !s.key.is_empty(), settings: AssistantSettings { key: "", ..s.clone() } } }
+
+/// A stored key is only kept for the address it was entered for.
+pub fn merge_assistant(new: AssistantSettings, old: AssistantSettings) -> AssistantSettings {
+    let s = new.clone()
+    if s.key.is_empty() && s.url == old.url && s.service == old.service { s.key = old.key.clone() }
+    s
+}
+
+pub fn check_assistant(s: AssistantSettings) -> str {
+    if !list_has("openai,anthropic,deepseek,other", s.service) { return "choose a service" }
+    if s.model.trim().is_empty() { return "choose a model" }
+    if s.url.starts_with("https://") { return "" }
+    if !s.url.starts_with("http://") { return "the address must start with https://" }
+    // A model on the own network often has no HTTPS; the big services always do.
+    if s.service != "other" { "the address must start with https://" } else { "" }
+}
+
+// ---- keeping secrets at home ----
+
+const KEPT: str = "(kept private)"
+
+/// Settings that may hold a key: they stay here and come back unchanged.
+fn is_private(kind: str, field: Field) -> bool {
+    field.input == "password" || list_has("headers,code,body", field.key) || (field.key == "url" && (kind.starts_with("notify.") || kind.starts_with("web.")))
+}
+
+/// A copy of a flow that is safe to send away.
+pub fn without_secrets(f: Flow) -> Flow {
+    let out = f.clone()
+    let all = catalog()
+    for n in mut out.nodes {
+        for e in all { if e.kind == n.kind { for x in e.fields { if is_private(n.kind, x) && !(n.config.get_cloned(x.key) ?? "").is_empty() { n.config.insert(x.key.clone(), KEPT.clone()) } } } }
+    }
+    out
+}
+
+/// Puts the real values back where the model left the placeholder, and only into the same step.
+pub fn with_secrets(draft: Flow, original: Flow) -> Flow {
+    let out = draft.clone()
+    for n in mut out.nodes {
+        let names = n.config.keys()
+        for k in names {
+            if (n.config.get_cloned(k) ?? "") != KEPT { continue }
+            let back = ""
+            for o in original.nodes { if o.id == n.id && o.kind == n.kind { back = o.config.get_cloned(k) ?? "" } }
+            if back.is_empty() { let _ = n.config.remove(k) } else { n.config.insert(k.clone(), back) }
+        }
+    }
+    out
+}
+
+// ---- what the model is told ----
+
+/// The catalog as short lines, so the model knows exactly what exists.
+pub fn catalog_text() -> str {
+    let out = ""
+    for e in catalog() {
+        out.push("${e.kind} | ${e.label}")
+        if !e.outputs.is_empty() {
+            out.push(" | outputs:")
+            for i in 0..e.outputs.len() { out.push(" ${i + 1}=${e.outputs[i]}") }
+        }
+        for x in e.fields {
+            out.push(" | ${x.key} (${x.label})")
+            if !x.options.is_empty() { out.push(" one of ${std.text.join(x.options, "/")}") }
+            if !x.default.is_empty() { out.push(" default ${x.default}") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+const RULES: str = r#"You help a person design flows for BloodFlow, a program that sends each file of a folder through a chain of steps, mostly to convert video, audio and images. Reply in the person's language, briefly and plainly.
+
+Reply with one JSON object and nothing else:
+{"message": "what the flow does, or a question", "flow": {"name": "short name", "nodes": [{"id": "a", "kind": "input.video", "config": {}}, {"id": "b", "kind": "ff.start"}], "edges": [{"from": "a", "out": 1, "to": "b"}]}}
+
+Leave "flow" out when you only answer or ask something. Ask only when a wrong guess would matter; otherwise choose sensible settings and say which. When a flow is given to you, return the whole changed flow and keep the ids of the steps that stay.
+
+How flows work:
+- Exactly one step starts with "input.". Use input.video, input.audio or input.image when the files are of that sort.
+- "out" is the number of an output from the list of steps, or -1 for "on failure". A missing connection ends the flow: after a normal output the file counts as done, after a failure as failed.
+- Config values are strings. Give only settings that differ from the default.
+- A step that needs a file name can use {file.Name}, {file.NameNoExtension}, {ext}, {file.Orig.FileName}, {folder.Orig.FullName}, {video.Codec}, {video.Height}, {temp}, and variables set earlier.
+- The FFmpeg steps work together: ff.start, then any number of ff. steps that describe the result, then ff.run, which does the work once and checks the result. A step before ff.run changes nothing by itself. Filters such as scaling need ff.video in the plan.
+- ff.run leaves by output 1 when it made a new file and by 2 when there was nothing to do.
+- The result stays in a temporary folder until file.replace puts it in place of the original (which is kept in the trash) or file.copy / file.move puts it elsewhere. A flow without one of these changes nothing for the person.
+- When shrinking files, compare with logic.size_compare before file.replace.
+- NVIDIA encoding is device "nvidia". Do not assume a graphics card unless the person mentions one.
+- The value "(kept private)" stands for a key or script you may not see. Leave it exactly as it is. Never invent keys, tokens or addresses; leave them empty and say what to fill in.
+- Use only the steps listed here. If something is impossible with them, say so.
+
+Steps, one per line: kind | name | outputs | settings
+"#
+
+// ---- reading the answer ----
+
+/// The outermost JSON object in a reply, in case the model wrapped it in words or a code block.
+pub fn json_part(text: str) -> str {
+    let from = text.find("{") ?? text.len()
+    let to: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '}' { to = i + 1 } }
+    if from >= to { "" } else { text[from..to].clone() }
+}
+
+fn value_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "yes" } else { "no" },
+        .Null => "",
+        _ => std.json.encode(v),
+    }
+}
+
+/// Turns a draft into a real flow, or lists everything wrong with it in words the model can act on.
+pub fn build_draft(d: DraftFlow) -> (Flow, Vec<str>) {
+    let all = catalog()
+    let wrong: Vec<str> = []
+    let nodes: Vec<Node> = []
+    for n in d.nodes {
+        let config = Map.new<str, str>()
+        let known: Option<Element> = all.find({ e => e.kind == n.kind })
+        if known is .Some(e) {
+            if n.config is .Some(c) {
+                if c is .Object { keys, values } {
+                    for i in 0..keys.len() {
+                        let value = value_text(values[i])
+                        let field: Option<Field> = e.fields.find({ x => x.key == keys[i] })
+                        if field is .Some(x) {
+                            if !x.options.is_empty() && !x.options.contains(value) && value != KEPT { wrong.push("step ${n.id}: ${x.key} must be one of ${std.text.join(x.options, "/")}, not '$value'") }
+                            if x.input == "number" && !value.contains("{") && (try { let _ = std.num.parse_f64(value.trim())?; false } catch { _ => true }) { wrong.push("step ${n.id}: ${x.key} must be a number, not '$value'") }
+                            config.insert(keys[i].clone(), value)
+                        } else { wrong.push("step ${n.id}: ${n.kind} has no setting '${keys[i]}'") }
+                    }
+                }
+            }
+        } else { wrong.push("step ${n.id}: there is no step called '${n.kind}'") }
+        nodes.push(Node { id: n.id.clone(), kind: n.kind.clone(), name: tail(n.name, 80), config: move config })
+    }
+    for e in d.edges {
+        let from: Option<Node> = nodes.find({ n => n.id == e.from })
+        if from is .Some(n) {
+            let outs = if all.find({ x => x.kind == n.kind }) is .Some(x) { x.outputs.len().to_i64() } else { 0 }
+            if e.out != -1 && (e.out < 1 || e.out > outs) { wrong.push("${n.kind} has no output ${e.out}") }
+        }
+    }
+    let f = Flow { nodes: move nodes, edges: [Edge { from: e.from.clone(), out: e.out, to: e.to.clone() } for e in d.edges] }
+    if check_flow(f) is .Some(why) { if wrong.is_empty() { wrong.push(why.clone()) } }
+    let has = Set.new<str>()
+    for n in f.nodes { let _ = has.insert(n.kind.clone()) }
+    let plan = f.nodes.any({ n => n.kind.starts_with("ff.") })
+    if plan && !(has.contains("ff.start") && has.contains("ff.run")) { wrong.push("the ff. steps need ff.start before them and ff.run after them") }
+    if wrong.is_empty() { for n in unreached(f) { wrong.push("nothing leads to step $n") } }
+    (f, wrong)
+}
+
+fn unreached(f: Flow) -> Vec<str> {
+    let seen = Set.new<str>()
+    let todo: Vec<str> = [first_step(f)]
+    while todo.len() > 0 {
+        let at = todo.pop() ?? ""
+        if !seen.insert(at.clone()) { continue }
+        for e in f.edges { if e.from == at { todo.push(e.to.clone()) } }
+    }
+    [n.id.clone() for n in f.nodes if !seen.contains(n.id)]
+}
+
+/// Steps that do something a person should know about before saving.
+pub fn careful_steps(f: Flow) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in f.nodes {
+        let what = match n.kind {
+            "tool.script" | "tool.command" => "runs a program on your server",
+            "file.replace" => "replaces the original; the old file goes to the trash",
+            "file.delete_original" => "moves the original to the trash",
+            "file.delete_empty" => "deletes a folder if it is empty",
+            "file.move" => "moves the file away",
+            "ff.custom" => "passes its own options to ffmpeg",
+            _ => if n.kind.starts_with("notify.") || n.kind.starts_with("web.") || n.kind.starts_with("server.") || n.kind.starts_with("arr.") { "sends something to another service" } else { "" },
+        }
+        if what.is_empty() { continue }
+        let label = if catalog().find({ e => e.kind == n.kind }) is .Some(e) { e.label.clone() } else { n.kind.clone() }
+        let line = "$label: $what"
+        if !out.contains(line) { out.push(line) }
+    }
+    out
+}
+
+// ---- talking to the service ----
+
+fn auth_headers(s: AssistantSettings) -> Vec<str> {
+    let h: Vec<str> = ["Content-Type: application/json"]
+    if s.service == "anthropic" {
+        h.push("x-api-key: ${s.key}")
+        h.push("anthropic-version: 2026-10-21")
+    } else if !s.key.is_empty() { h.push("Authorization: Bearer ${s.key}") }
+    h
+}
+
+/// Claude models whose safety refusals another Claude model can pick up within the same request.
+fn has_fallback(model: str) -> bool { list_has("claude-fable-5-2,claude-fable-5-1,claude-opus-5-5,claude-opus-5,claude-sonnet-5-5", model) }
+
+/// The request body for one round of talk.
+pub fn chat_body(s: AssistantSettings, system: str, lines: Vec<ChatLine>) -> str {
+    let messages: Vec<OaMessage> = [OaMessage { role: if x.role == "assistant" { "assistant" } else { "user" }, content: x.text.clone() } for x in lines]
+    let model = std.json.encode(s.model)
+    if s.service == "anthropic" {
+        let more = if has_fallback(s.model) { ",\"fallbacks\":\"default\"" } else { "" }
+        return "{\"model\":$model,\"max_tokens\":16000,\"system\":${std.json.encode(system)},\"messages\":${std.json.encode(messages)}$more}"
+    }
+    let with_system: Vec<OaMessage> = [OaMessage { role: "system", content: system.clone() }]
+    for m in messages { with_system.push(m.clone()) }
+    // Not every compatible server knows this setting, so only the two that document it get it.
+    let format = if s.service == "openai" || s.service == "deepseek" { ",\"response_format\":{\"type\":\"json_object\"}" } else { "" }
+    "{\"model\":$model,\"messages\":${std.json.encode(with_system)}$format}"
+}
+
+/// What went wrong, without ever repeating the key.
+fn api_problem(a: WebAnswer, s: AssistantSettings) -> str {
+    let said = try { std.json.decode<ApiError>(a.body)?.error.message } catch { _ => "" }
+    if !s.key.is_empty() { said = said.replace(s.key, "(key)") }
+    let hint = match a.status {
+        401 | 403 => "The service refused the key.",
+        404 => "The address or model was not found.",
+        429 => "The service says there were too many requests, or the credit is used up.",
+        0 => "No answer came.",
+        _ => "The service answered ${a.status}.",
+    }
+    if said.is_empty() { hint } else { "$hint ${tail(said, 300)}" }
+}
+
+fn chat(s: AssistantSettings, system: str, lines: Vec<ChatLine>, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let claude = s.service == "anthropic"
+    let headers = auth_headers(s)
+    if claude && has_fallback(s.model) { headers.push("anthropic-beta: server-side-fallback-2026-07-01") }
+    let a = send_for(WebCall { method: "POST", url: "${no_slash(s.url)}/${if claude { "messages" } else { "chat/completions" }}", headers, body: chat_body(s, system, lines) }, folder, false, 300)?
+    if a.status != 200 { fail StepError { message: api_problem(a, s) } }
+    if claude {
+        let r = try { std.json.decode<AnAnswer>(a.body)? } catch { _ => fail step_error("The answer could not be read. Is this address really Anthropic's?") }
+        if r.stop_reason is .Some(why) {
+            if why == "refusal" { fail step_error("The model declined to answer this.") }
+            if why == "max_tokens" { fail step_error("The answer was too long and got cut off. Ask for a smaller change.") }
+        }
+        return std.text.join([b.text.clone() for b in r.content if b.r#type == "text"], "")
+    }
+    let r = try { std.json.decode<OaAnswer>(a.body)? } catch { _ => fail step_error("The answer could not be read. Does this address speak OpenAI's format?") }
+    if r.choices.is_empty() { fail step_error("The service sent an empty answer.") }
+    let c = r.choices[0].clone()
+    if c.message.refusal is .Some(why) { if !why.is_empty() { fail StepError { message: "The model declined: ${tail(why, 300)}" } } }
+    if (c.finish_reason ?? "") == "length" { fail step_error("The answer was too long and got cut off. Ask for a smaller change.") }
+    if (c.finish_reason ?? "") == "content_filter" { fail step_error("The service filtered the answer.") }
+    c.message.content ?? ""
+}
+
+/// Without a key the big services only refuse, so nothing is sent to them at all.
+fn no_key(s: AssistantSettings) -> bool { s.key.is_empty() && s.service != "other" }
+
+const NO_KEY: str = "Add an API key for the assistant under Settings first."
+
+/// One turn: ask, check the draft, and give the model a single chance to repair it.
+pub fn assist(ask: AssistantAsk, s: AssistantSettings, folder: str) -> AssistantAnswer needs { std.sys.Fs, std.sys.Process } {
+    if no_key(s) { return AssistantAnswer { error: NO_KEY } }
+    let system = "$RULES${catalog_text()}"
+    let lines = ask.lines.clone()
+    // Long talks keep their end, which is what the next answer depends on. It must start with the person.
+    while lines.len() > 20 || (lines.len() > 0 && lines[0].role == "assistant") { let _ = lines.remove(0) ?? ChatLine { role: "", text: "" } }
+    if lines.is_empty() { return AssistantAnswer { error: "Say what the flow should do." } }
+    if ask.flow is .Some(f) {
+        let last = lines.len() - 1
+        lines[last].text = "The flow in the editor now, as JSON:\n${std.json.encode(without_secrets(f))}\n\n${lines[last].text}"
+    }
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let text = try { chat(s, system, lines, folder)? } catch { StepError { message } => return AssistantAnswer { error: message.clone() } }
+        let draft: Option<Draft> = try { .Some(std.json.decode<Draft>(json_part(text))?) } catch { _ => .None }
+        let problems: Vec<str> = []
+        if draft is .Some(d) {
+            let drafted = d.flow.clone()
+            if drafted is .Some(x) {
+                let (f, wrong) = build_draft(x)
+                if wrong.is_empty() {
+                    let whole = if ask.flow is .Some(old) { with_secrets(f, old) } else { with_secrets(f, Flow { nodes: [], edges: [] }) }
+                    return AssistantAnswer { message: d.message.clone(), name: tail(x.name, 80), careful: careful_steps(whole), flow: .Some(whole) }
+                }
+                problems = wrong
+            } else {
+                return if d.message.is_empty() { AssistantAnswer { error: "The model gave an empty answer. Try again." } } else { AssistantAnswer { message: d.message.clone() } }
+            }
+        } else { problems.push("the reply was not the JSON object that was asked for") }
+        if tries >= 2 { return AssistantAnswer { error: "The model's draft did not work out: ${std.text.join(problems, "; ")}. Try saying it differently, or another model." } }
+        lines.push(ChatLine { role: "assistant", text: if text.trim().is_empty() { "{}" } else { text } })
+        lines.push(ChatLine { role: "user", text: "That cannot be used: ${std.text.join(problems, "; ")}. Reply again with the whole corrected JSON object." })
+        continue
+    }
+}
+
+/// The models a key can use, which also shows whether the key works.
+pub fn list_models(s: AssistantSettings, folder: str) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Process } {
+    if no_key(s) { return ([], NO_KEY) }
+    try {
+        let more = if s.service == "anthropic" { "?limit=100" } else { "" }
+        let a = send_for(WebCall { method: "GET", url: "${no_slash(s.url)}/models$more", headers: auth_headers(s), body: "" }, folder, false, 30)?
+        if a.status != 200 { return ([], api_problem(a, s)) }
+        let ids = [m.id.clone() for m in std.json.decode<ModelList>(a.body)?.data]
+        ids.sort()
+        (ids, "")
+    } catch {
+        StepError { message } => ([], message.clone()),
+        std.json.Bad { .. } => ([], "The list of models could not be read."),
+    }
+}
+
+@derive(std.Json) struct ModelsAnswer { error: str, models: Vec<str> }
+
+/// Works on questions from the page. Its own loop, because an answer can take minutes.
+pub fn assistant_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } {
+    while !Jobs.stopping() {
+        if Jobs.take_assist() is .Some(ask) {
+            let folder = std.path.join(f.temp, "assistant")
+            std.sys.Fs.remove_tree(folder) ?? ()
+            let s = assistant_settings() ?? AssistantSettings {}
+            let answer = if ask.lines.len() == 1 && ask.lines[0].role == "models" {
+                let (models, error) = list_models(s, folder)
+                std.json.encode(ModelsAnswer { error, models })
+            } else { std.json.encode(assist(ask, s, folder)) }
+            std.sys.Fs.remove_tree(folder) ?? ()
+            Jobs.assist_done(answer)
+        }
+        pause_s(1)
+    }
+}

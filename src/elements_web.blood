@@ -50,7 +50,10 @@ pub fn send(c: WebCall, mut r: Run) -> WebAnswer needs { std.sys.Fs, std.sys.Pro
 
 /// Sends one request, working in `folder`. With `session`, cookies are kept there between calls. The address and headers may hold secrets, so they go in a private file in the
 /// run's folder rather than on the command line, and never in the log.
-pub fn send_from(c: WebCall, folder: str, session: bool) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+pub fn send_from(c: WebCall, folder: str, session: bool) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } { send_for(c, folder, session, 60)? }
+
+/// The same, waiting up to `seconds` for the answer.
+pub fn send_for(c: WebCall, folder: str, session: bool, seconds: u64) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     if !c.url.starts_with("http://") && !c.url.starts_with("https://") { fail step_error("the address must start with http:// or https://") }
     let conf = "url = ${curl_quote(c.url)}\nrequest = ${curl_quote(c.method)}\n"
     for h in c.headers {
@@ -75,7 +78,7 @@ pub fn send_from(c: WebCall, folder: str, session: bool) -> WebAnswer needs { st
         }
         std.sys.write_text(conf_path, conf)?
     } catch { e => fail io_step(e, "could not prepare the request") }
-    let raw = capture("curl", ["-q", "-sS", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "67108864", "-w", "\n%{http_code}", "-K", conf_path], 70)?
+    let raw = capture("curl", ["-q", "-sS", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "$seconds", "--max-filesize", "67108864", "-w", "\n%{http_code}", "-K", conf_path], seconds + 10)?
     let cut: u64 = 0
     for i in 0..raw.len() { if raw.byte(i) == '\n' { cut = i } }
     WebAnswer { status: std.num.parse_u64(raw[cut..raw.len()].clone().trim()) ?? 0, body: raw[0..cut].clone() }
