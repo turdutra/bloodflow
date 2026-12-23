@@ -67,6 +67,8 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.
             if n > 0 { std.sys.Stdio.eprintln("${l.name}: $n files queued") }
             last.insert(l.id, now_s())
         }
+        let taken = expire_leases() ?? 0
+        if taken > 0 { std.sys.Stdio.eprintln("$taken files taken back from nodes that stopped answering") }
         if now_s() - swept >= 3600 {
             let days = try { read_settings()?.trash_days } catch { _ => 0 }
             let gone = empty_trash(f.trash, days)
@@ -86,42 +88,56 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
     }
 }
 
+/// What a run came to. `at` is the path to remember the file by.
+@derive(std.Json)
+pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64 }
+
+/// Sends one file through a flow, on the server or on a node.
+pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
+    let path = r.original.clone()
+    std.sys.Fs.remove_tree(r.temp) ?? ()
+    Monitor.log("file $path")
+    let end: Outcome = if doc is .Some(text) {
+        let parsed: Option<Flow> = try { .Some(std.json.decode<Flow>(text)?) } catch { _ => .None }
+        if !exists(path) { .Failed { reason: "the file is gone" } }
+        else if (try { std.sys.Fs.make_dir_all(r.temp)?; true } catch { _ => false }) == false { .Failed { reason: "could not make the temp folder" } }
+        else if parsed is .Some(flow) { run_flow(flow, mut r) }
+        else { .Failed { reason: "the flow could not be read" } }
+    } else { .Failed { reason: "the library has no flow" } }
+    let (status, reason) = match end {
+        .Completed => ("done", ""),
+        .Failed { reason } => ("failed", reason.clone()),
+        .Cancelled => ("cancelled", "stopped before it finished"),
+    }
+    // While the original is still there it is what the next scan will find, so it is what gets
+    // recorded, wherever the result went. Otherwise the same file would be queued forever.
+    let at = if exists(path) { path } else { r.working.clone() }
+    let (seen, mtime) = stat_pair(at)
+    let (size, _) = stat_pair(r.working)
+    std.sys.Fs.remove_tree(r.temp) ?? ()
+    RunResult { status, reason, at, size, seen, mtime }
+}
+
 pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Jobs } fails { sql.Error } {
     Jobs.begin(file.id, file.path)
     defer Jobs.end(file.id)
-    let temp = std.path.join(f.temp, "run-${file.id}")
-    std.sys.Fs.remove_tree(temp) ?? ()
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
     let lib = libraries()?.find({ l => l.id == file.library_id })
     let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
     let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
-    let r = Run.new(file.path, root, temp, f.trash)
+    let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
-    let end: Outcome = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } {
-        Monitor.log("file ${file.path}")
-        if doc is .Some(text) {
-            let parsed: Option<Flow> = try { .Some(std.json.decode<Flow>(text)?) } catch { _ => .None }
-            if !(std.sys.Fs.exists(file.path) ?? false) { .Failed { reason: "the file is gone" } }
-            else if (try { std.sys.Fs.make_dir_all(temp)?; true } catch { _ => false }) == false { .Failed { reason: "could not make the temp folder" } }
-            else if parsed is .Some(flow) { run_flow(flow, mut r) }
-            else { .Failed { reason: "the flow could not be read" } }
-        } else { .Failed { reason: "the library has no flow" } }
-    }
-    let (status, reason) = match end {
-        .Completed => ("done", ""),
-        .Failed { reason } => ("failed", reason.clone()),
-        // Stopping the server is not the user's choice about this file, so it is tried again.
-        .Cancelled => (if Jobs.stopping() { "queued" } else { "cancelled" }, "stopped before it finished"),
-    }
-    // While the original is still there it is what the next scan will find, so it is what gets
-    // recorded, wherever the result went. Otherwise the same file would be queued forever.
-    let at = if exists(file.path) { file.path.clone() } else { r.working.clone() }
-    let (seen, mtime) = stat_pair(at)
-    let (size, _) = stat_pair(r.working)
-    std.sys.Fs.remove_tree(temp) ?? ()
-    finish(file.id, status, reason, at, size, seen, mtime)?
-    if status == "done" { raise("file_done", at, "") }
-    if status == "failed" { raise("file_failed", at, reason) }
+    let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } { run_file(mut r, doc) }
+    // Stopping the server is not the user's choice about this file, so it is tried again.
+    if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
+    record(file.id, out)?
+}
+
+/// Stores a result and starts the tasks that wait for one.
+pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails { sql.Error } {
+    finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)?
+    if x.status == "done" { raise("file_done", x.at, "") }
+    if x.status == "failed" { raise("file_failed", x.at, x.reason) }
 }
 
 fn stat_pair(path: str) -> (i64, i64) needs { std.sys.Fs } {
@@ -133,7 +149,8 @@ fn stat_pair(path: str) -> (i64, i64) needs { std.sys.Fs } {
 
 /// Runs `n` workers until the server stops.
 pub fn run_workers(f: Folders, n: u64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } {
-    if n <= 1 { return work_loop(f) }
+    if n == 0 { return }
+    if n == 1 { return work_loop(f) }
     scope {
         let one = fork { work_loop(f) }
         run_workers(f, n - 1)

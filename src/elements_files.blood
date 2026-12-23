@@ -140,7 +140,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             let dir = if below.is_empty() || below == "/" || below == "." { to } else { std.path.join(to, below) }
             let target = std.path.join(dir, name)
             r.may_change(target)?
-            copy_safely(r.working, target)?
+            copy_marked(r.working, target, r.mark, "", "")?
             1
         },
         "file.zip" => {

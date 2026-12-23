@@ -1,0 +1,386 @@
+/// Processing on other machines. A node asks the server for a file, works on it through folders both
+/// can see, and reports back. The same program runs on both sides.
+///
+/// One file must never be worked on twice at once. A node stops by itself after GIVE_UP_S without an
+/// answer; the server hands the file to someone else only after LEASE_S. The gap covers slow clocks
+/// and a last rename.
+namespace bloodflow
+
+const GIVE_UP_S: u64 = 45
+const LEASE_S: i64 = 180
+const BEAT_S: i64 = 3
+/// Log text sent in one report, so a noisy script cannot fill the server's memory.
+const MAX_LOG: u64 = 200_000
+
+@derive(sql.Row, std.Json)
+pub struct NodeRow {
+    id: i64 = 0,
+    name: str,
+    token: str = "",
+    enabled: bool = true,
+    /// Library ids, separated by commas; empty means all.
+    libraries: str = "",
+    /// One `server path = node path` per line.
+    maps: str = "",
+    last_seen: i64 = 0,
+    problem: str = "",
+}
+
+@derive(std.Json) pub struct NamedFlow { name: str, doc: str }
+
+/// Everything a node needs for one file. Paths are as the node sees them.
+@derive(std.Json)
+pub struct NodeJob {
+    file_id: i64,
+    lease: str,
+    path: str,
+    size: i64,
+    root: str,
+    trash: str,
+    /// A file the server has just put in the trash folder, to prove both see the same one.
+    proof: str,
+    doc: str,
+    flows: Vec<NamedFlow>,
+    guard: Vec<str>,
+    except: Vec<str>,
+}
+
+@derive(std.Json) pub struct BeatJob { file_id: i64, lease: str, step: str, percent: f64, log: str }
+@derive(std.Json) pub struct Beat { jobs: Vec<BeatJob> }
+/// Files the node must stop working on.
+@derive(std.Json) pub struct BeatAnswer { stop: Vec<i64> }
+
+/// `unseen` is set when the node could not find the file or the trash, and nothing was done.
+@derive(std.Json) pub struct NodeResult { file_id: i64, lease: str, result: RunResult, log: str, unseen: str = "" }
+
+pub fn nodes() -> Vec<NodeRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, token, enabled, libraries, maps, last_seen, problem FROM nodes ORDER BY name".query_as<NodeRow>()?
+}
+
+pub fn node_for(token: str) -> Option<NodeRow> needs { sql.Db } fails { sql.Error } {
+    if token.len() < 32 { return .None }
+    sql"SELECT id, name, token, enabled, libraries, maps, last_seen, problem FROM nodes WHERE token = $token".query_opt<NodeRow>()?
+}
+
+/// Saves a node. The text says what is wrong, if anything.
+pub fn save_node(n: NodeRow, token: str) -> str needs { sql.Db } fails { sql.Error } {
+    let name = lower(n.name.trim())
+    if name.is_empty() || name.len() > 64 || !plain(name) || name.contains("/") || name == "server" { return "a name may only contain letters, digits, . _ and -, and cannot be server" }
+    for line in n.maps.lines() {
+        if line.trim().is_empty() { continue }
+        let (a, b) = split_map(line)
+        if !a.starts_with("/") || !b.starts_with("/") { return "'$line' should look like: /path/on/server = /path/on/node" }
+    }
+    let id = n.id
+    if sql"SELECT 1 FROM nodes WHERE name = $name AND id <> $id".scalar_opt<i64>()?.is_some() { return "that name is taken" }
+    if id == 0 { let _ = sql"INSERT INTO nodes(name, token, enabled, libraries, maps) VALUES($name, $token, ${n.enabled}, ${n.libraries}, ${n.maps})".exec()? }
+    else { let _ = sql"UPDATE nodes SET name = $name, enabled = ${n.enabled}, libraries = ${n.libraries}, maps = ${n.maps}, problem = '' WHERE id = $id".exec()? }
+    ""
+}
+
+/// Its files go back in the queue once their leases run out.
+pub fn delete_node(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM nodes WHERE id = $id".exec()? }
+
+fn split_map(line: str) -> (str, str) {
+    let at = line.find("=") ?? line.len()
+    if at == line.len() { return ("", "") }
+    (no_slash(line[0..at].clone()), no_slash(line[at + 1..line.len()].clone()))
+}
+
+/// Translates a path by the longest matching line. `back` goes from the node to the server.
+pub fn map_path(path: str, maps: str, back: bool) -> str {
+    let best: u64 = 0
+    let out = path.clone()
+    for line in maps.lines() {
+        let (server, node) = split_map(line)
+        if server.is_empty() { continue }
+        let (from, to) = if back { (node.clone(), server.clone()) } else { (server.clone(), node.clone()) }
+        if inside(path, from) && from.len() > best {
+            best = from.len()
+            let rest = path[from.len()..path.len()].clone()
+            out = if to == "/" { if rest.is_empty() { "/" } else { rest } } else { "$to$rest" }
+        }
+    }
+    out
+}
+
+/// Gives a node its next file, or nothing.
+pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+    let now = now_s()
+    let id = n.id
+    let _ = sql"UPDATE nodes SET last_seen = $now WHERE id = $id".exec()?
+    if !n.enabled || !n.problem.is_empty() || Jobs.paused() || Jobs.stopping() { return .None }
+    let ids = [x for x in open_libraries()? if n.libraries.is_empty() || list_has(n.libraries, "$x")]
+    // The proof comes first, so a full or broken disk never costs a claim.
+    let proof = std.path.join(f.trash, ".bloodflow-node-$id")
+    let ready = try {
+        std.sys.write_text(proof, lease)?
+        true
+    } catch { _ => false }
+    if !ready { return .None }
+    let .Some(file) = claim_for(ids, n.name, lease)? else { return .None }
+    let lib = libraries()?.find({ l => l.id == file.library_id })
+    let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
+    let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
+    let guard = torrent_guard()?
+    std.sys.Fs.remove(log_path(f, file.id)) ?? ()
+    append_line(log_path(f, file.id), "on node ${n.name}")
+    Jobs.begin(file.id, "${file.path} (on ${n.name})")
+    .Some(NodeJob {
+        file_id: file.id, lease: lease.clone(), path: map_path(file.path, n.maps, false), size: file.size_before, root: map_path(root, n.maps, false),
+        trash: map_path(f.trash, n.maps, false), proof: map_path(proof, n.maps, false), doc: doc ?? "",
+        flows: [NamedFlow { name: x.name.clone(), doc: x.doc.clone() } for x in flows()?],
+        guard: [map_path(x, n.maps, false) for x in guard.folders], except: [map_path(x, n.maps, false) for x in guard.except],
+    })
+}
+
+@derive(sql.Row) struct Held { path: str, library_id: i64 }
+
+/// The file a lease still stands for. A lease that ran out, or belongs to another node, finds nothing.
+fn held(file_id: i64, lease: str, node: str) -> Option<Held> needs { sql.Db } fails { sql.Error } {
+    if lease.is_empty() { return .None }
+    sql"SELECT path, library_id FROM files WHERE id = $file_id AND lease = $lease AND node = $node AND status = 'processing'".query_opt<Held>()?
+}
+
+/// Takes a node's report and says what it has to stop.
+pub fn hear(n: NodeRow, b: Beat, f: Folders) -> BeatAnswer needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"UPDATE nodes SET last_seen = $now WHERE id = ${n.id}".exec()?
+    let stop: Vec<i64> = []
+    for j in b.jobs {
+        let .Some(h) = held(j.file_id, j.lease, n.name)? else {
+            stop.push(j.file_id)
+            continue
+        }
+        let _ = sql"UPDATE files SET beat = $now WHERE id = ${j.file_id} AND lease = ${j.lease}".exec()?
+        // The server may have restarted since; the board then learns of the file again.
+        if !Jobs.running().any({ x => x.file_id == j.file_id }) { Jobs.begin(j.file_id, "${h.path} (on ${n.name})") }
+        Jobs.step(j.file_id, j.step)
+        Jobs.progress(j.file_id, j.percent)
+        append_text(log_path(f, j.file_id), tail(j.log, MAX_LOG))
+        if Jobs.cancelled(j.file_id) && !Jobs.stopping() { stop.push(j.file_id) }
+    }
+    BeatAnswer { stop }
+}
+
+fn append_text(path: str, text: str) needs { std.sys.Fs } {
+    if text.is_empty() { return }
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(if text.ends_with("\n") { text.clone() } else { "$text\n" }))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Stores a node's result. Answers whether the lease still stood.
+pub fn accept(n: NodeRow, x: NodeResult, f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+    let .Some(h) = held(x.file_id, x.lease, n.name)? else { return false }
+    append_text(log_path(f, x.file_id), tail(x.log, MAX_LOG))
+    let cancelled = Jobs.cancelled(x.file_id) && !Jobs.stopping()
+    Jobs.end(x.file_id)
+    if !x.unseen.is_empty() {
+        // Not the file's fault: back in the queue, and the node rests until its settings change.
+        let why = tail(x.unseen, 500)
+        let _ = sql"UPDATE files SET status = 'queued', lease = '', node = '' WHERE id = ${x.file_id}".exec()?
+        let _ = sql"UPDATE nodes SET problem = $why WHERE id = ${n.id}".exec()?
+        return true
+    }
+    if !list_has("done,failed,cancelled", x.result.status) { return false }
+    let at = map_path(x.result.at, n.maps, true)
+    // A path outside the file's library is where a flow moved it to; keep the old one if it is odd.
+    let sound = at.starts_with("/") && !at.contains("/../") && at.len() < 4096
+    let r = RunResult { at: if sound { at } else { h.path.clone() }, reason: tail(x.result.reason, 2000), ..x.result.clone() }
+    // Stopped by the node itself, not by a person: someone else may try.
+    if r.status == "cancelled" && !cancelled { r.status = "queued" }
+    record(x.file_id, r)?
+    true
+}
+
+@derive(sql.Row) struct Lost { id: i64, path: str, lease: str, node: str }
+
+/// Takes files back from nodes that stopped reporting, and removes the half-written copies they left.
+pub fn expire_leases() -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+    let limit = now_s() - LEASE_S
+    let lost = sql"SELECT id, path, lease, node FROM files WHERE status = 'processing' AND node <> '' AND beat < $limit".query_as<Lost>()?
+    for l in lost {
+        let _ = sql"UPDATE files SET status = 'queued', lease = '', node = '' WHERE id = ${l.id} AND lease = ${l.lease}".exec()?
+        Jobs.end(l.id)
+        let dir = parent_dir(l.path)
+        if l.lease.len() < 8 { continue }
+        let ending = ".${mark_of(l.lease)}.ffpart"
+        for e in (std.sys.Fs.list(dir) ?? []) { if e.kind is .File && e.name.starts_with(".") && e.name.ends_with(ending) { std.sys.Fs.remove(std.path.join(dir, e.name)) ?? () } }
+    }
+    lost.len()
+}
+
+fn mark_of(lease: str) -> str { lease[0..std.num.min(lease.len(), 12)].clone() }
+
+/// After a restart every node gets a full lease again, as the server could not hear it meanwhile.
+pub fn renew_leases() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"UPDATE files SET beat = $now WHERE status = 'processing' AND node <> ''".exec()?
+}
+
+// ---- the node's side ----
+
+struct Line { heard: u64, logs: Vec<(i64, str)>, leases: Vec<(i64, str)> }
+
+/// The connection to the server, shared by a node's workers and its reporter.
+pub shareable service Wire {
+    fn heard(now_ns: u64)
+    /// Too long without an answer: whatever is running has to stop.
+    fn lost(now_ns: u64) -> bool
+    fn hold(file_id: i64, lease: str)
+    fn drop(file_id: i64)
+    fn leases() -> Vec<(i64, str)>
+    fn log(file_id: i64, line: str)
+    fn take_log(file_id: i64) -> str
+}
+
+pub layer LiveWire: Wire {
+    let line: std.sync.Shared<std.sync.Mutex<Line>> = std.sync.Shared.new_mutex<Line>(Line { heard: 0, logs: [], leases: [] })
+
+    fn heard(now_ns: u64) { std.sync.Shared.with_mutex(line, { mut l => l.heard = now_ns }) }
+    fn lost(now_ns: u64) -> bool { std.sync.Shared.with_mutex(line, { l => now_ns > l.heard && now_ns - l.heard > GIVE_UP_S * SECOND_NS }) }
+    fn hold(file_id: i64, lease: str) { std.sync.Shared.with_mutex(line, { mut l => l.leases.push((file_id, lease.clone())) }) }
+    fn drop(file_id: i64) {
+        std.sync.Shared.with_mutex(line, { mut l =>
+            l.leases.retain({ x => x.0 != file_id })
+            l.logs.retain({ x => x.0 != file_id })
+        })
+    }
+    fn leases() -> Vec<(i64, str)> { std.sync.Shared.with_mutex(line, { l => l.leases.clone() }) }
+    fn log(file_id: i64, text: str) {
+        std.sync.Shared.with_mutex(line, { mut l =>
+            let found = false
+            for x in mut l.logs {
+                if x.0 == file_id {
+                    found = true
+                    if x.1.len() < MAX_LOG { x.1.push("$text\n") }
+                }
+            }
+            if !found { l.logs.push((file_id, "$text\n")) }
+        })
+    }
+    fn take_log(file_id: i64) -> str {
+        std.sync.Shared.with_mutex(line, { mut l =>
+            let out = ""
+            for x in l.logs { if x.0 == file_id { out = x.1.clone() } }
+            l.logs.retain({ x => x.0 != file_id })
+            out
+        })
+    }
+}
+
+layer NodeMonitor(file_id: i64): Monitor needs { Jobs, Wire, std.sys.Clock } {
+    fn log(text: str) {
+        if text.starts_with("-- ") { Jobs.step(file_id, text[3..text.len()].clone()) }
+        Wire.log(file_id, "${std.time.format_rfc3339(std.sys.Clock.wall())} $text")
+    }
+    fn progress(percent: f64) { Jobs.progress(file_id, percent) }
+    fn cancelled() -> bool { Jobs.cancelled(file_id) || Wire.lost(std.sys.Clock.now()) }
+}
+
+/// The other flows a job may call, as the server sent them.
+layer GivenFlows(all: Vec<NamedFlow>): Flows {
+    fn find(name: str) -> Option<Flow> {
+        for x in all { if x.name == name { return try { .Some(std.json.decode<Flow>(x.doc)?) } catch { _ => .None } } }
+        .None
+    }
+}
+
+pub struct NodeConfig { server: str, token: str, name: str, folders: Folders }
+
+/// Sends one request to the server. Any answer at all proves it is still there.
+fn ask(c: NodeConfig, what: str, body: str, slot: str) -> WebAnswer needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Wire } fails { StepError } {
+    let a = send_from(WebCall { method: "POST", url: "${no_slash(c.server)}/node/$what", headers: ["Authorization: Bearer ${c.token}", "Content-Type: application/json"], body: if body.is_empty() { "{}" } else { body.clone() } }, std.path.join(c.folders.temp, "wire-$slot"), false)?
+    if a.status >= 200 && a.status < 500 { Wire.heard(std.sys.Clock.now()) }
+    a
+}
+
+/// Reports on everything that is running, every few seconds, whatever the workers are busy with.
+pub fn beat_loop(c: NodeConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs, Wire } {
+    while !Jobs.stopping() || !Wire.leases().is_empty() {
+        let held = Wire.leases()
+        if !held.is_empty() {
+            let running = Jobs.running()
+            let jobs: Vec<BeatJob> = []
+            for h in held {
+                let at = running.find({ j => j.file_id == h.0 })
+                jobs.push(BeatJob { file_id: h.0, lease: h.1.clone(), step: if at is .Some(j) { j.step.clone() } else { "" }, percent: if at is .Some(j) { j.percent } else { 0.0 }, log: Wire.take_log(h.0) })
+            }
+            let answer: Option<BeatAnswer> = try {
+                let a = ask(c, "beat", std.json.encode(Beat { jobs }), "beat")?
+                if a.status == 200 { .Some(std.json.decode<BeatAnswer>(a.body)?) } else { .None }
+            } catch { _ => .None }
+            if answer is .Some(x) { for id in x.stop { let _ = Jobs.cancel(id) } }
+        }
+        pause_s(BEAT_S)
+    }
+}
+
+/// Whether this machine really sees what the server sees. The size guards against a stale mount.
+fn sees(j: NodeJob) -> str needs { std.sys.Fs } {
+    let (size, _) = stat_pair(j.path)
+    if !exists(j.path) { return "cannot see ${j.path}: check that the folder is mounted here, and the path translations" }
+    if size != j.size { return "sees another version of ${j.path} than the server: is it the same folder?" }
+    if (std.sys.Fs.read_text(j.proof) ?? "") != j.lease { return "cannot see the server's trash folder at ${j.trash}: mount it here too, so originals are kept where you expect them" }
+    ""
+}
+
+pub fn node_job(j: NodeJob, c: NodeConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs, Wire } {
+    let blank = RunResult { status: "cancelled", reason: "", at: j.path.clone(), size: 0, seen: 0, mtime: 0 }
+    let unseen = sees(j)
+    let out = NodeResult { file_id: j.file_id, lease: j.lease.clone(), result: blank, log: "", unseen: unseen.clone() }
+    if unseen.is_empty() {
+        Jobs.begin(j.file_id, j.path)
+        Wire.hold(j.file_id, j.lease)
+        let r = Run.new(j.path, j.root, std.path.join(c.folders.temp, "run-${j.file_id}"), j.trash)
+        r.guard = Guard { folders: j.guard.clone(), except: j.except.clone() }
+        r.mark = mark_of(j.lease)
+        r.vars.insert("node", c.name.clone())
+        out.result = provide { NodeMonitor(j.file_id), GivenFlows(j.flows.clone()) } { run_file(mut r, if j.doc.is_empty() { .None } else { .Some(j.doc.clone()) }) }
+        out.log = Wire.take_log(j.file_id)
+        Jobs.end(j.file_id)
+    } else { std.sys.Stdio.eprintln("this node $unseen") }
+    // The result matters more than speed: it is offered until the server takes or refuses it.
+    let body = std.json.encode(out)
+    let from = std.sys.Clock.now()
+    while std.sys.Clock.now() - from < LEASE_S.to_u64() * SECOND_NS {
+        let status: u64 = try { ask(c, "finish", body, "finish-${j.file_id}")?.status } catch { _ => 0 }
+        if status >= 200 && status < 500 { break }
+        if Jobs.stopping() && std.sys.Clock.now() - from > 10 * SECOND_NS { break }
+        std.tasks.sleep(std.time.seconds(3)) ?? ()
+    }
+    Wire.drop(j.file_id)
+    std.sys.Fs.remove_tree(std.path.join(c.folders.temp, "wire-finish-${j.file_id}")) ?? ()
+}
+
+pub fn node_work_loop(c: NodeConfig, slot: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs, Wire } {
+    let said = ""
+    while !Jobs.stopping() {
+        let job: Option<NodeJob> = .None
+        let state = try {
+            let a = ask(c, "claim", "", "claim-$slot")?
+            if a.status == 200 { job = .Some(std.json.decode<NodeJob>(a.body)?) }
+            if a.status == 200 || a.status == 204 { "connected to ${c.server}" } else if a.status == 401 { "the server does not know this node's token" } else { "the server answered ${a.status}" }
+        } catch {
+            StepError { message } => "cannot reach the server: $message",
+            std.json.Bad { .. } => "the server's answer could not be read: are both the same version?",
+        }
+        if slot == 1 && state != said {
+            std.sys.Stdio.eprintln(state)
+            said = state
+        }
+        if job is .Some(j) { node_job(j, c) } else { pause_s(5) }
+    }
+}
+
+pub fn node_workers(c: NodeConfig, n: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs, Wire } {
+    if n <= 1 { return node_work_loop(c, 1) }
+    scope {
+        let one = fork { node_work_loop(c, n) }
+        node_workers(c, n - 1)
+        std.tasks.Task.join_ok(move one)
+    }
+}

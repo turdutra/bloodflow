@@ -1,4 +1,5 @@
 /// `bloodflow`: one process that scans, processes, and serves the web page.
+/// With BF_SERVER and BF_NODE_TOKEN it is a node instead: it works for that server.
 /// Settings come from the environment: BF_DATA, BF_PORT, BF_HOST, BF_PASSWORD, BF_WORKERS.
 namespace bloodflow
 
@@ -7,13 +8,41 @@ fn env_number(name: str, fallback: u64, max: u64) -> u64 needs { std.sys.Env } {
     if n == 0 || n > max { fallback } else { n }
 }
 
+/// Works for another machine's server until stopped.
+fn run_node(server: str, f: Folders, workers: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Jobs, Wire } {
+    let c = NodeConfig { server: server.clone(), token: std.sys.Env.var("BF_NODE_TOKEN") ?? "", name: std.sys.Env.var("BF_NODE_NAME") ?? "node", folders: f.clone() }
+    if c.token.is_empty() {
+        std.sys.Stdio.eprintln("BF_SERVER needs BF_NODE_TOKEN, which the server's Nodes page shows")
+        return 2
+    }
+    try {
+        c.folders.create()?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        scope {
+            let b = fork { beat_loop(c) }
+            let w = fork { node_workers(c, workers) }
+            defer {
+                Jobs.stop()
+                std.tasks.Task.join_ok(move w)
+                std.tasks.Task.join_ok(move b)
+            }
+            while std.sys.Signals.wait(signals, .Some(SECOND_NS))?.is_none() { continue }
+        }
+        0
+    } catch { std.sys.IoError { kind, path } => stop_with(std.text.show(std.sys.io(kind, path))) }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs, LiveSessions } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs, LiveSessions, LiveWire } {
         let f = Folders.under(std.sys.Env.var("BF_DATA") ?? "/data")
         let password = std.sys.Env.var("BF_PASSWORD") ?? ""
         let open = (std.sys.Env.var("BF_HOST") ?? "127.0.0.1") == "0.0.0.0"
         let port = env_number("BF_PORT", 19200, 65535).to_u16()
-        let workers = env_number("BF_WORKERS", 1, 32)
+        // 0 leaves all the work to nodes.
+        let workers: u64 = if (std.sys.Env.var("BF_WORKERS") ?? "") == "0" { 0 } else { env_number("BF_WORKERS", 1, 32) }
+        let server = std.sys.Env.var("BF_SERVER") ?? ""
+        if !server.is_empty() { return run_node(server, f, workers) }
         try {
             f.create()?
             provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{}) } {
@@ -22,6 +51,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD or a user account: flows can run programs, so an open page would let anyone on the network do that")
                     return 2
                 }
+                renew_leases()?
                 let back = requeue_interrupted()?
                 if back > 0 { std.sys.Stdio.eprintln("$back interrupted files are back in the queue") }
                 provide { WebApp(f, password) } {

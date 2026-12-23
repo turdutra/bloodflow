@@ -20,6 +20,13 @@ test "every address is closed to strangers and to roles below its own" {
             for r in route_list() {
                 let path = sample(r.1)
                 let open = r.2 == 0 || r.2 == LOGIN_ROUTE || r.2 == HOOK_ROUTE
+                if node_route(r.2) {
+                    // Nodes have their own token; neither a stranger nor an admin gets in without it.
+                    Sessions.open("adm", Who { id: 1, name: "boss", role: ADMIN }, now)
+                    assert http.call(r.0, path, as_user("adm"), "{}").status == 401
+                    assert http.call(r.0, path, "authorization: Bearer ffffffffffffffffffffffffffffffffffffffff\r\n", "{}").status == 401
+                    continue
+                }
                 let stranger = http.call(r.0, path, "${POST_HEAD}host: localhost\r\n", "{}").status
                 if open { assert stranger != 403 } else { assert stranger == 401 }
                 if open { continue }

@@ -118,7 +118,7 @@ test "a new extension never overwrites another file" {
         std.sys.Fs.make_dir_all(t.join("tmp")?)?
         std.sys.write_text(t.join("tmp/made.mkv")?, "made")?
         let refused = try {
-            let _ = replace_original(t.join("tmp/made.mkv")?, t.join("a.avi")?, t.join("trash")?)?
+            let _ = replace_original(t.join("tmp/made.mkv")?, t.join("a.avi")?, t.join("trash")?, "")?
             false
         } catch { StepError { .. } => true, _ => ? }
         assert refused
