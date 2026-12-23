@@ -16,7 +16,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
 - **Accounts**, tasks, webhooks, schedules and reports.
 
-A fresh server uses about 10 MB of memory when idle. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026.
+A fresh server uses about 11 MB of memory when idle. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026.
 
 ## Install on TrueNAS or with Docker
 

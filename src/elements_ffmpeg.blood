@@ -37,7 +37,7 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.titles", g, "Set track titles", next, [pick("track", "Tracks", "audio", kinds), f("title", "Title, using {lang} {codec} {channels}", "text", "{lang} {codec} {channels}")]),
         el("ff.sort", g, "Sort tracks", next, [pick("track", "Tracks", "audio", kinds), f("languages", "Languages in order", "text", "eng")]),
         el("ff.trim", g, "Trim", next, [f("start", "Cut from the start (seconds)", "number", "0"), f("end", "Cut from the end (seconds)", "number", "0")]),
-        el("ff.bitrate", g, "Set video bitrate", next, [f("kbps", "Bitrate (kbit/s)", "number", "4000")]),
+        el("ff.bitrate", g, "Set video bitrate", next, [f("kbps", "Bitrate (kbit/s)", "number", "4000"), pick("passes", "Passes (two is slower and better, processor only)", "1", ["1", "2"])]),
         el("ff.watermark", g, "Watermark", next, [f("image", "Image file", "text", ""), pick("corner", "Corner", "bottom right", ["bottom right", "bottom left", "top right", "top left"])]),
         el("ff.burn", g, "Burn in subtitles", next, [f("language", "Language", "text", "eng")]),
         el("ff.add_subs", g, "Add subtitle files next to the film", next, []),
@@ -370,6 +370,27 @@ fn video_encoder(codec: str, device: str, quality: str, preset: str, ten_bit: bo
     a
 }
 
+/// Runs the first of two passes: the picture only, and no file comes out.
+fn first_pass(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let encoded: u64 = 0
+    for t in r.builder.tracks { if t.kind == "video" && !t.removed && !t.encode.is_empty() {
+        encoded += 1
+        if !list_has("libx264,libx265", t.encode[0]) { fail step_error("two passes need H.264 or HEVC on the processor") }
+    } }
+    if encoded == 0 { return }
+    if encoded > 1 { fail step_error("two passes work with one video track only") }
+    let notes = r.scratch("stats")
+    if !plain(notes) { fail step_error("the data folder's path may only contain letters, digits, / . _ and - for two passes") }
+    let first = r.builder.clone()
+    first.set_pass(1, notes)
+    for t in mut first.tracks { if t.kind != "video" { t.removed = true } }
+    first.custom.push("-f")
+    first.custom.push("null")
+    Monitor.log("first pass")
+    let _ = ffmpeg(first.arguments("-"), first.seconds)?
+    r.builder.set_pass(2, notes)
+}
+
 fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     if !r.builder.changed {
         Monitor.log("nothing to change")
@@ -380,6 +401,7 @@ fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
     r.builder.prepare()?
     let ends = r.builder.track_ends()?
     let out = r.scratch(r.builder.container.clone())
+    if r.builder.two_pass { first_pass(mut r)? }
     let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds)?
     verify_output(out, r.builder.seconds, r.builder.kept_media(), n.opt("decode", "yes") == "yes", ends)?
     Monitor.log("made ${size_of(out)?} bytes from ${size_of(r.working)?}")

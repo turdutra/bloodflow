@@ -292,7 +292,12 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             if !why.is_empty() { fail BadInput { message: why } }
             done()
         },
-        49 => http.Response.json(200, nodes()?),
+        49 => {
+            let all = nodes()?
+            let why = if all.any({ x => x.send }) { sendable()?.1 } else { "" }
+            for x in mut all { if x.send { x.skips = why.clone() } }
+            http.Response.json(200, all)
+        },
         50 => {
             let n = try { std.json.decode<NodeRow>(body_text(req)?)? } catch {
                 std.json.Bad { .. } => fail bad("the node could not be read"),
@@ -380,12 +385,14 @@ fn allowed(req: http.Request, password: str) -> bool {
 const HOOK_ROUTE: u32 = 24
 const LOGIN_ROUTE: u32 = 40
 const RESTORE_ROUTE: u32 = 63
+const READ_ROUTE: u32 = 64
+const WRITE_ROUTE: u32 = 65
 /// Routes for nodes, which show a token instead of logging in.
 const CLAIM_ROUTE: u32 = 60
 const BEAT_ROUTE: u32 = 61
 const FINISH_ROUTE: u32 = 62
 
-fn node_route(route: u32) -> bool { route >= CLAIM_ROUTE && route <= FINISH_ROUTE }
+fn node_route(route: u32) -> bool { (route >= CLAIM_ROUTE && route <= FINISH_ROUTE) || route == READ_ROUTE || route == WRITE_ROUTE }
 
 fn answer_node(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
     let .Some(n) = node_for(req.bearer() ?? "")? else { return http.Response.text(401, move "Unknown node.") }
@@ -396,10 +403,19 @@ fn answer_node(req: http.Request, f: Folders) -> http.Response needs { sql.Db, J
                 http.Response.json(200, j)
             },
             BEAT_ROUTE => http.Response.json(200, hear(n, std.json.decode<Beat>(body_text(req)?)?, f)?),
+            READ_ROUTE => {
+                let .Some(bytes) = read_piece(n, std.json.decode<PieceAsk>(body_text(req)?)?)? else { return http.Response.text(409, move "This file is no longer yours.") }
+                http.Response.bytes(200, bytes)
+            },
+            WRITE_ROUTE => {
+                let at = std.num.parse_u64(req.param(1) ?? "") ?? std.u64.MAX
+                if write_piece(n, id_of(req)?, req.header("x-lease") ?? "", at, req.body_bytes(), f)? { done() } else { http.Response.text(409, move "This file is no longer yours.") }
+            },
             _ => if accept(n, std.json.decode<NodeResult>(body_text(req)?)?, f)? { done() } else { http.Response.text(409, move "This file is no longer yours.") },
         }
     } catch {
         std.json.Bad { .. } => fail bad("the report could not be read"),
+        StepError { message } => fail BadInput { message: message.clone() },
         _ => ?,
     }
 }
@@ -518,12 +534,14 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/node/claim", CLAIM_ROUTE),
         (.Post, "/node/beat", BEAT_ROUTE),
         (.Post, "/node/finish", FINISH_ROUTE),
+        (.Post, "/node/read", READ_ROUTE),
+        (.Post, "/node/write/{id}/{at}", WRITE_ROUTE),
     ]
 }
 
 pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for r in route_list() { b.add(r.0, r.1, r.2, http.RoutePolicy { max_body: if r.2 == RESTORE_ROUTE || r.2 == BEAT_ROUTE || r.2 == FINISH_ROUTE { .Some(16_777_216) } else { .None } })? }
+        for r in route_list() { b.add(r.0, r.1, r.2, http.RoutePolicy { max_body: if r.2 == RESTORE_ROUTE || r.2 == BEAT_ROUTE || r.2 == FINISH_ROUTE || r.2 == WRITE_ROUTE { .Some(16_777_216) } else { .None } })? }
     }
 
     fn handle(mut req: http.Request) -> http.Response {

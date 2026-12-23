@@ -1,0 +1,125 @@
+namespace bloodflow
+
+test "a flow that needs the server's folders is not sent away" {
+    let plain_flow = std.json.encode(hevc_flow())
+    let copy = std.json.encode(chain([node("a", "input.file", []), node("b", "file.copy", [])]))
+    let calls = std.json.encode(chain([node("a", "input.file", []), node("b", "flow.run", [("flow", "copy")])]))
+    let all: Vec<FlowRow> = [FlowRow { name: "copy", doc: copy.clone() }]
+    assert needs_folders(plain_flow, all, 0) == ""
+    assert !needs_folders(copy, all, 0).is_empty()
+    assert !needs_folders(calls, all, 0).is_empty()
+    // The list must not go stale: every name on it is a real step.
+    for k in NEEDS_FOLDERS.split(",") { assert catalog().any({ e => e.kind == k }) }
+}
+
+/// A server with one file, `a.mkv`, given to a node without shared folders.
+fn sent_job(t: std.r#test.TempDir, f: Folders) -> (NodeRow, NodeJob) needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error, std.NotFound, std.sys.IoError } {
+    f.create()?
+    std.sys.Fs.make_dir_all(t.join("lib/sub")?)?
+    std.sys.write_text(t.join("lib/sub/a.mkv")?, "original")?
+    let l = set_up(t.join("lib")?, hevc_flow())?
+    let _ = scan(l, f)?
+    let _ = save_node(NodeRow { name: "far", send: true }, "0123456789abcdef0123456789abcdef")?
+    let n = nodes()?.get(0)?
+    let .Some(j) = give_job(n, "aaaaaaaaaaaaaaaa", f)? else { fail std.NotFound {} }
+    (n, j)
+}
+
+fn answer_with(j: NodeJob, text: str, sum: str, ext: str) -> NodeResult {
+    NodeResult { send: true, parcel: .Some(Parcel { size: text.len(), sha256: sum.clone(), ext: ext.clone() }), ..result_of(j, "done", "/x") }
+}
+
+const NEW_SUM: str = "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"
+
+test "a file goes to a node in pieces and its replacement is checked before it is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let f = Folders.under(t.join("data")?)
+        let (n, j) = sent_job(t, f)?
+        assert j.send && j.path == "sub/a.mkv" && j.size == 8 && j.root == "" && j.trash == ""
+        assert std.text.from_utf8_lossy(read_piece(n, PieceAsk { file_id: j.file_id, lease: j.lease.clone(), at: 3 })? ?? []) == "ginal"
+        assert read_piece(n, PieceAsk { file_id: j.file_id, lease: "other", at: 0 })?.is_none()
+        assert !write_piece(n, j.file_id, "other", 0, std.bytes.of_str("x"), f)?
+        assert write_piece(n, j.file_id, j.lease, 0, std.bytes.of_str("ne"), f)?
+        let gap = try {
+            let _ = write_piece(n, j.file_id, j.lease, 5, std.bytes.of_str("x"), f)?
+            false
+        } catch { StepError { .. } => true, _ => ? }
+        assert gap
+        for _ in 0..2 { assert write_piece(n, j.file_id, j.lease, 2, std.bytes.of_str("w"), f)? }
+
+        // Wrong checksum: refused, and the original stays.
+        assert accept(n, answer_with(j, "new", "0".repeat(64), "mkv"), f)?
+        assert claim()?.is_none() && expire_leases(f)? == 0
+        finish_parcel(j.file_id, f)?
+        assert files("failed")?[0].reason.contains("did not arrive whole")
+        assert std.sys.Fs.read_text(t.join("lib/sub/a.mkv")?)? == "original"
+
+        // The right one, with another extension.
+        let _ = set_queued(j.file_id)?
+        let .Some(k) = give_job(n, "bbbbbbbbbbbbbbbb", f)? else { return }
+        assert write_piece(n, k.file_id, k.lease, 0, std.bytes.of_str("new"), f)?
+        assert accept(n, answer_with(k, "new", NEW_SUM, "mp4"), f)?
+        assert !accept(n, answer_with(k, "new", NEW_SUM, "mp4"), f)?
+        finish_parcel(k.file_id, f)?
+        let row = files("done")?[0]
+        assert row.path == t.join("lib/sub/a.mp4")? && row.size_after == 3
+        assert std.sys.Fs.read_text(row.path)? == "new" && !exists(t.join("lib/sub/a.mkv")?)
+        assert std.sys.Fs.read_text(t.join("data/trash/a.mkv")?)? == "original"
+        assert (std.sys.Fs.list(f.temp)?).is_empty()
+        assert scan(libraries()?[0], f)? == 0
+    }
+}
+
+test "a changed original wins over a node's result, and an interrupted finish is not done twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let f = Folders.under(t.join("data")?)
+        let (n, j) = sent_job(t, f)?
+        let film = t.join("lib/sub/a.mkv")?
+        assert write_piece(n, j.file_id, j.lease, 0, std.bytes.of_str("new"), f)?
+        std.sys.write_text(film, "a better original")?
+        assert accept(n, answer_with(j, "new", NEW_SUM, "mkv"), f)?
+        finish_parcel(j.file_id, f)?
+        assert std.sys.Fs.read_text(film)? == "a better original" && files("queued")?.len() == 1
+
+        // As if the power failed after the rename but before the result was recorded.
+        let _ = scan(libraries()?[0], f)?
+        let .Some(k) = give_job(n, "bbbbbbbbbbbbbbbb", f)? else { return }
+        assert accept(n, answer_with(k, "new", NEW_SUM, "mkv"), f)?
+        std.sys.write_text(film, "new")?
+        assert requeue_interrupted()? == 0
+        finish_parcel(k.file_id, f)?
+        assert files("done")?.len() == 1 && std.sys.Fs.read_text(film)? == "new"
+
+        // Nothing replaced: only the result is kept.
+        let _ = set_queued(k.file_id)?
+        let .Some(m) = give_job(n, "cccccccccccccccc", f)? else { return }
+        assert accept(n, NodeResult { send: true, ..result_of(m, "done", "/x") }, f)?
+        finish_parcel(m.file_id, f)?
+        assert files("done")?[0].path == film && std.sys.Fs.read_text(film)? == "new"
+    }
+}
+
+test "two passes reach the wanted size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 12)?
+        put(t, ["run/x"])?
+        for codec in ["hevc", "h264"] {
+            let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+            build([("ff.video", [("codec", codec.clone()), ("skip_same", "no"), ("preset", "veryfast")]), ("ff.bitrate", [("kbps", "300"), ("passes", "2")])], mut r)?
+            let bits = size_of(r.working)?.to_f64() * 8.0 / 12.0 / 1000.0
+            assert bits > 200.0 && bits < 480.0
+        }
+        let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.video", [("device", "nvidia"), ("skip_same", "no")], mut r)?
+        let _ = step("ff.bitrate", [("passes", "2")], mut r)?
+        assert refuses("ff.run", [], mut r)
+    }
+}

@@ -10,6 +10,7 @@ pub fn more_builder(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Mo
             // An encoder's second and third arguments are its quality option and value.
             r.builder.wanted[1] = "-b"
             r.builder.wanted[2] = "${kbps}k"
+            r.builder.two_pass = n.opt("passes", "1") == "2"
             for i in 0..r.builder.tracks.len() {
                 if r.builder.tracks[i].kind == "video" && !r.builder.tracks[i].encode.is_empty() { r.builder.tracks[i].encode = r.builder.wanted.clone() }
             }

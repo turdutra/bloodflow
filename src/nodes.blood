@@ -24,6 +24,10 @@ pub struct NodeRow {
     maps: str = "",
     last_seen: i64 = 0,
     problem: str = "",
+    /// It cannot see the server's folders: files are sent there and back.
+    send: bool = false,
+    /// Libraries such a node cannot take, and why.
+    skips: str = "",
 }
 
 @derive(std.Json) pub struct NamedFlow { name: str, doc: str }
@@ -44,6 +48,9 @@ pub struct NodeJob {
     flows: Vec<NamedFlow>,
     guard: Vec<str>,
     except: Vec<str>,
+    /// Set for a node that gets the file sent. `path` is then relative to the library.
+    send: bool = false,
+    mtime: i64 = 0,
 }
 
 @derive(std.Json) pub struct BeatJob { file_id: i64, lease: str, step: str, percent: f64, log: str }
@@ -52,15 +59,16 @@ pub struct NodeJob {
 @derive(std.Json) pub struct BeatAnswer { stop: Vec<i64> }
 
 /// `unseen` is set when the node could not find the file or the trash, and nothing was done.
-@derive(std.Json) pub struct NodeResult { file_id: i64, lease: str, result: RunResult, log: str, unseen: str = "" }
+@derive(std.Json) pub struct NodeResult { file_id: i64, lease: str, result: RunResult, log: str, unseen: str = "", send: bool = false, parcel: Option<Parcel> = .None }
 
 pub fn nodes() -> Vec<NodeRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, token, enabled, libraries, maps, last_seen, problem FROM nodes ORDER BY name".query_as<NodeRow>()?
+    sql"SELECT id, name, token, enabled, libraries, maps, last_seen, problem, send, '' AS skips FROM nodes ORDER BY name".query_as<NodeRow>()?
+
 }
 
 pub fn node_for(token: str) -> Option<NodeRow> needs { sql.Db } fails { sql.Error } {
     if token.len() < 32 { return .None }
-    sql"SELECT id, name, token, enabled, libraries, maps, last_seen, problem FROM nodes WHERE token = $token".query_opt<NodeRow>()?
+    sql"SELECT id, name, token, enabled, libraries, maps, last_seen, problem, send, '' AS skips FROM nodes WHERE token = $token".query_opt<NodeRow>()?
 }
 
 /// Saves a node. The text says what is wrong, if anything.
@@ -74,8 +82,8 @@ pub fn save_node(n: NodeRow, token: str) -> str needs { sql.Db } fails { sql.Err
     }
     let id = n.id
     if sql"SELECT 1 FROM nodes WHERE name = $name AND id <> $id".scalar_opt<i64>()?.is_some() { return "that name is taken" }
-    if id == 0 { let _ = sql"INSERT INTO nodes(name, token, enabled, libraries, maps) VALUES($name, $token, ${n.enabled}, ${n.libraries}, ${n.maps})".exec()? }
-    else { let _ = sql"UPDATE nodes SET name = $name, enabled = ${n.enabled}, libraries = ${n.libraries}, maps = ${n.maps}, problem = '' WHERE id = $id".exec()? }
+    if id == 0 { let _ = sql"INSERT INTO nodes(name, token, enabled, libraries, maps, send) VALUES($name, $token, ${n.enabled}, ${n.libraries}, ${n.maps}, ${n.send})".exec()? }
+    else { let _ = sql"UPDATE nodes SET name = $name, enabled = ${n.enabled}, libraries = ${n.libraries}, maps = ${n.maps}, send = ${n.send}, problem = '' WHERE id = $id".exec()? }
     ""
 }
 
@@ -112,6 +120,10 @@ pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { s
     let _ = sql"UPDATE nodes SET last_seen = $now WHERE id = $id".exec()?
     if !n.enabled || !n.problem.is_empty() || Jobs.paused() || Jobs.stopping() { return .None }
     let ids = [x for x in open_libraries()? if n.libraries.is_empty() || list_has(n.libraries, "$x")]
+    if n.send {
+        let can = sendable()?.0
+        ids.retain({ x => can.any({ y => y == x }) })
+    }
     // The proof comes first, so a full or broken disk never costs a claim.
     let proof = std.path.join(f.trash, ".bloodflow-node-$id")
     let ready = try {
@@ -127,6 +139,13 @@ pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { s
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
     append_line(log_path(f, file.id), "on node ${n.name}")
     Jobs.begin(file.id, "${file.path} (on ${n.name})")
+    if n.send {
+        drop_parcels(f, file.id)
+        return .Some(NodeJob {
+            file_id: file.id, lease: lease.clone(), path: if inside(file.path, root) && file.path != root { file.path[no_slash(root).len() + 1..file.path.len()].clone() } else { file_name(file.path) }, size: stat_pair(file.path).0, mtime: stat_pair(file.path).1, root: "", trash: "", proof: "",
+            doc: doc ?? "", props: file.props.clone(), flows: [NamedFlow { name: x.name.clone(), doc: with_scripts(x.doc)? } for x in flows()?], guard: [], except: [], send: true,
+        })
+    }
     .Some(NodeJob {
         file_id: file.id, lease: lease.clone(), path: map_path(file.path, n.maps, false), size: file.size_before, root: map_path(root, n.maps, false),
         trash: map_path(f.trash, n.maps, false), proof: map_path(proof, n.maps, false), doc: doc ?? "", props: file.props.clone(),
@@ -140,7 +159,7 @@ pub fn give_job(n: NodeRow, lease: str, f: Folders) -> Option<NodeJob> needs { s
 /// The file a lease still stands for. A lease that ran out, or belongs to another node, finds nothing.
 fn held(file_id: i64, lease: str, node: str) -> Option<Held> needs { sql.Db } fails { sql.Error } {
     if lease.is_empty() { return .None }
-    sql"SELECT path, library_id FROM files WHERE id = $file_id AND lease = $lease AND node = $node AND status = 'processing'".query_opt<Held>()?
+    sql"SELECT path, library_id FROM files WHERE id = $file_id AND lease = $lease AND node = $node AND status = 'processing' AND arrived = ''".query_opt<Held>()?
 }
 
 /// Takes a node's report and says what it has to stop.
@@ -187,6 +206,10 @@ pub fn accept(n: NodeRow, x: NodeResult, f: Folders) -> bool needs { sql.Db, std
         return true
     }
     if !list_has("done,failed,cancelled,queued", x.result.status) { return false }
+    if x.send {
+        accept_parcel(x, if x.result.status == "cancelled" && !cancelled { "queued" } else { x.result.status.clone() }, f)?
+        return true
+    }
     let at = map_path(x.result.at, n.maps, true)
     // A path outside the file's library is where a flow moved it to; keep the old one if it is odd.
     let sound = at.starts_with("/") && !at.contains("/../") && at.len() < 4096
@@ -200,12 +223,13 @@ pub fn accept(n: NodeRow, x: NodeResult, f: Folders) -> bool needs { sql.Db, std
 @derive(sql.Row) struct Lost { id: i64, path: str, lease: str, node: str }
 
 /// Takes files back from nodes that stopped reporting, and removes the half-written copies they left.
-pub fn expire_leases() -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+pub fn expire_leases(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
     let limit = now_s() - LEASE_S
     let lost = sql"SELECT id, path, lease, node FROM files WHERE status = 'processing' AND node <> '' AND beat < $limit".query_as<Lost>()?
     for l in lost {
         let _ = sql"UPDATE files SET status = 'queued', lease = '', node = '' WHERE id = ${l.id} AND lease = ${l.lease}".exec()?
         Jobs.end(l.id)
+        drop_parcels(f, l.id)
         let dir = parent_dir(l.path)
         if l.lease.len() < 8 { continue }
         let ending = ".${mark_of(l.lease)}.ffpart"
@@ -219,7 +243,7 @@ fn mark_of(lease: str) -> str { lease[0..std.num.min(lease.len(), 12)].clone() }
 /// After a restart every node gets a full lease again, as the server could not hear it meanwhile.
 pub fn renew_leases() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
-    let _ = sql"UPDATE files SET beat = $now WHERE status = 'processing' AND node <> ''".exec()?
+    let _ = sql"UPDATE files SET beat = $now WHERE status = 'processing' AND node <> '' AND arrived = ''".exec()?
 }
 
 // ---- the node's side ----
@@ -337,17 +361,19 @@ fn sees(j: NodeJob) -> str needs { std.sys.Fs } {
 
 pub fn node_job(j: NodeJob, c: NodeConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs, Wire } {
     let blank = RunResult { status: "cancelled", reason: "", at: j.path.clone(), size: 0, seen: 0, mtime: 0 }
-    let unseen = sees(j)
-    let out = NodeResult { file_id: j.file_id, lease: j.lease.clone(), result: blank, log: "", unseen: unseen.clone() }
+    let unseen = if j.send { "" } else { sees(j) }
+    let out = NodeResult { file_id: j.file_id, lease: j.lease.clone(), result: blank, log: "", unseen: unseen.clone(), send: j.send, parcel: .None }
     if unseen.is_empty() {
         Jobs.begin(j.file_id, j.path)
         Wire.hold(j.file_id, j.lease)
+        if j.send { provide { NodeMonitor(j.file_id), GivenFlows(j.flows.clone()) } { run_parcel(j, c, mut out) } } else {
         let r = Run.new(j.path, j.root, std.path.join(c.folders.temp, "run-${j.file_id}"), j.trash)
         r.guard = Guard { folders: j.guard.clone(), except: j.except.clone() }
         r.mark = mark_of(j.lease)
         load_props(j.props, mut r)
         r.vars.insert("node", c.name.clone())
         out.result = provide { NodeMonitor(j.file_id), GivenFlows(j.flows.clone()) } { run_file(mut r, if j.doc.is_empty() { .None } else { .Some(j.doc.clone()) }) }
+        }
         out.log = Wire.take_log(j.file_id)
         Jobs.end(j.file_id)
     } else { std.sys.Stdio.eprintln("this node $unseen") }

@@ -7,7 +7,7 @@ fn as_user(token: str) -> str { "${POST_HEAD}cookie: other=1; bf_session=$token\
 fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
 
 /// An address with its parameter filled in by something harmless.
-fn sample(path: str) -> str { path.replace("{id}", "999").replace("{token}", "ffffffffffffffffffffffffffffffff") }
+fn sample(path: str) -> str { path.replace("{id}", "999").replace("{at}", "0").replace("{token}", "ffffffffffffffffffffffffffffffff") }
 
 test "every address is closed to strangers and to roles below its own" {
     provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {

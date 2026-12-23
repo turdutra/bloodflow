@@ -46,10 +46,12 @@ pub struct Builder {
     strip_metadata: bool,
     /// Something differs from the input, so a run is worth doing.
     changed: bool,
+    /// Look at the whole film first, then encode to the wanted bitrate.
+    two_pass: bool,
 }
 
 pub fn Builder.empty() -> Builder {
-    Builder { open: false, input: "", seconds: 0.0, start: 0.0, tracks: [], wanted: [], extra: [], chapters: 0, before: [], custom: [], container: "", strip_metadata: false, changed: false }
+    Builder { open: false, input: "", seconds: 0.0, start: 0.0, tracks: [], wanted: [], extra: [], chapters: 0, before: [], custom: [], container: "", strip_metadata: false, changed: false, two_pass: false }
 }
 
 pub fn Builder.start(file: str, p: Probe) -> Builder {
@@ -82,7 +84,7 @@ pub fn Builder.start(file: str, p: Probe) -> Builder {
     }
     Builder {
         open: true, input: file.clone(), seconds: p.seconds(), start: 0.0, tracks: move tracks, wanted: [], extra: [], chapters: 0, before: [], custom: [],
-        container: extension(file), strip_metadata: false, changed: false,
+        container: extension(file), strip_metadata: false, changed: false, two_pass: false,
     }
 }
 
@@ -145,6 +147,16 @@ pub fn Builder.arguments(b: Builder, output: str) -> Vec<str> {
     for c in b.custom { a.push(c.clone()) }
     a.push(output.clone())
     a
+}
+
+/// Tells the video encoder which of two passes this is, and where the notes of the first one are.
+pub fn Builder.set_pass(mut b: Builder, pass: u64, notes: str) {
+    for t in mut b.tracks {
+        if t.kind != "video" || t.removed || t.encode.is_empty() { continue }
+        if t.encode[0] == "libx265" {
+            for i in 0..t.encode.len() { if i > 0 && t.encode[i - 1] == "-x265-params" { t.encode[i] = "${t.encode[i]}:pass=$pass:stats=$notes" } }
+        } else { for x in ["-pass", "$pass", "-passlogfile", notes.clone()] { t.encode.push(x.clone()) } }
+    }
 }
 
 fn disposition(t: Track) -> str {

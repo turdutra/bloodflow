@@ -71,7 +71,7 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
             if n > 0 { std.sys.Stdio.eprintln("${l.name}: $n files queued") }
             last.insert(l.id, now_s())
         }
-        let taken = expire_leases() ?? 0
+        let taken = expire_leases(f) ?? 0
         if taken > 0 { std.sys.Stdio.eprintln("$taken files taken back from nodes that stopped answering") }
         if now_s() - swept >= 3600 {
             let days = try { read_settings()?.trash_days } catch { _ => 0 }

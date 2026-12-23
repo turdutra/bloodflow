@@ -48,9 +48,9 @@ test "a lease gives one node one file, and an old lease counts for nothing" {
         let part = t.join("lib/${part_name("a.txt", mark_of(j.lease))}")?
         std.sys.write_text(part, "half")?
         std.sys.write_text(t.join("lib/.a.txt.other.ffpart")?, "not ours")?
-        assert expire_leases()? == 0
+        assert expire_leases(f)? == 0
         let _ = sql"UPDATE files SET beat = beat - 1000".exec()?
-        assert expire_leases()? == 1
+        assert expire_leases(f)? == 1
         assert !exists(part)
         assert exists(t.join("lib/.a.txt.other.ffpart")?)
         let .Some(again) = give_job(n, "cccccccccccccccc", f)? else { fail std.NotFound {} }
