@@ -135,7 +135,7 @@ fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Respo
 fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
     match req.route_id() {
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
-            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'"),
         1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused() }),
         2 => http.Response.json(200, catalog()),
         // A flow can hold keys and scripts, so only an admin gets more than its name.
