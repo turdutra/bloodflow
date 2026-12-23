@@ -90,6 +90,12 @@ ALTER TABLE torrents ADD COLUMN files TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE torrents ADD COLUMN fixed INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE fixes(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 "# },
+        sql.Migration { version: 7, name: "library tidying", up: r#"
+ALTER TABLE torrents ADD COLUMN origin TEXT NOT NULL DEFAULT 'qb';
+CREATE TABLE tidy_moves(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL,
+  dev INTEGER NOT NULL, inode INTEGER NOT NULL, made INTEGER NOT NULL);
+CREATE INDEX tidy_moves_by_hash ON tidy_moves(hash);
+"# },
     ]
 }
 

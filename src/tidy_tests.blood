@@ -1,0 +1,174 @@
+/// Everything here happens inside the test's own temporary folder.
+namespace bloodflow
+
+fn put(t: std.r#test.TempDir, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in names {
+        std.sys.Fs.make_dir_all(parent_dir(t.join(n)?))?
+        std.sys.write_text(t.join(n)?, n)?
+    }
+}
+
+fn lib_row(name: str) -> TorrentRow needs { sql.Db } fails { sql.Error, std.NotFound } {
+    for r in previews("lib")? { if r.name == name { return r.clone() } }
+    fail std.NotFound {}
+}
+
+/// Every file below a folder with its content, which the tests set to its first name.
+fn listing(dir: str) -> str needs { std.sys.Process } fails { StepError } { capture("find", [dir.clone(), "-type", "f", "-printf", "%P %i %s %T@\n"], 30)? }
+fn folders_of(dir: str) -> str needs { std.sys.Process } fails { StepError } { capture("find", [dir.clone(), "-type", "d", "-printf", "%P\n"], 30)? }
+
+test "ids in names are read" {
+    assert split_id("Film (2020) [tmdbid-7]") == ("Film (2020)", "7")
+    assert split_id("Film {tmdb-12} extra") == ("Film  extra", "12")
+    assert split_id("Film [tmdbid-x]") == ("Film [tmdbid-x]", "")
+    assert split_id("Film [tmdbid-7") == ("Film [tmdbid-7", "")
+}
+
+test "posters, NFO files and extras go along with their video" {
+    let p = plan_tidy([
+        tf("Film 2020/film.mkv", 900), tf("Film 2020/film.nfo", 0), tf("Film 2020/film-poster.jpg", 0), tf("Film 2020/fanart.jpg", 0), tf("Film 2020/Extras/Making.mkv", 90), tf("Film 2020/Subs/2_English.srt", 0),
+    ], false, film("Film", 2020), jelly(), [])
+    let d = "Film (2020) [tmdbid-7]"
+    assert p.doubt == ""
+    assert to_of(p, "Film 2020/film.mkv") == "$d/$d.mkv"
+    assert to_of(p, "Film 2020/film.nfo") == "$d/$d.nfo"
+    assert to_of(p, "Film 2020/film-poster.jpg") == "$d/$d-poster.jpg"
+    assert to_of(p, "Film 2020/fanart.jpg") == "$d/fanart.jpg"
+    assert to_of(p, "Film 2020/Extras/Making.mkv") == "$d/Extras/Making.mkv"
+    assert to_of(p, "Film 2020/Subs/2_English.srt") == "$d/$d.eng.srt"
+    assert p.links.len() == 6
+    let s = plan_tidy([tf("Show/S1/Show.1x01.mkv", 9), tf("Show/S1/Show.1x01-thumb.jpg", 0), tf("Show/S1/season.jpg", 0), tf("Show/poster.jpg", 0)], true, Match { title: "Show", year: 2018, tmdb: "4" }, jelly(), [])
+    let top = "Show (2018) [tmdbid-4]"
+    assert to_of(s, "Show/S1/Show.1x01.mkv") == "$top/Season 01/Show S01E01.mkv"
+    assert to_of(s, "Show/S1/Show.1x01-thumb.jpg") == "$top/Season 01/Show S01E01-thumb.jpg"
+    assert to_of(s, "Show/S1/season.jpg") == "$top/Season 01/season.jpg"
+    assert to_of(s, "Show/poster.jpg") == "$top/poster.jpg"
+    let flat = plan_tidy([tf("Show/Show.S01E01.mkv", 9), tf("Show/Show.S01E01.nfo", 0), tf("Show/poster.jpg", 0), tf("Show/Extras/x.mkv", 1)], true, Match { title: "Show", year: 2018, tmdb: "4" }, jelly(), [])
+    assert to_of(flat, "Show/poster.jpg") == "$top/poster.jpg"
+    assert to_of(flat, "Show/Extras/x.mkv") == "$top/Extras/x.mkv"
+    assert to_of(flat, "Show/Show.S01E01.nfo") == "$top/Season 01/Show S01E01.nfo"
+}
+
+test "a library is previewed, renamed and put back exactly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        put_setting("torrents", std.json.encode(s))?
+        let lib = s.movies.clone()
+        put(t, [
+            "lib/movies/film one 2020/F1.mkv", "lib/movies/film one 2020/F1.nfo", "lib/movies/film one 2020/art/back.jpg", "lib/movies/film one 2020/.hidden",
+            "lib/movies/Good (1999) [tmdbid-5]/Good (1999) [tmdbid-5].mkv", "lib/movies/Loose [tmdbid-8].2001.mkv", "lib/movies/Loose [tmdbid-8].2001.srt", "lib/movies/notes.txt",
+            "lib/movies/Taken 2005 [tmdbid-6]/a.mkv", "lib/movies/Taken (2005) [tmdbid-6]/Taken (2005) [tmdbid-6].mkv",
+        ])?
+        std.sys.Fs.make_dir_all(t.join("lib/movies/Linky [tmdbid-3]")?)?
+        std.sys.Fs.symlink("/etc/hostname", t.join("lib/movies/Linky [tmdbid-3]/x.mkv")?)?
+        let files_before = listing(lib)?
+        let folders_before = folders_of(lib)?
+
+        // No token here, so a title without an id is only a guess and waits for a person.
+        s.tmdb_token = ""
+        put_setting("torrents", std.json.encode(s))?
+        assert check_library("movie", f)? == 6
+        assert listing(lib)? == files_before
+        assert lib_row("film one 2020")?.status == "review"
+        assert lib_row("Good (1999) [tmdbid-5]")?.message == "already named well"
+        assert lib_row("Taken 2005 [tmdbid-6]")?.message.contains("already exists")
+        assert lib_row("Linky [tmdbid-3]")?.message.contains("symbolic link")
+        assert lib_row("Loose [tmdbid-8].2001.mkv")?.status == "ready"
+
+        // A person names it; a queued record follows the file.
+        let one = lib_row("film one 2020")?.hash
+        assert save_fix(one, TorrentFix { kind: "show", title: "Film One", year: 2020, tmdb: "11" })?
+        assert lib_row("film one 2020")?.kind == "movie"
+        let l = Library { id: 1, name: "films", path: lib.clone(), flow_id: 1, settle_s: 0, extensions: "mkv" }
+        let _ = offer(l, t.join("lib/movies/film one 2020/F1.mkv")?, 5, 5)?
+        assert link_torrent(one, s)?
+        assert link_torrent(lib_row("Loose [tmdbid-8].2001.mkv")?.hash, s)?
+        let d = "Film One (2020) [tmdbid-11]"
+        assert std.sys.Fs.read_text(t.join("lib/movies/$d/$d.mkv")?)? == "lib/movies/film one 2020/F1.mkv"
+        assert exists(t.join("lib/movies/$d/$d.nfo")?)
+        assert exists(t.join("lib/movies/$d/art/back.jpg")?)
+        assert exists(t.join("lib/movies/$d/.hidden")?)
+        assert !exists(t.join("lib/movies/film one 2020")?)
+        assert exists(t.join("lib/movies/Loose (2001) [tmdbid-8]/Loose (2001) [tmdbid-8].srt")?)
+        assert files("")?[0].path == t.join("lib/movies/$d/$d.mkv")?
+
+        // Looking again finds nothing new to do, and keeps the undo.
+        let _ = check_library("movie", f)?
+        assert lib_row(d)?.message == "already named well"
+        assert undo_torrent(one, s)?
+        assert undo_torrent(lib_row("Loose [tmdbid-8].2001.mkv")?.hash, s)?
+        assert listing(lib)?.lines().len() == files_before.lines().len()
+        for line in files_before.lines() { assert listing(lib)?.contains(line) }
+        for line in folders_before.lines() { assert folders_of(lib)?.lines().contains(line) }
+        assert folders_of(lib)?.lines().len() == folders_before.lines().len()
+        assert files("")?[0].path == t.join("lib/movies/film one 2020/F1.mkv")?
+    }
+}
+
+test "a rename that fails half way is taken back, and undo respects later changes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        put(t, ["lib/a/1", "lib/a/2"])?
+        let lib = t.join("lib")?
+        let before = listing(lib)?
+        let failed = try {
+            let _ = apply_tidy("h", simple_plan([("a/1", "b"), ("a/2", "b/2")]), lib)?
+            false
+        } catch {
+            StepError { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        assert listing(lib)? == before
+        assert moves_of("h")?.is_empty()
+
+        assert apply_tidy("h", simple_plan([("a/1", "c/1"), ("a/2", "c/2")]), lib)? == 2
+        write_fresh(t.join("lib/c/1")?, "transcoded")?
+        put(t, ["lib/a/2"])?
+        let kept = undo_tidy("h", lib)?
+        assert kept.len() == 2
+        assert std.sys.Fs.read_text(t.join("lib/c/1")?)? == "transcoded"
+        assert exists(t.join("lib/c/2")?)
+
+        // Stopped after adding the new name, before dropping the old one.
+        put(t, ["lib/x/1"])?
+        let old = t.join("lib/x/1")?
+        let new = t.join("lib/y/1")?
+        let .Some(id) = file_id(old) else { return }
+        std.sys.Fs.make_dir_all(t.join("lib/y")?)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(old), std.path.OsPath.from_str(new))?
+        let _ = sql"INSERT INTO tidy_moves(hash, source, target, dev, inode, made) VALUES('k', $old, $new, ${id.dev}, ${id.inode}, 1)".exec()?
+        assert undo_tidy("k", lib)?.is_empty()
+        assert exists(old)
+        assert !exists(new)
+    }
+}
+
+test "a folder qBittorrent saves to is never tidied, and linked files are left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        put(t, ["lib/movies/Film 2020 [tmdbid-7]/f.mkv"])?
+        s.tmdb_token = ""
+        put_setting("torrents", std.json.encode(s))?
+        let target = t.join("lib/movies/Film 2020 [tmdbid-7]/f.mkv")?
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('t', '/x', $target, 1, 1, 1)".exec()?
+        assert check_library("movie", f)? == 1
+        assert lib_row("Film 2020 [tmdbid-7]")?.status == "skipped"
+        store(TorrentRow { hash: "q", name: "q", labels: "", kind: "movie", status: "ready", message: "", title: "", year: 0, tmdb: "", plan: "", checked: 1, folder: t.join("lib/movies")? })?
+        let why = try {
+            let _ = check_library("movie", f)?
+            ""
+        } catch {
+            StepError { message } => message.clone(),
+            _ => ?,
+        }
+        assert why.contains("qBittorrent saves torrents")
+        assert torrents()?.len() == 1
+    }
+}
