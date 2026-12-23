@@ -1,0 +1,40 @@
+/// The flow document and what the engine carries through a run.
+namespace bloodflow
+
+/// One step on the canvas. `config` holds the element's settings as text, so a new element needs
+/// no schema change.
+@derive(std.Json)
+pub struct Node {
+    id: str,
+    kind: str,
+    name: str = "",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    config: Map<str, str>,
+}
+
+/// A connection from output `out` of `from` (outputs count from 1; -1 is the failure output).
+@derive(std.Json)
+pub struct Edge { from: str, out: i64, to: str }
+
+@derive(std.Json)
+pub struct Flow { nodes: Vec<Node>, edges: Vec<Edge> }
+
+pub fn Flow.find_node(f: Flow, id: str) -> Option<u64> {
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Flow.next(f: Flow, id: str, out: i64) -> Option<str> {
+    for e in f.edges {
+        if e.from == id && e.out == out { return .Some(e.to.clone()) }
+    }
+    .None
+}
+
+pub fn Node.opt(n: Node, key: str, fallback: str) -> str {
+    let v = n.config.get_cloned(key) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}

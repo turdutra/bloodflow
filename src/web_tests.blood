@@ -1,0 +1,23 @@
+namespace bloodflow
+
+test "routes agree, writes need the header, and a password is enforced" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let _ = sql.migrate(migrations())?
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            assert http.call(.Get, "/api/state").status == 200
+            assert http.call(.Get, "/api/files/all").status == 200
+            assert http.call(.Get, "/api/files/1/log").status == 200
+            assert http.call(.Post, "/api/scan").status == 403
+        }
+        provide { WebApp(Folders.under("/nowhere"), "secret"), http.Call.Loopback } {
+            assert http.call(.Get, "/").status == 401
+        }
+    }
+}
+
+test "a flow that cannot run is refused" {
+    assert check_flow(Flow { nodes: [], edges: [] }).is_some()
+    assert check_flow(chain([node("a", "input.file", []), node("b", "nonsense", [])])).is_some()
+    assert check_flow(chain([node("a", "input.file", []), node("a", "tool.log", [])])).is_some()
+    assert check_flow(hevc_flow()).is_none()
+}

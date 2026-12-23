@@ -1,0 +1,171 @@
+/// These run the real ffmpeg on small generated clips in a temp folder.
+namespace bloodflow
+
+/// Cancelled from the start, so a run must stop without touching anything.
+layer CancelledMonitor: Monitor {
+    fn log(line: str) { let _ = line.len() }
+    fn progress(percent: f64) { let _ = percent }
+    fn cancelled() -> bool { true }
+}
+
+fn make_clip(path: str, seconds: u64) needs { std.sys.Process } fails { StepError } {
+    let _ = capture("ffmpeg", [
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=$seconds",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=$seconds", "-f", "lavfi", "-i", "sine=frequency=880:duration=$seconds",
+        "-map", "0", "-map", "1", "-map", "2", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fre",
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", path.clone(),
+    ], 60)?
+}
+
+fn node(id: str, kind: str, config: Vec<(str, str)>) -> Node {
+    let m = Map.new<str, str>()
+    for c in config { m.insert(c.0.clone(), c.1.clone()) }
+    Node { id: id.clone(), kind: kind.clone(), config: move m }
+}
+
+/// Joins the steps in order by their first output.
+fn chain(move nodes: Vec<Node>) -> Flow {
+    let edges: Vec<Edge> = []
+    for i in 1..nodes.len() { edges.push(Edge { from: nodes[i - 1].id.clone(), out: 1, to: nodes[i].id.clone() }) }
+    Flow { nodes: move nodes, edges: move edges }
+}
+
+fn hevc_flow() -> Flow {
+    chain([
+        node("a", "input.video", []),
+        node("b", "ff.start", []),
+        node("c", "ff.video", [("codec", "hevc"), ("quality", "35"), ("preset", "ultrafast")]),
+        node("d", "ff.remove_lang", [("keep", "eng")]),
+        node("e", "ff.run", []),
+        node("f", "file.replace", []),
+    ])
+}
+
+test "a film becomes hevc, loses a language, and its original is kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        std.sys.Fs.make_dir_all(t.join("lib")?)?
+        std.sys.Fs.make_dir_all(t.join("tmp")?)?
+        let film = t.join("lib/It's a \"film\" $(x).mkv")?
+        make_clip(film, 2)?
+        let before = std.sys.Fs.stat(film)?.len
+        let r = Run.new(film, t.join("lib")?, t.join("tmp")?, t.join("trash")?)
+        let end = run_flow(hevc_flow(), mut r)
+        assert end is .Completed
+        let p = probe(film)?
+        assert p.count("video") == 1
+        assert p.count("audio") == 1
+        assert p.streams[0].codec_name == "hevc"
+        let kept = std.sys.Fs.list(t.join("trash")?)?
+        assert kept.len() == 1
+        assert std.sys.Fs.stat(std.path.join(t.join("trash")?, kept[0].name))?.len == before
+        assert std.sys.Fs.list(t.join("lib")?)?.len() == 1
+    }
+}
+
+test "a cancelled run leaves the original alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CancelledMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 1)?
+        let before = std.sys.Fs.read(film)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        assert run_flow(hevc_flow(), mut r) is .Cancelled
+        assert std.sys.Fs.read(film)? == before
+        assert !exists(t.join("trash")?)
+    }
+}
+
+test "a short output is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        let film = t.join("short.mkv")?
+        make_clip(film, 2)?
+        let refused = try {
+            verify_output(film, 60.0, 3, false)?
+            false
+        } catch { StepError { message } => message.contains("expected 60") }
+        assert refused
+    }
+}
+
+test "a damaged file fails the full decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        let film = t.join("bad.mkv")?
+        make_clip(film, 3)?
+        let bytes = std.sys.Fs.read(film)?
+        for i in bytes.len() / 3..bytes.len() / 2 { bytes[i] = 0x55 }
+        std.sys.Fs.write(film, bytes)?
+        let refused = try {
+            verify_output(film, 3.0, 3, true)?
+            false
+        } catch { StepError { .. } => true }
+        assert refused
+    }
+}
+
+test "a new extension never overwrites another file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        std.sys.write_text(t.join("a.avi")?, "original")?
+        std.sys.write_text(t.join("a.mkv")?, "someone else's")?
+        std.sys.Fs.make_dir_all(t.join("tmp")?)?
+        std.sys.write_text(t.join("tmp/made.mkv")?, "made")?
+        let refused = try {
+            let _ = replace_original(t.join("tmp/made.mkv")?, t.join("a.avi")?, t.join("trash")?)?
+            false
+        } catch { StepError { .. } => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read_text(t.join("a.mkv")?)? == "someone else's"
+        assert std.sys.Fs.read_text(t.join("a.avi")?)? == "original"
+    }
+}
+
+test "the failure output is followed, and an endless flow is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let failing = Flow {
+            nodes: [node("a", "input.file", []), node("b", "logic.fail", [("reason", "no {ext}")]), node("c", "var.set", [("name", "seen"), ("value", "yes")])],
+            edges: [Edge { from: "a", out: 1, to: "b" }, Edge { from: "b", out: -1, to: "c" }],
+        }
+        let r = Run.new("/x/a.mkv", "/x", "/tmp", "/tmp")
+        assert run_flow(failing, mut r) is .Completed
+        assert r.fail_reason == "no mkv"
+        assert (r.lookup("seen") ?? "") == "yes"
+        let endless = Flow {
+            nodes: [node("a", "input.file", [])],
+            edges: [Edge { from: "a", out: 1, to: "a" }],
+        }
+        assert run_flow(endless, mut r) is .Failed { .. }
+    }
+}
+
+test "names are filled in and unknown ones stay" {
+    let r = Run.new("/films/A.b.MKV", "/films", "/tmp", "/tmp")
+    assert r.expand("{file.NameNoExtension}|{ext}|{nope}|{") == "A.b|mkv|{nope}|{"
+}
+
+/// Runs only where an NVIDIA encoder is present.
+test "nvidia encodes 10-bit hevc" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        if !exists("/dev/nvidia0") { return }
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 2)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        let flow = chain([
+            node("a", "input.video", []), node("b", "ff.start", []),
+            node("c", "ff.video", [("device", "nvidia"), ("ten_bit", "yes")]), node("d", "ff.run", []),
+        ])
+        assert run_flow(flow, mut r) is .Completed
+        let p = probe(r.working)?
+        assert p.streams[0].codec_name == "hevc"
+        assert p.streams[0].pix_fmt == "yuv420p10le"
+    }
+}

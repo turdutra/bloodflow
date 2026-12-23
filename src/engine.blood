@@ -1,0 +1,90 @@
+/// Walks a file through a flow, and into other flows when a step asks for one.
+namespace bloodflow
+
+pub enum Outcome { Completed, Failed { reason: str }, Cancelled }
+
+/// Finds other flows by name.
+pub service Flows {
+    fn find(name: str) -> Option<Flow>
+}
+
+pub layer NoFlows: Flows {
+    fn find(name: str) -> Option<Flow> {
+        let _ = name.len()
+        .None
+    }
+}
+
+pub layer SavedFlows: Flows needs { sql.Db } {
+    fn find(name: str) -> Option<Flow> {
+        let doc: Option<str> = try { sql"SELECT doc FROM flows WHERE name = $name ORDER BY id LIMIT 1".scalar_opt<str>()? } catch { _ => .None }
+        let .Some(text) = doc else { return .None }
+        try { .Some(std.json.decode<Flow>(text)?) } catch { _ => .None }
+    }
+}
+
+/// A flow may loop on purpose; this stops one that never ends. All nested flows share it.
+const MAX_STEPS: u64 = 10_000
+const MAX_DEPTH: u64 = 16
+
+pub fn run_flow(flow: Flow, mut r: Run) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
+    let steps: u64 = 0
+    walk_flow(flow, mut r, mut steps, 0)
+}
+
+fn first_step(flow: Flow) -> str {
+    for n in flow.nodes { if n.kind.starts_with("input.") { return n.id.clone() } }
+    ""
+}
+
+fn walk_flow(first: Flow, mut r: Run, mut steps: u64, depth: u64) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
+    if depth > MAX_DEPTH { return .Failed { reason: "flows are nested more than $MAX_DEPTH deep" } }
+    let flow = first.clone()
+    let at = first_step(flow)
+    if at.is_empty() { return .Failed { reason: "the flow has no input step" } }
+    loop {
+        if Monitor.cancelled() { return .Cancelled }
+        steps += 1
+        if steps > MAX_STEPS { return .Failed { reason: "the flow ran $MAX_STEPS steps without ending" } }
+        let .Some(i) = flow.find_node(at) else { return .Failed { reason: "the flow leads to a missing step" } }
+        let n = flow.nodes[i].clone()
+        Monitor.log("-- ${if n.name.is_empty() { n.kind.clone() } else { n.name.clone() }}")
+        Monitor.progress(0.0)
+        if n.kind == "flow.goto" {
+            let name = n.opt("flow", "")
+            let .Some(next) = Flows.find(name) else { return .Failed { reason: "there is no flow called '$name'" } }
+            flow = next
+            at = first_step(flow)
+            if at.is_empty() { return .Failed { reason: "the flow '$name' has no input step" } }
+            continue
+        }
+        let out: i64 = try { one_step(n, mut r, mut steps, depth)? } catch {
+            StepError { message } => {
+                if Monitor.cancelled() { return .Cancelled }
+                Monitor.log("failed: $message")
+                r.fail_reason = message
+                -1
+            },
+        }
+        if out == 0 { return .Completed }
+        if flow.next(at, out) is .Some(to) {
+            at = to
+        } else if out < 0 {
+            return .Failed { reason: r.fail_reason.clone() }
+        } else {
+            return .Completed
+        }
+        continue
+    }
+}
+
+fn one_step(n: Node, mut r: Run, mut steps: u64, depth: u64) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } fails { StepError } {
+    if n.kind != "flow.run" { return perform(n, mut r)? }
+    let name = n.opt("flow", "")
+    let .Some(inner) = Flows.find(name) else { fail step_error("there is no flow called '$name'") }
+    match walk_flow(inner, mut r, mut steps, depth + 1) {
+        .Completed => 1,
+        .Failed { reason } => fail StepError { message: reason.clone() },
+        .Cancelled => fail step_error("cancelled"),
+    }
+}

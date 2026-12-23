@@ -1,0 +1,201 @@
+/// Every step a flow can use: what the editor shows for it, and what it does.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct Field {
+    key: str,
+    label: str,
+    /// text, area, number, bool, or select (with `options`).
+    input: str = "text",
+    default: str = "",
+    options: Vec<str> = [],
+    help: str = "",
+}
+
+@derive(std.Json)
+pub struct Element {
+    kind: str,
+    group: str,
+    label: str,
+    /// Output labels in order; output 1 is the first.
+    outputs: Vec<str>,
+    fields: Vec<Field>,
+}
+
+fn f(key: str, label: str, input: str, default: str) -> Field {
+    Field { key: key.clone(), label: label.clone(), input: input.clone(), default: default.clone() }
+}
+
+fn pick(key: str, label: str, default: str, options: Vec<str>) -> Field {
+    Field { key: key.clone(), label: label.clone(), input: "select", default: default.clone(), options: options.clone() }
+}
+
+fn el(kind: str, group: str, label: str, outputs: Vec<str>, fields: Vec<Field>) -> Element {
+    Element { kind: kind.clone(), group: group.clone(), label: label.clone(), outputs: outputs.clone(), fields: fields.clone() }
+}
+
+pub fn catalog() -> Vec<Element> {
+    let all = core_steps()
+    for e in move builder_steps() { all.push(e) }
+    for e in move file_steps() { all.push(e) }
+    for e in move web_steps() { all.push(e) }
+    all
+}
+
+fn core_steps() -> Vec<Element> {
+    let yes_no: Vec<str> = ["Yes", "No"]
+    let next: Vec<str> = ["Next"]
+    [
+        el("input.file", "Input", "Input file", next, []),
+        el("input.video", "Input", "Video file", next, []),
+        el("flow.goto", "Logic", "Go to flow", [], [f("flow", "Flow name", "text", "")]),
+        el("flow.run", "Logic", "Run flow, then continue", next, [f("flow", "Flow name", "text", "")]),
+        el("logic.complete", "Logic", "Complete flow", [], []),
+        el("logic.fail", "Logic", "Fail flow", [], [f("reason", "Reason", "text", "Stopped by the flow")]),
+        el("logic.extension", "Logic", "File extension is", yes_no, [f("list", "Extensions, separated by commas", "text", "mkv,mp4")]),
+        el("logic.size", "Logic", "File size within", yes_no, [f("min_mb", "Smallest (MB)", "number", "0"), f("max_mb", "Largest (MB), 0 for no limit", "number", "0")]),
+        el("logic.size_compare", "Logic", "Smaller than original", yes_no, []),
+        el("logic.matches", "Logic", "Text matches pattern", yes_no, [f("text", "Text", "text", "{file.Name}"), f("pattern", "Regular expression", "text", "")]),
+        el("logic.exists", "Logic", "File exists", yes_no, [f("path", "Path", "text", "{file.FullName}")]),
+        el("logic.var_exists", "Logic", "Variable exists", yes_no, [f("name", "Variable", "text", "")]),
+        el("var.set", "Variables", "Set variable", next, [f("name", "Variable", "text", ""), f("value", "Value", "text", "")]),
+        el("tool.log", "Tools", "Write to log", next, [f("text", "Text", "text", "{file.Name}")]),
+        el("tool.sleep", "Tools", "Wait", next, [f("seconds", "Seconds", "number", "1")]),
+        el("tool.command", "Tools", "Run a program", ["Exit code 0", "Other exit code"], [
+            f("program", "Program", "text", ""), f("args", "Arguments, one per line", "area", ""), f("timeout", "Time limit (seconds)", "number", "3600"),
+        ]),
+        el("file.copy", "Files", "Copy file", next, [f("to", "Destination folder", "text", ""), f("name", "File name", "text", "{file.Name}")]),
+        el("file.move", "Files", "Move file", next, [f("to", "Destination folder", "text", ""), f("name", "File name", "text", "{file.Name}")]),
+        el("file.write_text", "Files", "Write text file", next, [f("path", "Path", "text", ""), f("text", "Text", "area", "")]),
+        el("file.replace", "Files", "Replace original", next, []),
+        el("file.reset", "Files", "Go back to original file", next, []),
+        el("video.codec_is", "Video", "Video codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "hevc,av1")]),
+    ]
+}
+
+pub fn list_has(list: str, want: str) -> bool {
+    for part in list.split(",") { if lower(part.trim()) == lower(want) { return true } }
+    false
+}
+
+fn number(n: Node, key: str, fallback: str) -> f64 { std.num.parse_f64(n.opt(key, fallback).trim()) ?? 0.0 }
+fn yes(b: bool) -> i64 { if b { 1 } else { 2 } }
+
+/// Does one step and says which output to leave by. 0 ends the flow.
+pub fn perform(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+    match n.kind {
+        "input.file" => 1,
+        "input.video" => {
+            let p = probe(r.working)?
+            if p.count("video") == 0 { fail step_error("this file has no video track") }
+            remember_video(p, mut r)
+            1
+        },
+        "logic.complete" => 0,
+        "flow.goto" | "flow.run" => fail step_error("this step only works inside a running flow"),
+        "logic.fail" => fail StepError { message: r.expand(n.opt("reason", "Stopped by the flow")) },
+        "logic.extension" => yes(list_has(n.opt("list", ""), extension(r.working))),
+        "logic.size" => {
+            let mb = size_of(r.working)?.to_f64() / 1048576.0
+            let max = number(n, "max_mb", "0")
+            yes(mb >= number(n, "min_mb", "0") && (max <= 0.0 || mb <= max))
+        },
+        "logic.size_compare" => yes(size_of(r.working)? < size_of(r.original)?),
+        "logic.matches" => {
+            let m = try { regex.Matcher.compile(n.opt("pattern", ""), regex.CompileOptions {})? } catch { _ => fail step_error("the pattern is not a valid regular expression") }
+            yes(regex.is_match(m, r.expand(n.opt("text", ""))))
+        },
+        "logic.exists" => yes(exists(r.expand(n.opt("path", "{file.FullName}")))),
+        "logic.var_exists" => yes(r.lookup(n.opt("name", "")).is_some()),
+        "var.set" => {
+            let v = r.expand(n.opt("value", ""))
+            r.vars.insert(n.opt("name", ""), move v)
+            1
+        },
+        "tool.log" => {
+            Monitor.log(r.expand(n.opt("text", "")))
+            1
+        },
+        "tool.sleep" => {
+            let left = number(n, "seconds", "1").to_u64()
+            while left > 0 && !Monitor.cancelled() {
+                try { std.tasks.sleep(std.time.seconds(1))? } catch { std.tasks.Cancelled { .. } => fail step_error("the server is stopping") }
+                left -= 1
+            }
+            1
+        },
+        "tool.command" => command_step(n, r)?,
+        "file.copy" => {
+            copy_safely(r.working, destination(n, r)?)?
+            1
+        },
+        "file.move" => {
+            let to = destination(n, r)?
+            copy_safely(r.working, to)?
+            try { std.sys.Fs.remove(r.working)? } catch { e => fail io_step(e, "copied, but could not remove the source") }
+            r.working = to
+            1
+        },
+        "file.write_text" => {
+            let path = r.expand(n.opt("path", ""))
+            try { std.sys.write_text(path, r.expand(n.opt("text", "")))? } catch { e => fail io_step(e, "could not write $path") }
+            1
+        },
+        "file.replace" => {
+            r.working = replace_original(r.working, r.original, r.trash)?
+            1
+        },
+        "file.reset" => {
+            r.working = r.original.clone()
+            1
+        },
+        "video.codec_is" => {
+            let p = probe(r.working)?
+            let hit = false
+            for s in p.streams { if s.codec_type == "video" && !s.flag("attached_pic") && list_has(n.opt("list", ""), s.codec_name) { hit = true } }
+            yes(hit)
+        },
+        _ => {
+            if n.kind.starts_with("ff.") { builder_step(n, mut r)? }
+            else if file_step(n, mut r)? is .Some(out) { out }
+            else if web_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
+        },
+    }
+}
+
+fn size_of(p: str) -> u64 needs { std.sys.Fs } fails { StepError } {
+    try { std.sys.Fs.stat(p)?.len } catch { e => fail io_step(e, "could not read the size of $p") }
+}
+
+fn destination(n: Node, r: Run) -> str fails { StepError } {
+    let dir = r.expand(n.opt("to", ""))
+    if !dir.starts_with("/") { fail step_error("the destination must be a full path") }
+    let name = r.expand(n.opt("name", "{file.Name}"))
+    if name.contains("/") || name.is_empty() || name == ".." { fail step_error("'$name' is not a file name") }
+    std.path.join(dir, name)
+}
+
+fn remember_video(p: Probe, mut r: Run) {
+    r.vars.insert("video.Duration", "${p.seconds()}")
+    for s in p.streams {
+        if s.codec_type == "video" && !s.flag("attached_pic") {
+            r.vars.insert("video.Codec", s.codec_name.clone())
+            r.vars.insert("video.Width", "${s.width}")
+            r.vars.insert("video.Height", "${s.height}")
+            return
+        }
+    }
+}
+
+/// Runs a program directly, never through a shell, so a file name cannot become a command.
+fn command_step(n: Node, r: Run) -> i64 needs { std.sys.Process, Monitor } fails { StepError } {
+    let program = r.expand(n.opt("program", ""))
+    let cmd = std.sys.command(program)
+    for line in n.opt("args", "").lines() { if !line.is_empty() { std.sys.arg(mut cmd, r.expand(line)) } }
+    std.sys.timeout(mut cmd, number(n, "timeout", "3600").to_u64() * 1_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not run $program") }
+    if !out.stdout.is_empty() { Monitor.log(tail(out.stdout, 4000)) }
+    if !out.stderr.is_empty() { Monitor.log(tail(out.stderr, 4000)) }
+    yes(out.status is .Code { code: 0 })
+}
+

@@ -1,0 +1,370 @@
+/// The FFmpeg Builder steps. Each edits the plan in `Run.builder`; only Run starts ffmpeg.
+namespace bloodflow
+
+pub fn builder_steps() -> Vec<Element> {
+    let next: Vec<str> = ["Next"]
+    let g = "FFmpeg Builder"
+    let kinds: Vec<str> = ["audio", "subtitle"]
+    [
+        el("ff.start", g, "Start", next, []),
+        el("ff.video", g, "Encode video", next, [
+            pick("codec", "Codec", "hevc", ["hevc", "av1", "h264"]),
+            pick("device", "Encode on", "cpu", ["cpu", "nvidia", "intel"]),
+            f("quality", "Quality (lower is better)", "number", "24"),
+            f("preset", "Preset", "text", ""),
+            pick("ten_bit", "10-bit", "no", ["no", "yes"]),
+            pick("skip_same", "Skip if already this codec", "yes", ["yes", "no"]),
+        ]),
+        el("ff.scale", g, "Scale down to height", next, [f("height", "Height", "number", "1080")]),
+        el("ff.crop", g, "Crop black bars", next, []),
+        el("ff.deinterlace", g, "Deinterlace", next, []),
+        el("ff.denoise", g, "Denoise", next, [f("strength", "Strength (1 to 10)", "number", "3")]),
+        el("ff.fps", g, "Set frame rate", next, [f("fps", "Frames per second", "number", "24")]),
+        el("ff.sdr", g, "Convert HDR to SDR", next, []),
+        el("ff.filter", g, "Custom video filter", next, [f("filter", "ffmpeg filter", "text", "")]),
+        el("ff.audio", g, "Convert audio", next, [
+            pick("codec", "Codec", "aac", ["aac", "ac3", "eac3", "opus", "mp3", "flac"]), f("bitrate", "Bitrate per channel (kbit/s)", "number", "64"),
+        ]),
+        el("ff.stereo", g, "Add stereo audio track", next, [pick("codec", "Codec", "aac", ["aac", "ac3", "opus", "mp3"])]),
+        el("ff.normalize", g, "Normalize audio", next, [f("lufs", "Target loudness (LUFS)", "number", "-24")]),
+        el("ff.volume", g, "Change volume", next, [f("percent", "Volume (%)", "number", "100")]),
+        el("ff.remove_lang", g, "Keep only languages", next, [pick("track", "Tracks", "audio", kinds), f("keep", "Languages to keep, separated by commas", "text", "eng,und")]),
+        el("ff.remove", g, "Remove tracks", next, [pick("track", "Tracks", "subtitle", ["subtitle", "audio", "picture", "attachment", "data"])]),
+        el("ff.remove_codec", g, "Remove tracks by codec", next, [pick("track", "Tracks", "subtitle", kinds), f("list", "Codecs, separated by commas", "text", "hdmv_pgs_subtitle,dvd_subtitle")]),
+        el("ff.default", g, "Set default track", next, [pick("track", "Tracks", "audio", kinds), f("language", "Language (empty for none)", "text", "eng")]),
+        el("ff.set_lang", g, "Set missing language", next, [pick("track", "Tracks", "audio", kinds), f("language", "Language", "text", "eng")]),
+        el("ff.titles", g, "Set track titles", next, [pick("track", "Tracks", "audio", kinds), f("title", "Title, using {lang} {codec} {channels}", "text", "{lang} {codec} {channels}")]),
+        el("ff.sort", g, "Sort tracks", next, [pick("track", "Tracks", "audio", kinds), f("languages", "Languages in order", "text", "eng")]),
+        el("ff.trim", g, "Trim", next, [f("start", "Cut from the start (seconds)", "number", "0"), f("end", "Cut from the end (seconds)", "number", "0")]),
+        el("ff.strip_meta", g, "Remove metadata", next, []),
+        el("ff.container", g, "Container", next, [pick("ext", "Container", "mkv", ["mkv", "mp4", "mov", "webm", "ts"])]),
+        el("ff.custom", g, "Custom output options", next, [f("args", "Options, one per line", "area", "")]),
+        el("ff.run", g, "Run", ["Changed", "Not changed"], [pick("decode", "Check by decoding the result", "yes", ["yes", "no"])]),
+    ]
+}
+
+pub fn is_hdr(transfer: str) -> bool { transfer == "smpte2084" || transfer == "arib-std-b67" }
+
+fn video_filter(mut r: Run, filter: str) {
+    if filter.is_empty() { return }
+    for t in mut r.builder.tracks {
+        if t.kind == "video" && !t.removed {
+            t.filters.push(filter.clone())
+            r.builder.changed = true
+        }
+    }
+}
+
+fn audio_filter(mut r: Run, filter: str) {
+    for t in mut r.builder.tracks {
+        if t.kind == "audio" && !t.removed && !t.added {
+            t.filters.push(filter.clone())
+            r.builder.changed = true
+        }
+    }
+}
+
+fn track_title(t: Track, pattern: str) -> str {
+    let channels = match t.channels { 1 => "Mono", 2 => "Stereo", 6 => "5.1", 8 => "7.1", _ => "${t.channels} channels" }
+    pattern.replace("{lang}", t.language).replace("{codec}", t.codec).replace("{channels}", channels).trim()
+}
+
+/// Marks the first track in the wanted language as default. If there is none, nothing changes.
+fn set_default(n: Node, mut r: Run) {
+    let kind = n.opt("track", "audio")
+    let want = n.config.get_cloned("language") ?? "eng"
+    let chosen: Option<u64> = .None
+    for i in 0..r.builder.tracks.len() {
+        if chosen.is_none() && r.builder.tracks[i].kind == kind && !r.builder.tracks[i].removed && r.builder.tracks[i].language == want { chosen = .Some(i) }
+    }
+    if chosen.is_none() && !want.is_empty() { return }
+    for i in 0..r.builder.tracks.len() {
+        if r.builder.tracks[i].kind != kind { continue }
+        let on = chosen is .Some(c) && c == i
+        if r.builder.tracks[i].is_default != on {
+            r.builder.tracks[i].is_default = on
+            r.builder.changed = true
+        }
+    }
+}
+
+/// Moves tracks of one kind into the order of the language list; the rest keep their order after them.
+fn sort_tracks(n: Node, mut r: Run) {
+    let kind = n.opt("track", "audio")
+    let sorted: Vec<Track> = []
+    let slots: Vec<u64> = []
+    for i in 0..r.builder.tracks.len() { if r.builder.tracks[i].kind == kind { slots.push(i) } }
+    let left = slots.clone()
+    for lang in n.opt("languages", "eng").split(",") {
+        for i in slots { if r.builder.tracks[i].language == lang.trim() && left.contains(i) {
+            sorted.push(r.builder.tracks[i].clone())
+            left.retain({ x => x != i })
+        } }
+    }
+    for i in left { sorted.push(r.builder.tracks[i].clone()) }
+    for k in 0..slots.len() {
+        let slot = slots[k]
+        if r.builder.tracks[slot].index != sorted[k].index { r.builder.changed = true }
+        r.builder.tracks[slot] = sorted[k].clone()
+    }
+}
+
+/// Adds a stereo version of the first surround track, unless the file already has a stereo one.
+fn add_stereo(n: Node, mut r: Run) {
+    let from: Option<u64> = .None
+    for i in 0..r.builder.tracks.len() {
+        if r.builder.tracks[i].kind != "audio" || r.builder.tracks[i].removed { continue }
+        if r.builder.tracks[i].channels == 2 { return }
+        if from.is_none() && r.builder.tracks[i].channels > 2 { from = .Some(i) }
+    }
+    if from is .Some(i) {
+        let t = r.builder.tracks[i].clone()
+        t.added = true
+        t.is_default = false
+        t.channels = 2
+        t.title = "Stereo"
+        t.filters = ["aformat=channel_layouts=stereo"]
+        t.codec = n.opt("codec", "aac")
+        t.encode = audio_encoder(t.codec, 2, 96)
+        r.builder.tracks.push(move t)
+        r.builder.changed = true
+    }
+}
+
+/// Samples five places in the film. The largest picture seen wins, so a dark scene cannot
+/// cause a crop into the image.
+fn detect_crop(r: Run) -> Option<str> needs { std.sys.Process, Monitor } fails { StepError } {
+    let (w, h): (u64, u64) = (0, 0)
+    for t in r.builder.tracks { if t.kind == "video" && w == 0 {
+        w = t.width
+        h = t.height
+    } }
+    let (left, top, right, bottom): (u64, u64, u64, u64) = (w, h, 0, 0)
+    for i in 1u64..=5 {
+        let at = r.builder.seconds * i.to_f64() / 6.0
+        let cmd = std.sys.command("ffmpeg")
+        for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-ss", "$at", "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 120_000_000_000)
+        let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not look for black bars") }
+        for line in out.stderr.lines() {
+            let mark = line.find("crop=") ?? line.len()
+            if mark == line.len() { continue }
+            let nums: Vec<u64> = []
+            for part in line[mark + 5..line.len()].clone().trim().split(":") { nums.push(std.num.parse_u64(part) ?? 0) }
+            if nums.len() != 4 || nums[0] == 0 || nums[1] == 0 { continue }
+            left = std.num.min(left, nums[2])
+            top = std.num.min(top, nums[3])
+            right = std.num.max(right, nums[2] + nums[0])
+            bottom = std.num.max(bottom, nums[3] + nums[1])
+        }
+    }
+    if right <= left || bottom <= top { return .None }
+    let (cw, ch) = (right - left, bottom - top)
+    // A few stray pixels are not worth an encode.
+    if w - cw < 8 && h - ch < 8 { return .None }
+    Monitor.log("picture is ${cw}x$ch inside ${w}x$h")
+    .Some("$cw:$ch:$left:$top")
+}
+
+fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Monitor } fails { StepError } {
+    if n.kind == "ff.start" {
+        r.builder = Builder.start(r.working, probe(r.working)?)
+        return 1
+    }
+    if !r.builder.open { fail step_error("add an FFmpeg Builder Start step before ${n.kind}") }
+    match n.kind {
+        "ff.video" => {
+            let codec = n.opt("codec", "hevc")
+            r.builder.wanted = video_encoder(codec, n.opt("device", "cpu"), n.opt("quality", "24"), n.opt("preset", ""), n.opt("ten_bit", "no") == "yes")?
+            for i in 0..r.builder.tracks.len() {
+                if r.builder.tracks[i].kind != "video" { continue }
+                if n.opt("skip_same", "yes") == "yes" && r.builder.tracks[i].codec == codec {
+                    Monitor.log("video is already $codec")
+                    continue
+                }
+                r.builder.tracks[i].encode = r.builder.wanted.clone()
+                r.builder.changed = true
+            }
+        },
+        "ff.scale" => {
+            let h = number(n, "height", "1080").to_u64()
+            for t in mut r.builder.tracks {
+                if t.kind == "video" && t.height > h {
+                    t.filters.push("scale=-2:$h")
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.audio" => {
+            let codec = n.opt("codec", "aac")
+            let per = number(n, "bitrate", "64").to_u64()
+            for i in 0..r.builder.tracks.len() {
+                if r.builder.tracks[i].kind != "audio" || r.builder.tracks[i].codec == codec { continue }
+                r.builder.tracks[i].encode = audio_encoder(codec, r.builder.tracks[i].channels, per)
+                r.builder.changed = true
+            }
+        },
+        "ff.remove_lang" => remove_languages(n, mut r)?,
+        "ff.remove" => {
+            let kind = n.opt("track", "subtitle")
+            for i in 0..r.builder.tracks.len() {
+                if r.builder.tracks[i].kind == kind && !r.builder.tracks[i].removed {
+                    r.builder.tracks[i].removed = true
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.container" => {
+            let ext = n.opt("ext", "mkv")
+            if r.builder.container != ext {
+                r.builder.container = ext
+                r.builder.changed = true
+            }
+        },
+        "ff.custom" => {
+            for line in n.opt("args", "").lines() { if !line.is_empty() { r.builder.custom.push(r.expand(line)) } }
+            r.builder.changed = true
+        },
+        "ff.filter" => video_filter(mut r, r.expand(n.opt("filter", ""))),
+        "ff.deinterlace" => video_filter(mut r, "bwdif=mode=send_frame:deint=interlaced"),
+        "ff.denoise" => video_filter(mut r, "hqdn3d=${number(n, "strength", "3")}"),
+        "ff.fps" => video_filter(mut r, "fps=${number(n, "fps", "24")}"),
+        "ff.crop" => {
+            let found = detect_crop(r)?
+            if found is .Some(c) { video_filter(mut r, "crop=$c") } else { Monitor.log("no black bars found") }
+        },
+        "ff.sdr" => {
+            let hdr = false
+            for t in r.builder.tracks { if t.kind == "video" && is_hdr(t.transfer) { hdr = true } }
+            if hdr {
+                video_filter(mut r, "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+            } else { Monitor.log("the video is not HDR") }
+        },
+        "ff.normalize" => audio_filter(mut r, "loudnorm=I=${number(n, "lufs", "-24")}:TP=-2:LRA=7,aresample=48000"),
+        "ff.volume" => audio_filter(mut r, "volume=${number(n, "percent", "100") / 100.0}"),
+        "ff.stereo" => add_stereo(n, mut r),
+        "ff.default" => set_default(n, mut r),
+        "ff.set_lang" => {
+            for t in mut r.builder.tracks {
+                if t.kind == n.opt("track", "audio") && (t.language.is_empty() || t.language == "und") {
+                    t.language = n.opt("language", "eng")
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.titles" => {
+            for t in mut r.builder.tracks {
+                if t.kind != n.opt("track", "audio") || t.removed { continue }
+                let title = track_title(t, n.opt("title", "{lang} {codec} {channels}"))
+                if title != t.title {
+                    t.title = title
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.sort" => sort_tracks(n, mut r),
+        "ff.remove_codec" => {
+            for t in mut r.builder.tracks {
+                if t.kind == n.opt("track", "subtitle") && !t.removed && list_has(n.opt("list", ""), t.codec) {
+                    t.removed = true
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.strip_meta" => {
+            r.builder.strip_metadata = true
+            r.builder.changed = true
+        },
+        "ff.trim" => {
+            let from = number(n, "start", "0")
+            let left = r.builder.seconds - from - number(n, "end", "0")
+            if left <= 0.0 { fail step_error("trimming would leave nothing of the file") }
+            if left < r.builder.seconds {
+                r.builder.before.push("-ss")
+                r.builder.before.push("$from")
+                r.builder.before.push("-t")
+                r.builder.before.push("$left")
+                r.builder.seconds = left
+                r.builder.changed = true
+            }
+        },
+        "ff.run" => return run_builder(n, mut r)?,
+        _ => fail step_error("this version does not know the step ${n.kind}"),
+    }
+    1
+}
+
+/// Never removes the last track of a kind: a film left without sound is worse than a spare language.
+fn remove_languages(n: Node, mut r: Run) needs { Monitor } fails { StepError } {
+    let kind = n.opt("track", "audio")
+    let keep = n.opt("keep", "eng,und")
+    let matches: u64 = 0
+    for t in r.builder.tracks {
+        if t.kind == kind && !t.removed && list_has(keep, if t.language.is_empty() { "und" } else { t.language.clone() }) { matches += 1 }
+    }
+    if matches == 0 && kind == "audio" {
+        Monitor.log("no audio track is in $keep, so all of them stay")
+        return
+    }
+    for i in 0..r.builder.tracks.len() {
+        let lang = if r.builder.tracks[i].language.is_empty() { "und" } else { r.builder.tracks[i].language.clone() }
+        if r.builder.tracks[i].kind == kind && !r.builder.tracks[i].removed && !list_has(keep, lang) {
+            r.builder.tracks[i].removed = true
+            r.builder.changed = true
+        }
+    }
+}
+
+fn video_encoder(codec: str, device: str, quality: str, preset: str, ten_bit: bool) -> Vec<str> needs { std.tasks.Tasks } fails { StepError } {
+    let a: Vec<str> = []
+    match device {
+        "cpu" => {
+            a.push(match codec { "hevc" => "libx265", "av1" => "libsvtav1", "h264" => "libx264", _ => fail step_error("unknown codec $codec") })
+            a.push("-crf")
+        },
+        "nvidia" => {
+            a.push("${codec}_nvenc")
+            a.push("-cq")
+        },
+        "intel" => {
+            a.push("${codec}_qsv")
+            a.push("-global_quality")
+        },
+        "vaapi" => fail step_error("VAAPI encoding is not built yet"),
+        _ => fail step_error("unknown device $device"),
+    }
+    a.push(quality.clone())
+    if !preset.is_empty() {
+        a.push("-preset")
+        a.push(preset.clone())
+    }
+    // x265 prints its settings at error level, which would hide real errors in the file's log.
+    // Where a container blocks NUMA calls it also finds no thread pool, and runs 2.5 times slower
+    // unless told how many threads to use.
+    if device == "cpu" && codec == "hevc" {
+        a.push("-x265-params")
+        a.push("log-level=error:pools=${std.num.max(std.tasks.Tasks.width(), 1)}")
+    }
+    if ten_bit {
+        a.push("-pix_fmt")
+        a.push(if device == "cpu" { "yuv420p10le" } else { "p010le" })
+    }
+    a
+}
+
+fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if !r.builder.changed {
+        Monitor.log("nothing to change")
+        r.builder = Builder.empty()
+        return 2
+    }
+    if r.builder.kept() == 0 { fail step_error("every track would be removed") }
+    r.builder.prepare()?
+    let out = r.scratch(r.builder.container.clone())
+    let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds)?
+    verify_output(out, r.builder.seconds, r.builder.kept(), n.opt("decode", "yes") == "yes")?
+    Monitor.log("made ${size_of(out)?} bytes from ${size_of(r.working)?}")
+    r.working = out
+    r.builder = Builder.empty()
+    1
+}

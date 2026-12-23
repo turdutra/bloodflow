@@ -1,0 +1,227 @@
+/// File, archive, script and checking steps.
+namespace bloodflow
+
+pub fn file_steps() -> Vec<Element> {
+    let yes_no: Vec<str> = ["Yes", "No"]
+    let next: Vec<str> = ["Next"]
+    [
+        el("logic.folder_exists", "Logic", "Folder exists", yes_no, [f("path", "Folder", "text", "{folder.FullName}")]),
+        el("logic.var_matches", "Logic", "Variable matches", yes_no, [f("name", "Variable", "text", ""), f("pattern", "Regular expression", "text", "")]),
+        el("logic.reason", "Logic", "Failure reason matches", yes_no, [f("pattern", "Regular expression", "text", "")]),
+        el("logic.age", "Logic", "File is older than", yes_no, [f("days", "Days", "number", "30")]),
+        el("logic.random", "Logic", "Random choice", yes_no, [f("percent", "Chance of Yes (%)", "number", "50")]),
+        el("logic.docker", "Logic", "Running in a container", yes_no, []),
+        el("logic.temp", "Logic", "Is a temporary file", yes_no, []),
+        el("logic.hard_links", "Logic", "Original has hard links", yes_no, []),
+        el("logic.video", "Logic", "Video resolution at least", yes_no, [f("height", "Height", "number", "1080")]),
+        el("logic.hdr", "Logic", "Video is HDR", yes_no, []),
+        el("logic.subtitles", "Logic", "Has subtitles in language", yes_no, [f("language", "Language (empty for any)", "text", "")]),
+        el("logic.audio_codec", "Logic", "Audio codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "aac")]),
+        el("file.create_folder", "Files", "Create folder", next, [f("path", "Folder", "text", "")]),
+        el("file.rename", "Files", "Rename working file", next, [f("name", "New name", "text", "{file.NameNoExtension}.{ext}")]),
+        el("file.rename_pattern", "Files", "Replace text in file name", next, [f("pattern", "Regular expression", "text", ""), f("with", "Replace with", "text", "")]),
+        el("file.set_working", "Files", "Set working file", next, [f("path", "Path", "text", "")]),
+        el("file.delete_original", "Files", "Move original to trash", next, []),
+        el("file.delete_empty", "Files", "Delete original's folder if empty", ["Deleted", "Not empty"], []),
+        el("file.touch", "Files", "Set modified time to now", next, []),
+        el("file.library_copy", "Files", "Copy keeping library folders", next, [f("to", "Destination folder", "text", "")]),
+        el("file.zip", "Files", "Zip working file", next, []),
+        el("file.unpack", "Files", "Unpack archive", next, [f("to", "Destination folder", "text", "")]),
+        el("tool.checksum", "Tools", "Checksum", next, [pick("kind", "Kind", "sha256", ["md5", "sha1", "sha256", "sha512"])]),
+        el("tool.log_vars", "Tools", "Write all variables to log", next, []),
+        el("tool.script", "Tools", "Script", ["Exit code 0", "Exit code 1", "Exit code 2"], [
+            pick("language", "Language", "sh", ["sh", "bash", "python3", "node"]),
+            f("code", "Code. BF_FILE in the environment is the file; print var:name=value to set a variable", "area", ""),
+            f("timeout", "Time limit (seconds)", "number", "3600"),
+        ]),
+    ]
+}
+
+fn matches_text(pattern: str, text: str) -> bool fails { StepError } {
+    let m = try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { _ => fail step_error("'$pattern' is not a valid regular expression") }
+    regex.is_match(m, text)
+}
+
+/// `.None` means the step belongs to someone else.
+pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Monitor } fails { StepError } {
+    let out: i64 = match n.kind {
+        "logic.folder_exists" => {
+            let p = r.expand(n.opt("path", ""))
+            let is_dir: bool = try { std.sys.Fs.stat(p)?.kind is .Dir } catch { _ => false }
+            yes(is_dir)
+        },
+        "logic.var_matches" => yes(matches_text(n.opt("pattern", ""), r.lookup(n.opt("name", "")) ?? "")?),
+        "logic.reason" => yes(matches_text(n.opt("pattern", ""), r.fail_reason)?),
+        "logic.age" => {
+            let st = try { std.sys.Fs.stat(r.original)? } catch { e => fail io_step(e, "could not read the file's date") }
+            yes((std.sys.Clock.wall().ns - st.modified.ns).to_f64() / 86_400_000_000_000.0 >= number(n, "days", "30"))
+        },
+        "logic.random" => {
+            let b = try { std.sys.Random.bytes(2)? } catch { _ => fail step_error("no random numbers available") }
+            yes((b[0].to_f64() * 256.0 + b[1].to_f64()) / 655.36 < number(n, "percent", "50"))
+        },
+        "logic.docker" => yes(exists("/.dockerenv") || exists("/run/.containerenv")),
+        "logic.temp" => yes(r.working.starts_with("${r.temp}/")),
+        "logic.hard_links" => {
+            let count = std.num.parse_u64(capture("stat", ["-c", "%h", "--", r.original.clone()], 30)?.trim()) ?? 1
+            yes(count > 1)
+        },
+        "logic.video" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "video" && !s.flag("attached_pic") && s.height.to_f64() >= number(n, "height", "1080") })),
+        "logic.hdr" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "video" && is_hdr(s.color_transfer) })),
+        "logic.subtitles" => {
+            let want = n.opt("language", "")
+            yes(probe(r.working)?.streams.any({ s => s.codec_type == "subtitle" && (want.is_empty() || s.tag("language") == want) }))
+        },
+        "logic.audio_codec" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "audio" && list_has(n.opt("list", ""), s.codec_name) })),
+        "file.create_folder" => {
+            try { std.sys.Fs.make_dir_all(full_path(r.expand(n.opt("path", "")))?)? } catch {
+                std.sys.IoError { kind, path } => fail io_step(std.sys.io(kind, path), "could not make the folder"),
+                StepError { message } => fail StepError { message },
+            }
+            1
+        },
+        "file.rename" => {
+            rename_working(r.expand(n.opt("name", "")), mut r)?
+            1
+        },
+        "file.rename_pattern" => {
+            let m = try { regex.Matcher.compile(n.opt("pattern", ""), regex.CompileOptions {})? } catch { _ => fail step_error("the pattern is not a valid regular expression") }
+            let name = file_name(r.working)
+            let made = ""
+            let at: u64 = 0
+            for s in regex.find_all(m, name).view_of() {
+                made.push(name[at..s.lo])
+                made.push(n.opt("with", ""))
+                at = s.hi
+            }
+            made.push(name[at..name.len()])
+            rename_working(made, mut r)?
+            1
+        },
+        "file.set_working" => {
+            let p = full_path(r.expand(n.opt("path", "")))?
+            if !exists(p) { fail step_error("$p does not exist") }
+            r.working = p
+            1
+        },
+        "file.delete_original" => {
+            Monitor.log("original kept at ${keep_in_trash(r.original, r.trash)?}")
+            try { std.sys.Fs.remove(r.original)? } catch { e => fail io_step(e, "could not remove the original") }
+            1
+        },
+        "file.delete_empty" => {
+            let dir = parent_dir(r.original)
+            // The library's own folder always stays. rmdir refuses a folder with anything in it, so a
+            // file that arrives at the last moment is safe; listing first and then removing is not.
+            if dir == r.library_root || !dir.starts_with("${r.library_root}/") { 2 } else {
+                try {
+                    let _ = capture("rmdir", ["--", dir], 30)?
+                    1
+                } catch { StepError { message } => {
+                    Monitor.log("folder kept: $message")
+                    2
+                } }
+            }
+        },
+        "file.touch" => {
+            try { std.sys.Fs.set_times(r.working, .Omit, .Now)? } catch { e => fail io_step(e, "could not change the time") }
+            1
+        },
+        "file.library_copy" => {
+            let to = full_path(r.expand(n.opt("to", "")))?
+            let below = if r.original.starts_with("${r.library_root}/") { parent_dir(r.original[r.library_root.len() + 1..r.original.len()].clone()) } else { "" }
+            let name = if r.working == r.original { file_name(r.original) } else { "${stem(r.original)}.${extension(r.working)}" }
+            let dir = if below.is_empty() || below == "/" || below == "." { to } else { std.path.join(to, below) }
+            copy_safely(r.working, std.path.join(dir, name))?
+            1
+        },
+        "file.zip" => {
+            let made = r.scratch("zip")
+            let _ = capture("python3", ["-I", "-c", ZIP_ONE, r.working.clone(), made.clone()], 86400)?
+            r.working = made
+            1
+        },
+        "file.unpack" => {
+            let to = full_path(r.expand(n.opt("to", "")))?
+            let _ = capture("python3", ["-I", "-c", UNPACK, r.working.clone(), to], 86400)?
+            1
+        },
+        "tool.checksum" => {
+            let kind = n.opt("kind", "sha256")
+            if !list_has("md5,sha1,sha256,sha512", kind) { fail step_error("unknown checksum $kind") }
+            let line = capture("${kind}sum", ["--", r.working.clone()], 86400)?
+            // sha256sum starts a line with a backslash when the name has unusual characters.
+            let sum = line.split(" ").get(0) ?? ""
+            let clean = if sum.starts_with("\\") { sum[1..sum.len()].clone() } else { sum }
+            Monitor.log("$kind $clean")
+            r.vars.insert("checksum.$kind", move clean)
+            1
+        },
+        "tool.log_vars" => {
+            r.vars.for_each({ k, v => Monitor.log("$k = $v") })
+            1
+        },
+        "tool.script" => script_step(n, mut r)?,
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+const ZIP_ONE: str = "import sys,zipfile,os\nz=zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED)\nz.write(sys.argv[1],os.path.basename(sys.argv[1]))\nz.close()"
+/// The `data` filter and the check below keep an archive from writing outside the folder.
+const UNPACK: str = "import sys,tarfile,zipfile,os\ns,d=sys.argv[1:]\nos.makedirs(d,exist_ok=True)\nr=os.path.realpath(d)\nif zipfile.is_zipfile(s):\n  z=zipfile.ZipFile(s)\n  for n in z.namelist():\n    if not os.path.realpath(os.path.join(r,n)).startswith(r+os.sep): sys.exit('unsafe name in archive: '+n)\n  z.extractall(r)\nelif tarfile.is_tarfile(s): tarfile.open(s).extractall(r,filter='data')\nelse: sys.exit('not a zip or tar archive')"
+
+pub fn full_path(p: str) -> str fails { StepError } {
+    if !p.starts_with("/") || p == "/" { fail step_error("'$p' must be a full path") }
+    p.clone()
+}
+
+/// Renames inside the scratch folder. The original is never renamed in place: it is copied first.
+fn rename_working(name: str, mut r: Run) needs { std.sys.Fs } fails { StepError } {
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." { fail step_error("'$name' is not a file name") }
+    if name == file_name(r.working) { return }
+    r.serial += 1
+    let to = std.path.join(std.path.join(r.temp, "named-${r.serial}"), name)
+    if r.working.starts_with("${r.temp}/") {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir(to))?
+            std.sys.Fs.rename(r.working, to)?
+        } catch { e => fail io_step(e, "could not rename the file") }
+    } else { copy_safely(r.working, to)? }
+    r.working = to
+}
+
+/// Values reach the script through its environment, never pasted into its code.
+fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let language = n.opt("language", "sh")
+    if !list_has("sh,bash,python3,node", language) { fail step_error("unknown script language $language") }
+    let path = r.scratch("script")
+    try { std.sys.write_text(path, n.opt("code", ""))? } catch { e => fail io_step(e, "could not write the script") }
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "BF_FILE=${r.working}")
+    std.sys.arg(mut cmd, "BF_ORIGINAL=${r.original}")
+    std.sys.arg(mut cmd, "BF_LIBRARY=${r.library_root}")
+    std.sys.arg(mut cmd, "BF_TEMP=${r.temp}")
+    std.sys.arg(mut cmd, language)
+    std.sys.arg(mut cmd, path)
+    std.sys.in_dir(mut cmd, r.temp)
+    std.sys.timeout(mut cmd, number(n, "timeout", "3600").to_u64() * 1_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not run the script") }
+    for line in out.stdout.lines() {
+        let eq = line.find("=") ?? line.len()
+        if line.starts_with("var:") && eq < line.len() {
+            r.vars.insert(line[4..eq].clone(), line[eq + 1..line.len()].clone())
+        } else if line.starts_with("file:") {
+            let p = line[5..line.len()].clone()
+            if !exists(p) { fail step_error("the script chose $p, which does not exist") }
+            r.working = p
+        } else { Monitor.log(line) }
+    }
+    if !out.stderr.is_empty() { Monitor.log(tail(out.stderr, 4000)) }
+    match out.status {
+        .Code { code: 0 } => 1,
+        .Code { code: 1 } => 2,
+        .Code { code: 2 } => 3,
+        _ => fail step_error("the script ended with ${out.status}"),
+    }
+}

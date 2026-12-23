@@ -1,0 +1,160 @@
+/// Everything that is kept: flows, libraries and the file queue.
+namespace bloodflow
+
+@derive(sql.Row, std.Json)
+pub struct FlowRow { id: i64 = 0, name: str, doc: str }
+
+@derive(sql.Row, std.Json)
+pub struct Library {
+    id: i64 = 0,
+    name: str,
+    path: str,
+    flow_id: i64,
+    enabled: bool = true,
+    /// Comma-separated; empty takes every file.
+    extensions: str = "",
+    /// A path matching this regular expression is ignored.
+    exclude: str = "",
+    /// A file must be untouched for this long, so a copy in progress is not picked up.
+    settle_s: i64 = 60,
+    scan_s: i64 = 300,
+    /// Higher goes first.
+    priority: i64 = 0,
+    /// See `open_at`; empty means always.
+    schedule: str = "",
+}
+
+/// `status` is queued, processing, done, failed or cancelled.
+@derive(sql.Row, std.Json)
+pub struct FileRow {
+    id: i64,
+    library_id: i64,
+    path: str,
+    status: str,
+    size_before: i64,
+    size_after: i64,
+    reason: str,
+    added: i64,
+    started: i64,
+    finished: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct StatusCount { status: str, files: i64 }
+
+@derive(sql.Row, std.Json)
+pub struct Savings { before: i64, after: i64 }
+
+@derive(sql.Row)
+struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64 }
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "start", up: r#"
+CREATE TABLE flows(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, doc TEXT NOT NULL);
+CREATE TABLE libraries(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, path TEXT NOT NULL,
+  flow_id INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, extensions TEXT NOT NULL DEFAULT '',
+  exclude TEXT NOT NULL DEFAULT '', settle_s INTEGER NOT NULL DEFAULT 60, scan_s INTEGER NOT NULL DEFAULT 300,
+  priority INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE files(id INTEGER PRIMARY KEY AUTOINCREMENT, library_id INTEGER NOT NULL, path TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, size_seen INTEGER NOT NULL, mtime_seen INTEGER NOT NULL,
+  size_before INTEGER NOT NULL DEFAULT 0, size_after INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+  added INTEGER NOT NULL, started INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX files_by_status ON files(status, priority, id);
+"# },
+        sql.Migration { version: 2, name: "schedules and settings", up: r#"
+ALTER TABLE libraries ADD COLUMN schedule TEXT NOT NULL DEFAULT '';
+CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+"# },
+    ]
+}
+
+const FILE_COLS: str = "id, library_id, path, status, size_before, size_after, reason, added, started, finished"
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn flows() -> Vec<FlowRow> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, doc FROM flows ORDER BY name".query_as<FlowRow>()? }
+
+pub fn flow_doc(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { sql"SELECT doc FROM flows WHERE id = $id".scalar_opt<str>()? }
+
+pub fn save_flow(row: FlowRow) -> i64 needs { sql.Db } fails { sql.Error } {
+    if row.id == 0 { return sql"INSERT INTO flows(name, doc) VALUES(${row.name}, ${row.doc}) RETURNING id".returning_one<IdRow>()?.id }
+    let _ = sql"UPDATE flows SET name = ${row.name}, doc = ${row.doc} WHERE id = ${row.id}".exec()?
+    row.id
+}
+
+@derive(sql.Row) struct IdRow { id: i64 }
+
+pub fn delete_flow(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM flows WHERE id = $id".exec()? }
+
+pub fn libraries() -> Vec<Library> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule FROM libraries ORDER BY name".query_as<Library>()?
+}
+
+pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
+    if l.id == 0 {
+        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}) RETURNING id".returning_one<IdRow>()?.id
+    }
+    let _ = sql"UPDATE libraries SET name = ${l.name}, path = ${l.path}, flow_id = ${l.flow_id}, enabled = ${l.enabled}, extensions = ${l.extensions}, exclude = ${l.exclude}, settle_s = ${l.settle_s}, scan_s = ${l.scan_s}, priority = ${l.priority}, schedule = ${l.schedule} WHERE id = ${l.id}".exec()?
+    l.id
+}
+
+/// Forgets the library and its queue. Files on disk are not touched.
+pub fn delete_library(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM files WHERE library_id = $id AND status <> 'processing'".exec()?
+    let _ = sql"DELETE FROM libraries WHERE id = $id".exec()?
+}
+
+/// Queues a file the first time it is seen, and again when it has changed since it was handled.
+pub fn offer(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    if sql"SELECT id, status, size_seen, mtime_seen FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
+        if s.status == "processing" || (s.size_seen == size && s.mtime_seen == mtime) { return false }
+        let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
+        return s.status != "queued"
+    }
+    let _ = sql"INSERT INTO files(library_id, path, status, priority, size_seen, mtime_seen, size_before, added) VALUES(${l.id}, $path, 'queued', ${l.priority}, $size, $mtime, $size, $now)".exec()?
+    true
+}
+
+/// Takes the next file. One statement, so two workers never get the same one.
+pub fn claim() -> Option<FileRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let ids = open_libraries()?
+    if ids.is_empty() { return .None }
+    sql"UPDATE files SET status = 'processing', started = $now, finished = 0, reason = '' WHERE id = (SELECT f.id FROM files f JOIN libraries l ON l.id = f.library_id WHERE f.status = 'queued' AND l.id IN ${sql.list(ids)} ORDER BY f.priority DESC, f.id LIMIT 1) RETURNING ${sql.unsafe_raw(FILE_COLS)}".returning_opt<FileRow>()?
+}
+
+/// Records the result, and the file as the flow left it, so the next scan does not queue it again.
+pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64, mtime: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"DELETE FROM files WHERE path = $path AND id <> $id".exec()?
+    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, finished = $now WHERE id = $id".exec()?
+}
+
+/// After a crash or restart, whatever was being processed goes back in the queue.
+pub fn requeue_interrupted() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE files SET status = 'queued' WHERE status = 'processing'".exec()?
+}
+
+pub fn set_queued(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE files SET status = 'queued', reason = '' WHERE id = $id AND status <> 'processing'".exec()?
+}
+
+pub fn forget_file(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM files WHERE id = $id AND status <> 'processing'".exec()?
+}
+
+pub fn files(status: str) -> Vec<FileRow> needs { sql.Db } fails { sql.Error } {
+    let cols = sql.unsafe_raw(FILE_COLS)
+    if status.is_empty() { return sql"SELECT $cols FROM files ORDER BY finished DESC, id DESC LIMIT 500".query_as<FileRow>()? }
+    sql"SELECT $cols FROM files WHERE status = $status ORDER BY finished DESC, id DESC LIMIT 500".query_as<FileRow>()?
+}
+
+pub fn counts() -> Vec<StatusCount> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT status, count(*) AS files FROM files GROUP BY status".query_as<StatusCount>()?
+}
+
+pub fn savings() -> Savings needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(SUM(size_before), 0) AS before, COALESCE(SUM(size_after), 0) AS after FROM files WHERE status = 'done'".query_one<Savings>()?
+}

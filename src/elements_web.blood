@@ -1,0 +1,173 @@
+/// Steps that talk to other services: notifications, media servers, Radarr and Sonarr.
+/// They use the system's curl, because Blood's own TLS is unaudited.
+namespace bloodflow
+
+pub fn web_steps() -> Vec<Element> {
+    let next: Vec<str> = ["Next"]
+    let found: Vec<str> = ["Found", "Not found"]
+    let title = f("title", "Title", "text", "BloodFlow")
+    let message = f("message", "Message", "area", "{file.Orig.FileName} is done")
+    let server = f("url", "Server address", "text", "http://")
+    let key = f("token", "API key", "password", "")
+    let from = f("map_from", "Path here (only if the server sees another path)", "text", "")
+    let to = f("map_to", "Path on that server", "text", "")
+    [
+        el("web.request", "Web", "Web request", ["Success", "Error status"], [
+            pick("method", "Method", "GET", ["GET", "POST", "PUT", "DELETE"]), f("url", "Address", "text", "https://"),
+            f("headers", "Headers, one per line", "area", ""), f("body", "Body", "area", ""),
+        ]),
+        el("notify.discord", "Notify", "Discord", next, [f("url", "Webhook address", "password", ""), message.clone()]),
+        el("notify.gotify", "Notify", "Gotify", next, [server.clone(), key.clone(), title.clone(), message.clone()]),
+        el("notify.ntfy", "Notify", "ntfy", next, [f("url", "Topic address", "text", "https://ntfy.sh/"), title.clone(), message.clone()]),
+        el("notify.telegram", "Notify", "Telegram", next, [f("token", "Bot token", "password", ""), f("chat", "Chat id", "text", ""), message.clone()]),
+        el("notify.pushover", "Notify", "Pushover", next, [f("token", "App token", "password", ""), f("user", "User key", "password", ""), title.clone(), message.clone()]),
+        el("notify.pushbullet", "Notify", "Pushbullet", next, [key.clone(), title.clone(), message.clone()]),
+        el("notify.apprise", "Notify", "Apprise", next, [f("url", "Notify address, such as http://apprise:8000/notify/key", "text", ""), title.clone(), message.clone()]),
+        el("server.jellyfin", "Media servers", "Jellyfin: update item", next, [server.clone(), key.clone(), from.clone(), to.clone()]),
+        el("server.emby", "Media servers", "Emby: update item", next, [server.clone(), key.clone(), from.clone(), to.clone()]),
+        el("server.plex", "Media servers", "Plex: scan folder", next, [server.clone(), key.clone(), f("section", "Library section number", "number", "1"), from.clone(), to.clone()]),
+        el("arr.radarr_lookup", "Media servers", "Radarr: find movie", found, [server.clone(), key.clone(), from.clone(), to.clone()]),
+        el("arr.radarr_rescan", "Media servers", "Radarr: rescan movie", next, [server.clone(), key.clone()]),
+        el("arr.sonarr_lookup", "Media servers", "Sonarr: find series", found, [server.clone(), key.clone(), from.clone(), to.clone()]),
+        el("arr.sonarr_rescan", "Media servers", "Sonarr: rescan series", next, [server.clone(), key.clone()]),
+    ]
+}
+
+pub struct WebCall { method: str, url: str, headers: Vec<str>, body: str }
+
+pub struct WebAnswer { status: u64, body: str }
+
+/// Quotes a value for a curl config file.
+pub fn curl_quote(s: str) -> str {
+    let out = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$out\""
+}
+
+/// Sends one request. The address and headers may hold secrets, so they go in a private file in the
+/// run's folder rather than on the command line, and never in the log.
+pub fn send(c: WebCall, mut r: Run) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    if !c.url.starts_with("http://") && !c.url.starts_with("https://") { fail step_error("the address must start with http:// or https://") }
+    let conf = "url = ${curl_quote(c.url)}\nrequest = ${curl_quote(c.method)}\n"
+    for h in c.headers {
+        if h.contains("\n") || h.contains("\r") { fail step_error("a header cannot contain a line break") }
+        // Without this, curl would read a value starting with @ as a file name.
+        if h.starts_with("@") { fail step_error("a header cannot start with @") }
+        conf.push("header = ${curl_quote(h)}\n")
+    }
+    let folder = std.path.join(r.temp, "web")
+    let conf_path = std.path.join(folder, "request")
+    let body_path = std.path.join(folder, "body")
+    try {
+        if !exists(folder) {
+            std.sys.Fs.make_dir_all(r.temp)?
+            std.sys.Fs.create_dir_mode(folder, 448)?
+        }
+        if !c.body.is_empty() {
+            std.sys.write_text(body_path, c.body)?
+            conf.push("data-binary = ${curl_quote("@$body_path")}\n")
+        }
+        std.sys.write_text(conf_path, conf)?
+    } catch { e => fail io_step(e, "could not prepare the request") }
+    let raw = capture("curl", ["-q", "-sS", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "67108864", "-w", "\n%{http_code}", "-K", conf_path], 70)?
+    let cut: u64 = 0
+    for i in 0..raw.len() { if raw.byte(i) == '\n' { cut = i } }
+    WebAnswer { status: std.num.parse_u64(raw[cut..raw.len()].clone().trim()) ?? 0, body: raw[0..cut].clone() }
+}
+
+fn must_work(a: WebAnswer, who: str) fails { StepError } {
+    if a.status < 200 || a.status > 299 { fail step_error("$who answered ${a.status}: ${tail(a.body, 300)}") }
+}
+
+fn q(s: str) -> str { std.json.encode(s) }
+
+fn base(n: Node) -> str {
+    let u = n.opt("url", "").trim()
+    if u.ends_with("/") { u[0..u.len() - 1].clone() } else { u }
+}
+
+/// The path as another server sees it.
+fn mapped(n: Node, path: str) -> str {
+    let from = n.opt("map_from", "")
+    if from.is_empty() || !path.starts_with(from) { return path.clone() }
+    "${n.opt("map_to", "")}${path[from.len()..path.len()].clone()}"
+}
+
+fn url_part(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' { b.push_byte(c) } else {
+            b.push_byte('%')
+            b.push_byte(hex.byte((c >> 4).to_u64()))
+            b.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+const JSON: str = "Content-Type: application/json"
+
+@derive(std.Json) struct ArrLanguage { name: str = "" }
+
+@derive(std.Json)
+struct ArrItem { id: i64, title: str = "", path: str = "", year: i64 = 0, originalLanguage: Option<ArrLanguage> = .None }
+
+pub fn web_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let text = r.expand(n.opt("message", ""))
+    let title = r.expand(n.opt("title", "BloodFlow"))
+    let token = n.opt("token", "")
+    let post: Option<WebCall> = match n.kind {
+        "web.request" => {
+            let headers: Vec<str> = []
+            for h in n.opt("headers", "").lines() { if !h.is_empty() { headers.push(r.expand(h)) } }
+            let a = send(WebCall { method: n.opt("method", "GET"), url: r.expand(n.opt("url", "")), headers, body: r.expand(n.opt("body", "")) }, mut r)?
+            Monitor.log("status ${a.status}")
+            let ok = a.status >= 200 && a.status <= 299
+            r.vars.insert("web.Status", "${a.status}")
+            r.vars.insert("web.Body", tail(a.body, 65536))
+            return .Some(yes(ok))
+        },
+        "notify.discord" => .Some(WebCall { method: "POST", url: n.opt("url", ""), headers: [JSON], body: "{\"content\":${q(text)},\"allowed_mentions\":{\"parse\":[]}}" }),
+        "notify.gotify" => .Some(WebCall { method: "POST", url: "${base(n)}/message", headers: [JSON, "X-Gotify-Key: $token"], body: "{\"title\":${q(title)},\"message\":${q(text)}}" }),
+        "notify.ntfy" => .Some(WebCall { method: "POST", url: "${n.opt("url", "")}?title=${url_part(title)}", headers: [], body: text.clone() }),
+        "notify.telegram" => .Some(WebCall { method: "POST", url: "https://api.telegram.org/bot$token/sendMessage", headers: [JSON], body: "{\"chat_id\":${q(n.opt("chat", ""))},\"text\":${q(text)}}" }),
+        "notify.pushover" => .Some(WebCall { method: "POST", url: "https://api.pushover.net/1/messages.json", headers: [JSON], body: "{\"token\":${q(token)},\"user\":${q(n.opt("user", ""))},\"title\":${q(title)},\"message\":${q(text)}}" }),
+        "notify.pushbullet" => .Some(WebCall { method: "POST", url: "https://api.pushbullet.com/v2/pushes", headers: [JSON, "Access-Token: $token"], body: "{\"type\":\"note\",\"title\":${q(title)},\"body\":${q(text)}}" }),
+        "notify.apprise" => .Some(WebCall { method: "POST", url: n.opt("url", ""), headers: [JSON], body: "{\"title\":${q(title)},\"body\":${q(text)}}" }),
+        "server.jellyfin" | "server.emby" => .Some(WebCall { method: "POST", url: "${base(n)}/Library/Media/Updated", headers: [JSON, "X-Emby-Token: $token"], body: "{\"Updates\":[{\"Path\":${q(mapped(n, r.working))},\"UpdateType\":\"Modified\"}]}" }),
+        "server.plex" => .Some(WebCall { method: "GET", url: "${base(n)}/library/sections/${number(n, "section", "1").to_u64()}/refresh?path=${url_part(mapped(n, parent_dir(r.working)))}", headers: ["X-Plex-Token: $token"], body: "" }),
+        "arr.radarr_lookup" => return .Some(arr_lookup(n, mut r, "movie")?),
+        "arr.sonarr_lookup" => return .Some(arr_lookup(n, mut r, "series")?),
+        "arr.radarr_rescan" => .Some(arr_command(n, r, "movie", "RescanMovie", "movieId")?),
+        "arr.sonarr_rescan" => .Some(arr_command(n, r, "series", "RescanSeries", "seriesId")?),
+        _ => .None,
+    }
+    let .Some(call) = post else { return .None }
+    must_work(send(call, mut r)?, n.kind)?
+    .Some(1)
+}
+
+/// Finds the entry whose folder holds the original file, and remembers its id and language.
+fn arr_lookup(n: Node, mut r: Run, what: str) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let a = send(WebCall { method: "GET", url: "${base(n)}/api/v3/$what", headers: ["X-Api-Key: ${n.opt("token", "")}"], body: "" }, mut r)?
+    must_work(a, what)?
+    let all = try { std.json.decode<Vec<ArrItem>>(a.body)? } catch { _ => fail step_error("the $what list could not be read") }
+    let file = mapped(n, r.original)
+    for item in all {
+        if item.path.is_empty() || !file.starts_with("${item.path}/") { continue }
+        r.vars.insert("$what.Id", "${item.id}")
+        r.vars.insert("$what.Title", item.title.clone())
+        r.vars.insert("$what.Year", "${item.year}")
+        if item.originalLanguage is .Some(l) { r.vars.insert("$what.OriginalLanguage", l.name.clone()) }
+        Monitor.log("found ${item.title}")
+        return 1
+    }
+    2
+}
+
+fn arr_command(n: Node, r: Run, what: str, command: str, field: str) -> WebCall fails { StepError } {
+    let .Some(id) = r.lookup("$what.Id") else { fail step_error("put a find step before this one") }
+    let number = try { std.num.parse_i64(id)? } catch { _ => fail step_error("$what.Id is not a number") }
+    WebCall { method: "POST", url: "${base(n)}/api/v3/command", headers: [JSON, "X-Api-Key: ${n.opt("token", "")}"], body: "{\"name\":\"$command\",\"$field\":$number}" }
+}

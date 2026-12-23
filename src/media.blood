@@ -1,0 +1,133 @@
+/// Reading media files with ffprobe, and running ffmpeg with live progress.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct ProbeStream {
+    index: u64,
+    codec_type: str = "",
+    codec_name: str = "",
+    width: u64 = 0,
+    height: u64 = 0,
+    channels: u64 = 0,
+    codec_tag_string: str = "",
+    pix_fmt: str = "",
+    color_transfer: str = "",
+    avg_frame_rate: str = "",
+    disposition: Option<Map<str, i64>> = .None,
+    tags: Option<Map<str, str>> = .None,
+}
+
+@derive(std.Json)
+pub struct ProbeFormat { duration: str = "0", size: str = "0", bit_rate: str = "0", format_name: str = "" }
+
+@derive(std.Json)
+pub struct Probe { streams: Vec<ProbeStream>, format: ProbeFormat }
+
+pub fn Probe.seconds(p: Probe) -> f64 { std.num.parse_f64(p.format.duration) ?? 0.0 }
+
+pub fn Probe.count(p: Probe, kind: str) -> u64 {
+    let n: u64 = 0
+    for s in p.streams { if s.codec_type == kind { n += 1 } }
+    n
+}
+
+pub fn ProbeStream.tag(s: ProbeStream, key: str) -> str {
+    if s.tags is .Some(t) { t.get_cloned(key) ?? "" } else { "" }
+}
+
+pub fn ProbeStream.flag(s: ProbeStream, key: str) -> bool {
+    if s.disposition is .Some(d) { (d.get_cloned(key) ?? 0) == 1 } else { false }
+}
+
+const SECOND_NS: u64 = 1_000_000_000
+
+/// Runs a short command to its end and returns its stdout.
+pub fn capture(program: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process } fails { StepError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * SECOND_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not run $program") }
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    fail StepError { message: "$program ended with ${out.status}: ${tail(out.stderr, 600)}" }
+}
+
+pub fn tail(s: str, max: u64) -> str {
+    if s.len() <= max { return s.trim() }
+    let from = s.floor_char_boundary(s.len() - max)
+    s[from..s.len()].clone().trim()
+}
+
+/// Only local files may be opened, whatever a crafted playlist asks for.
+pub fn probe(path: str) -> Probe needs { std.sys.Process } fails { StepError } {
+    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", path.clone()], 120)?
+    try { std.json.decode<Probe>(text)? } catch { _ => fail step_error("ffprobe gave an answer that could not be read for $path") }
+}
+
+/// What a finished ffmpeg run says about itself.
+pub struct Encoded {
+    /// How far its output clock got.
+    seconds: f64,
+    /// Everything it printed at error level, although it exited with 0.
+    messages: str,
+}
+
+/// Runs ffmpeg. `duration` in seconds turns its clock into a percentage. Cancelling kills it.
+pub fn ffmpeg(args: Vec<str>, duration: f64) -> Encoded needs { std.sys.Process, Monitor } fails { StepError } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    Monitor.log("ffmpeg ${std.text.join(args, " ")}")
+    let opts = std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail io_step(e, "could not start ffmpeg") }
+    let buf = std.bytes.Bytes.new()
+    let stopped = false
+    let broken = ""
+    let reached: f64 = 0.0
+    loop {
+        if Monitor.cancelled() {
+            stopped = true
+            break
+        }
+        let got: Option<u64> = try { .Some(child.read_stdout_within(mut buf, SECOND_NS)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            e => {
+                broken = std.text.show(e)
+                .Some(0)
+            },
+        }
+        if got is .Some(n) {
+            if n == 0 { break }
+            if last_out_time(buf.view_of()) is .Some(us) {
+                reached = us.to_f64() / 1000000.0
+                if duration > 0.0 {
+                    Monitor.progress(std.num.clamp(us.to_f64() / 10000.0 / duration, 0.0, 100.0))
+                }
+                buf.clear()
+            }
+        }
+        continue
+    }
+    if stopped || !broken.is_empty() {
+        child.abort()
+        fail StepError { message: if stopped { "cancelled" } else { "lost contact with ffmpeg: $broken" } }
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch { e => fail io_step(e, "ffmpeg did not finish") }
+    if out.status is .Code { code: 0 } {
+        if !out.stderr.is_empty() { Monitor.log(tail(out.stderr, 1500)) }
+        return Encoded { seconds: reached, messages: tail(out.stderr, 1500) }
+    }
+    fail StepError { message: "ffmpeg ended with ${out.status}: ${tail(out.stderr, 1500)}" }
+}
+
+/// The newest complete `out_time_us=` value in a chunk of ffmpeg's progress report.
+pub fn last_out_time(d: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_lossy(d)
+    let found: Option<u64> = .None
+    for line in text.lines() {
+        if line.starts_with("out_time_us=") {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(line[12..line.len()].clone())?) } catch { _ => .None }
+            if parsed is .Some(v) { found = .Some(v) }
+        }
+    }
+    found
+}

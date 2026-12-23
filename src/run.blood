@@ -1,0 +1,130 @@
+/// What a run carries from step to step, and how steps report back.
+namespace bloodflow
+
+/// Why a step failed, in words meant for the file's log.
+@derive(Show) pub struct StepError { message: str }
+
+pub fn step_error(message: str) -> StepError { StepError { message: message.clone() } }
+
+pub fn io_step(e: std.sys.IoError, doing: str) -> StepError {
+    StepError { message: "$doing: ${std.text.show(e)}" }
+}
+
+/// Where a run sends its log and progress, and where it learns that someone cancelled it.
+pub shareable service Monitor {
+    fn log(line: str)
+    /// `percent` is 0 to 100 for the step that is running.
+    fn progress(percent: f64)
+    fn cancelled() -> bool
+}
+
+/// Drops everything. Used by tests that only look at results.
+pub layer QuietMonitor: Monitor {
+    fn log(line: str) { let _ = line.len() }
+    fn progress(percent: f64) { let _ = percent }
+    fn cancelled() -> bool { false }
+}
+
+pub struct Run {
+    /// The file as it was found; it stays untouched until a replace step.
+    original: str,
+    /// The file the next step works on.
+    working: str,
+    /// Scratch folder owned by this run.
+    temp: str,
+    library_root: str,
+    trash: str,
+    vars: Map<str, str>,
+    fail_reason: str,
+    builder: Builder,
+    /// Numbers the scratch files, so no two steps share a name.
+    serial: u64,
+}
+
+pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
+    Run {
+        original: file.clone(),
+        working: file.clone(),
+        temp: temp.clone(),
+        library_root: library_root.clone(),
+        trash: trash.clone(),
+        vars: Map.new<str, str>(),
+        fail_reason: "",
+        builder: Builder.empty(),
+        serial: 0,
+    }
+}
+
+pub fn file_name(p: str) -> str { std.path.file_name(p) ?? p.clone() }
+pub fn parent_dir(p: str) -> str { std.path.parent(p) ?? "/" }
+
+pub fn extension(p: str) -> str {
+    let n = file_name(p)
+    let dot: Option<u64> = .None
+    for i in 0..n.len() { if n.byte(i) == '.' { dot = .Some(i) } }
+    if dot is .Some(d) {
+        if d > 0 { return lower(n[d + 1..n.len()].clone()) }
+    }
+    ""
+}
+
+pub fn stem(p: str) -> str {
+    let n = file_name(p)
+    let e = extension(p)
+    if e.is_empty() { n } else { n[0..n.len() - e.len() - 1].clone() }
+}
+
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// A fresh scratch path with extension `ext`.
+pub fn Run.scratch(mut r: Run, ext: str) -> str {
+    r.serial += 1
+    std.path.join(r.temp, "step-${r.serial}.$ext")
+}
+
+/// Replaces `{name}` with a file property or a variable; an unknown name stays as written.
+pub fn Run.expand(r: Run, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("{", at) ?? text.len()
+        out.push(text[at..open])
+        if open == text.len() { break }
+        let close = text.find_from("}", open) ?? text.len()
+        if close == text.len() {
+            out.push(text[open..close])
+            break
+        }
+        let name = text[open + 1..close].clone()
+        if r.lookup(name) is .Some(v) { out.push(v) } else { out.push(text[open..close + 1]) }
+        at = close + 1
+    }
+    out
+}
+
+pub fn Run.lookup(r: Run, name: str) -> Option<str> {
+    match name {
+        "file.FullName" => .Some(r.working.clone()),
+        "file.Name" => .Some(file_name(r.working)),
+        "file.NameNoExtension" => .Some(stem(r.working)),
+        "file.Extension" | "ext" => .Some(extension(r.working)),
+        "file.Orig.FullName" => .Some(r.original.clone()),
+        "file.Orig.FileName" => .Some(file_name(r.original)),
+        "file.Orig.FileNameNoExtension" => .Some(stem(r.original)),
+        "file.Orig.Extension" => .Some(extension(r.original)),
+        "folder.Name" => .Some(file_name(parent_dir(r.working))),
+        "folder.FullName" => .Some(parent_dir(r.working)),
+        "folder.Orig.Name" => .Some(file_name(parent_dir(r.original))),
+        "folder.Orig.FullName" => .Some(parent_dir(r.original)),
+        "library.Path" => .Some(r.library_root.clone()),
+        "temp" => .Some(r.temp.clone()),
+        _ => r.vars.get_cloned(name),
+    }
+}

@@ -1,0 +1,10 @@
+namespace bloodflow
+
+test "a flow decodes and follows its edges" {
+    let f = std.json.decode<Flow>(r#"{"nodes":[{"id":"a","kind":"input.file","config":{"k":"v"}}],"edges":[{"from":"a","out":1,"to":"b"}]}"#)?
+    assert f.nodes.len() == 1
+    assert f.nodes[0].opt("k", "z") == "v"
+    assert f.nodes[0].opt("missing", "z") == "z"
+    assert (f.next("a", 1) ?? "") == "b"
+    assert f.next("a", 2).is_none()
+}

@@ -1,0 +1,85 @@
+/// What is running right now. Kept in memory only.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct Job { file_id: i64, path: str, step: str, percent: f64, cancel: bool }
+
+struct Board { jobs: Vec<Job>, stopping: bool, paused: bool, scan_now: bool }
+
+pub shareable service Jobs {
+    fn begin(file_id: i64, path: str)
+    fn end(file_id: i64)
+    fn step(file_id: i64, name: str)
+    fn progress(file_id: i64, percent: f64)
+    fn cancel(file_id: i64) -> bool
+    fn cancelled(file_id: i64) -> bool
+    fn running() -> Vec<Job>
+    fn stop()
+    fn stopping() -> bool
+    fn pause(on: bool)
+    fn paused() -> bool
+    fn ask_scan()
+    fn take_scan() -> bool
+}
+
+pub layer LiveJobs: Jobs {
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], stopping: false, paused: false, scan_now: true })
+
+    fn begin(file_id: i64, path: str) {
+        std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
+    }
+    fn end(file_id: i64) { std.sync.Shared.with_mutex(board, { mut b => b.jobs.retain({ j => j.file_id != file_id }) }) }
+    fn step(file_id: i64, name: str) {
+        std.sync.Shared.with_mutex(board, { mut b => for j in mut b.jobs { if j.file_id == file_id { j.step = name.clone() } } })
+    }
+    fn progress(file_id: i64, percent: f64) {
+        std.sync.Shared.with_mutex(board, { mut b => for j in mut b.jobs { if j.file_id == file_id { j.percent = percent } } })
+    }
+    fn cancel(file_id: i64) -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let hit = false
+            for j in mut b.jobs {
+                if j.file_id == file_id {
+                    j.cancel = true
+                    hit = true
+                }
+            }
+            hit
+        })
+    }
+    fn cancelled(file_id: i64) -> bool {
+        std.sync.Shared.with_mutex(board, { b => b.stopping || b.jobs.any({ j => j.file_id == file_id && j.cancel }) })
+    }
+    fn running() -> Vec<Job> { std.sync.Shared.with_mutex(board, { b => b.jobs.clone() }) }
+    fn stop() { std.sync.Shared.with_mutex(board, { mut b => b.stopping = true }) }
+    fn stopping() -> bool { std.sync.Shared.with_mutex(board, { b => b.stopping }) }
+    fn pause(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.paused = on }) }
+    fn paused() -> bool { std.sync.Shared.with_mutex(board, { b => b.paused }) }
+    fn ask_scan() { std.sync.Shared.with_mutex(board, { mut b => b.scan_now = true }) }
+    fn take_scan() -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let was = b.scan_now
+            b.scan_now = false
+            was
+        })
+    }
+}
+
+/// Reports one file's run to its log file and the live board.
+pub layer FileMonitor(file_id: i64, log_path: str): Monitor needs { Jobs, std.sys.Fs, std.sys.Clock } {
+    fn log(line: str) {
+        if line.starts_with("-- ") { Jobs.step(file_id, line[3..line.len()].clone()) }
+        append_line(log_path, line)
+    }
+    fn progress(percent: f64) { Jobs.progress(file_id, percent) }
+    fn cancelled() -> bool { Jobs.cancelled(file_id) }
+}
+
+/// A log that cannot be written must not stop the work.
+fn append_line(path: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${std.time.format_rfc3339(std.sys.Clock.wall())} $line\n"))?
+    } catch { std.sys.IoError { .. } => {} }
+}

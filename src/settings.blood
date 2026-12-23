@@ -1,0 +1,62 @@
+/// Settings changed from the web page, library schedules, and the trash clean-up.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct Settings {
+    /// Originals leave the trash after this many days; 0 keeps them forever.
+    trash_days: i64 = 0,
+}
+
+pub fn read_settings() -> Settings needs { sql.Db } fails { sql.Error } {
+    let days = sql"SELECT value FROM settings WHERE name = 'trash_days'".scalar_opt<str>()? ?? "0"
+    Settings { trash_days: std.num.parse_i64(days) ?? 0 }
+}
+
+pub fn write_settings(s: Settings) needs { sql.Db } fails { sql.Error } {
+    let days = "${s.trash_days}"
+    let _ = sql"INSERT INTO settings(name, value) VALUES('trash_days', $days) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+}
+
+const DAY_S: i64 = 86_400
+
+/// `schedule` has one character per hour of the week, starting Monday 00:00 local time; `1` means
+/// the library may run. Anything that is not 168 characters long means always.
+pub fn open_at(schedule: str, local_s: i64) -> bool {
+    if schedule.len() != 168 { return true }
+    // 1 January 1970 was a Thursday.
+    let day = (local_s / DAY_S + 3) % 7
+    let hour = local_s % DAY_S / 3600
+    schedule.byte((day * 24 + hour).to_u64()) == '1'
+}
+
+/// Libraries that are switched on and inside their schedule.
+pub fn open_libraries() -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall()
+    let local = now.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(now) ?? 0)
+    let ids: Vec<i64> = []
+    for l in libraries()? { if l.enabled && open_at(l.schedule, local) { ids.push(l.id) } }
+    ids
+}
+
+/// Goes by when the file entered the trash (its inode change time). Its modified time is the
+/// film's own and may be years old.
+pub fn expired(entered_s: i64, now: i64, days: i64) -> bool { days > 0 && entered_s > 0 && now - entered_s > days * DAY_S }
+
+/// Removes only plain files directly inside the trash folder.
+pub fn empty_trash(trash: str, days: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if days <= 0 { return 0 }
+    let gone: u64 = 0
+    for e in (std.sys.Fs.list(trash) ?? []) {
+        if !(e.kind is .File) { continue }
+        let path = std.path.join(trash, e.name)
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if expired(st.changed.ns / 1_000_000_000, now_s(), days) {
+            let removed = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch { _ => false }
+            if removed { gone += 1 }
+        }
+    }
+    gone
+}

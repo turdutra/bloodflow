@@ -1,0 +1,179 @@
+/// The HTTP API and the page that uses it.
+namespace bloodflow
+
+@derive(std.Json)
+struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paused: bool }
+
+@derive(std.Json)
+struct Saved { id: i64 }
+
+struct BadInput { message: str }
+
+fn bad(message: str) -> BadInput { BadInput { message: message.clone() } }
+
+/// Refuses a flow the engine could not run, with a reason the editor can show.
+pub fn check_flow(f: Flow) -> Option<str> {
+    let known = catalog()
+    let inputs: u64 = 0
+    let ids = Set.new<str>()
+    for n in f.nodes {
+        if !ids.insert(n.id.clone()) { return .Some("two steps share the id ${n.id}") }
+        if !known.any({ e => e.kind == n.kind }) { return .Some("unknown step ${n.kind}") }
+        if n.kind.starts_with("input.") { inputs += 1 }
+    }
+    if inputs != 1 { return .Some("a flow needs exactly one input step") }
+    for e in f.edges {
+        if !ids.contains(e.from) || !ids.contains(e.to) { return .Some("a connection leads to a missing step") }
+    }
+    .None
+}
+
+fn id_of(req: http.Request) -> i64 fails { BadInput } {
+    try { std.num.parse_i64(req.param(0) ?? "")? } catch { _ => fail bad("that id is not a number") }
+}
+
+fn body_text(req: http.Request) -> str fails { BadInput } {
+    try { std.bytes.to_str(req.body_bytes())? } catch { _ => fail bad("the request is not text") }
+}
+
+fn read_flow(req: http.Request) -> FlowRow fails { BadInput } {
+    let row = try { std.json.decode<FlowRow>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the flow could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    if row.name.trim().is_empty() { fail bad("give the flow a name") }
+    let doc = try { std.json.decode<Flow>(row.doc)? } catch { _ => fail bad("the flow's steps could not be read") }
+    if check_flow(doc) is .Some(why) { fail bad(why) }
+    row
+}
+
+fn read_library(req: http.Request) -> Library needs { std.sys.Fs } fails { BadInput } {
+    let l = try { std.json.decode<Library>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the library could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    if l.name.trim().is_empty() { fail bad("give the library a name") }
+    if !l.path.starts_with("/") || l.path == "/" { fail bad("the folder must be a full path, and not / itself") }
+    if !exists(l.path) { fail bad("the folder ${l.path} does not exist on this server") }
+    if l.settle_s < 0 || l.scan_s < 1 { fail bad("the times must be positive") }
+    if !l.schedule.is_empty() && l.schedule.len() != 168 { fail bad("the schedule must cover the 168 hours of a week") }
+    if !l.exclude.is_empty() {
+        let _ = try { regex.Matcher.compile(l.exclude, regex.CompileOptions {})? } catch { _ => fail bad("the ignore pattern is not a valid regular expression") }
+    }
+    l
+}
+
+fn done() -> http.Response { http.Response.no_content() }
+fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
+
+fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, std.sys.Fs } fails { sql.Error, BadInput } {
+    match req.route_id() {
+        0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
+            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+        1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused() }),
+        2 => http.Response.json(200, catalog()),
+        3 => http.Response.json(200, flows()?),
+        4 => http.Response.json(200, Saved { id: save_flow(read_flow(req)?)? }),
+        5 => {
+            let id = id_of(req)?
+            if libraries()?.any({ l => l.flow_id == id }) { fail bad("a library still uses this flow") }
+            delete_flow(id)?
+            done()
+        },
+        6 => http.Response.json(200, libraries()?),
+        7 => {
+            let id = save_library(read_library(req)?)?
+            Jobs.ask_scan()
+            http.Response.json(200, Saved { id })
+        },
+        8 => {
+            delete_library(id_of(req)?)?
+            done()
+        },
+        9 => {
+            let status = req.param(0) ?? "all"
+            http.Response.json(200, files(if status == "all" { "" } else { status })?)
+        },
+        10 => hit(set_queued(id_of(req)?)? > 0),
+        11 => hit(Jobs.cancel(id_of(req)?)),
+        12 => hit(forget_file(id_of(req)?)? > 0),
+        13 => {
+            let text = std.sys.Fs.read(log_path(f, id_of(req)?)) ?? []
+            http.Response.text(200, std.text.from_utf8_lossy(text))
+        },
+        14 => {
+            Jobs.ask_scan()
+            done()
+        },
+        15 => {
+            Jobs.pause(true)
+            done()
+        },
+        16 => {
+            Jobs.pause(false)
+            done()
+        },
+        17 => http.Response.json(200, read_settings()?),
+        18 => {
+            let s = try { std.json.decode<Settings>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the settings could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if s.trash_days < 0 || s.trash_days > 36500 { fail bad("trash days must be between 0 and 36500") }
+            write_settings(s)?
+            done()
+        },
+        _ => http.Response.text(404, move "Not found."),
+    }
+}
+
+/// HTTP Basic, checked in constant time. An empty password means the server only listens locally.
+fn allowed(req: http.Request, password: str) -> bool {
+    if password.is_empty() { return true }
+    let given = req.header("authorization") ?? ""
+    if !given.starts_with("Basic ") { return false }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(given[6..given.len()]), .Standard) ?? []
+    let text = std.text.from_utf8_lossy(raw)
+    let at = text.find(":") ?? text.len()
+    if at == text.len() { return false }
+    std.crypto.ct_eq(std.bytes.of_str(text[at + 1..text.len()]), std.bytes.of_str(password))
+}
+
+pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/state", 1)?
+        b.add(.Get, "/api/elements", 2)?
+        b.add(.Get, "/api/flows", 3)?
+        b.add(.Post, "/api/flows", 4)?
+        b.add(.Post, "/api/flows/{id}/delete", 5)?
+        b.add(.Get, "/api/libraries", 6)?
+        b.add(.Post, "/api/libraries", 7)?
+        b.add(.Post, "/api/libraries/{id}/delete", 8)?
+        b.add(.Get, "/api/files/{id}", 9)?
+        b.add(.Post, "/api/files/{id}/retry", 10)?
+        b.add(.Post, "/api/files/{id}/cancel", 11)?
+        b.add(.Post, "/api/files/{id}/forget", 12)?
+        b.add(.Get, "/api/files/{id}/log", 13)?
+        b.add(.Post, "/api/scan", 14)?
+        b.add(.Post, "/api/pause", 15)?
+        b.add(.Post, "/api/resume", 16)?
+        b.add(.Get, "/api/settings", 17)?
+        b.add(.Post, "/api/settings", 18)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !allowed(req, password) {
+            return http.Response.text(401, move "Password needed.").with_header("www-authenticate", "Basic realm=\"bloodflow\"")
+        }
+        if http.unmatched_response(req) is .Some(r) { return r }
+        // Another site's page cannot send this header without permission, so it cannot act as the user.
+        if req.method() is .Post && req.header("x-bloodflow").is_none() {
+            return http.Response.text(403, move "Missing x-bloodflow header.")
+        }
+        try { answer(req, folders)? } catch {
+            BadInput { message } => http.Response.text(422, message.clone()),
+            e => http.Response.text(500, "Database error: ${std.text.show(e)}"),
+        }
+    }
+}

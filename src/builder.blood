@@ -1,0 +1,193 @@
+/// The FFmpeg builder: steps describe the output, then one ffmpeg run produces it.
+namespace bloodflow
+
+pub struct Track {
+    index: u64,
+    kind: str,
+    codec: str,
+    language: str,
+    title: str,
+    channels: u64,
+    is_default: bool,
+    forced: bool,
+    removed: bool,
+    width: u64,
+    height: u64,
+    transfer: str,
+    /// Filters for this track; they need `encode`.
+    filters: Vec<str>,
+    /// A second output made from the same input track.
+    added: bool,
+    /// Output codec arguments; empty means copy.
+    encode: Vec<str>,
+}
+
+pub struct Builder {
+    open: bool,
+    input: str,
+    seconds: f64,
+    tracks: Vec<Track>,
+    /// The encoder asked for, kept even when the codec already matched, because a filter needs one.
+    wanted: Vec<str>,
+    /// Options that go before the input, such as a start time.
+    before: Vec<str>,
+    custom: Vec<str>,
+    container: str,
+    strip_metadata: bool,
+    /// Something differs from the input, so a run is worth doing.
+    changed: bool,
+}
+
+pub fn Builder.empty() -> Builder {
+    Builder { open: false, input: "", seconds: 0.0, tracks: [], wanted: [], before: [], custom: [], container: "", strip_metadata: false, changed: false }
+}
+
+pub fn Builder.start(file: str, p: Probe) -> Builder {
+    let tracks: Vec<Track> = []
+    for s in p.streams {
+        tracks.push(Track {
+            index: s.index,
+            kind: s.codec_type.clone(),
+            codec: s.codec_name.clone(),
+            language: s.tag("language"),
+            title: s.tag("title"),
+            channels: s.channels,
+            is_default: s.flag("default"),
+            forced: s.flag("forced"),
+            // Cover art is a "video" stream that must never reach a video encoder.
+            removed: false,
+            width: s.width,
+            height: s.height,
+            transfer: s.color_transfer.clone(),
+            filters: [],
+            added: false,
+            encode: [],
+        })
+        if s.flag("attached_pic") {
+            let last = tracks.len() - 1
+            tracks[last].kind = "picture"
+        }
+    }
+    Builder {
+        open: true, input: file.clone(), seconds: p.seconds(), tracks: move tracks, wanted: [], before: [], custom: [],
+        container: extension(file), strip_metadata: false, changed: false,
+    }
+}
+
+pub fn Builder.kept(b: Builder) -> u64 {
+    let n: u64 = 0
+    for t in b.tracks { if !t.removed { n += 1 } }
+    n
+}
+
+/// The arguments after ffmpeg's global ones. Unencoded tracks are copied untouched.
+pub fn Builder.arguments(b: Builder, output: str) -> Vec<str> {
+    let a: Vec<str> = b.before.clone()
+    for x in ["-protocol_whitelist", "file", "-i", b.input.clone()] { a.push(x.clone()) }
+    for t in b.tracks {
+        if !t.removed {
+            a.push("-map")
+            a.push("0:${t.index}")
+        }
+    }
+    a.push("-map_metadata")
+    a.push(if b.strip_metadata { "-1" } else { "0" })
+    a.push("-map_chapters")
+    a.push("0")
+    a.push("-c")
+    a.push("copy")
+    let out: u64 = 0
+    for t in b.tracks {
+        if t.removed { continue }
+        if !t.encode.is_empty() {
+            a.push("-c:$out")
+            for i in 0..t.encode.len() {
+                // Options after the codec name apply to this output track only.
+                let e = t.encode[i].clone()
+                if i > 0 && e.starts_with("-") { a.push("$e:$out") } else { a.push(e) }
+            }
+            if !t.filters.is_empty() {
+                a.push("-filter:$out")
+                a.push(std.text.join(t.filters, ","))
+            }
+        }
+        if t.kind != "picture" && t.kind != "attachment" {
+            a.push("-metadata:s:$out")
+            a.push("language=${if t.language.is_empty() { "und" } else { t.language.clone() }}")
+            a.push("-metadata:s:$out")
+            a.push("title=${t.title}")
+        }
+        a.push("-disposition:$out")
+        a.push(disposition(t))
+        out += 1
+    }
+    for c in b.custom { a.push(c.clone()) }
+    a.push(output.clone())
+    a
+}
+
+fn disposition(t: Track) -> str {
+    if t.kind == "picture" { return "attached_pic" }
+    match (t.is_default, t.forced) {
+        (true, true) => "default+forced",
+        (true, false) => "default",
+        (false, true) => "forced",
+        (false, false) => "0",
+    }
+}
+
+/// Settles what the chosen container and filters demand, or says why the output cannot be made.
+pub fn Builder.prepare(mut b: Builder) fails { StepError } {
+    let mp4 = b.container == "mp4" || b.container == "mov"
+    let wanted = b.wanted.clone()
+    for t in mut b.tracks {
+        if t.removed { continue }
+        if t.kind == "video" && !t.filters.is_empty() && t.encode.is_empty() {
+            if wanted.is_empty() { fail step_error("a video filter needs an Encode video step") }
+            t.encode = wanted.clone()
+        }
+        if t.kind == "audio" && !t.filters.is_empty() && t.encode.is_empty() {
+            t.encode = audio_encoder(if can_encode_audio(t.codec) { t.codec.clone() } else { "aac" }, t.channels, 64)
+        }
+        if mp4 && t.kind == "subtitle" && t.codec != "mov_text" {
+            if image_subtitle(t.codec) { fail step_error("${b.container} cannot hold ${t.codec} subtitles: remove them, or use mkv") }
+            t.encode = ["mov_text"]
+        }
+        if !mp4 && b.container == "mkv" && t.codec == "mov_text" { t.encode = ["srt"] }
+        if mp4 && t.kind == "attachment" { fail step_error("${b.container} cannot hold attachments: remove them, or use mkv") }
+    }
+}
+
+pub fn image_subtitle(codec: str) -> bool { list_has("hdmv_pgs_subtitle,dvd_subtitle,dvb_subtitle,xsub", codec) }
+fn can_encode_audio(codec: str) -> bool { list_has("aac,ac3,eac3,flac,opus,mp3", codec) }
+
+pub fn audio_encoder(codec: str, channels: u64, per_channel: u64) -> Vec<str> {
+    let name = match codec { "opus" => "libopus", "mp3" => "libmp3lame", _ => codec.clone() }
+    if codec == "flac" { return [name] }
+    [name, "-b", "${per_channel * std.num.max(channels, 1)}k"]
+}
+
+/// ffmpeg can exit cleanly after writing a short or damaged file, so nothing is trusted unread.
+pub fn verify_output(path: str, seconds: f64, tracks: u64, full_decode: bool) needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } {
+    let st = try { std.sys.Fs.stat(path)? } catch { e => fail io_step(e, "the output is missing") }
+    if st.len == 0 { fail step_error("the output is empty") }
+    let p = probe(path)?
+    if p.streams.len() != tracks { fail step_error("the output has ${p.streams.len()} tracks, expected $tracks") }
+    let allowed = std.num.max(1.0, seconds * 0.01)
+    if seconds > 0.0 {
+        let diff = p.seconds() - seconds
+        if diff > allowed || diff < 0.0 - allowed {
+            fail step_error("the output lasts ${p.seconds()}s, expected ${seconds}s")
+        }
+    }
+    if full_decode {
+        Monitor.log("checking the output by decoding all of it")
+        let seen = ffmpeg(["-xerror", "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"], seconds)?
+        // ffmpeg exits with 0 when it loses its place in a damaged file and stops early, while the
+        // header still claims the full length. How far it got, and what it printed, tell the truth.
+        if !seen.messages.is_empty() { fail step_error("the output has errors: ${seen.messages}") }
+        if seconds > 0.0 && seen.seconds < seconds - allowed {
+            fail step_error("only ${seen.seconds}s of ${seconds}s could be decoded")
+        }
+    }
+}

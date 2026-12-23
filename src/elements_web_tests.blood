@@ -1,0 +1,60 @@
+namespace bloodflow
+
+/// A stand-in for Radarr, Gotify and the rest: it records each request and answers a movie list.
+const MOCK: str = r#"
+import http.server,json,sys
+out=sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def go(self):
+        n=int(self.headers.get('content-length') or 0)
+        rec={'method':self.command,'path':self.path,'body':self.rfile.read(n).decode(),'key':self.headers.get('x-api-key') or self.headers.get('x-gotify-key') or ''}
+        open(out+'/log','a').write(json.dumps(rec)+'\n')
+        if self.path=='/api/v3/movie': code,b=200,json.dumps([{'id':7,'title':'Other','path':'/films/Oth','extra':1},{'id':9,'title':'The "Film"','path':'/films/Film (2020)','year':2020,'originalLanguage':{'id':2,'name':'French'}}])
+        elif self.path.startswith('/bad'): code,b=500,'broken'
+        else: code,b=200,'{}'
+        self.send_response(code);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b.encode())
+    do_GET=do_POST=go
+s=http.server.HTTPServer(('127.0.0.1',0),H)
+open(out+'/port.tmp','w').write(str(s.server_port))
+import os
+os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+test "services get the right requests, and secrets stay out of the arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", MOCK, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 60_000_000_000)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let tries: u64 = 0
+        while !exists(t.join("port")?) && tries < 100 {
+            std.tasks.sleep(std.time.millis(50))?
+            tries += 1
+        }
+        let at = "http://127.0.0.1:${std.sys.Fs.read_text(t.join("port")?)?}"
+        let r = Run.new("/mnt/films/Film (2020)/f.mkv", "/mnt/films", t.join("run")?, t.join("trash")?)
+
+        assert step("arr.radarr_lookup", [("url", at.clone()), ("token", "k1"), ("map_from", "/mnt"), ("map_to", "")], mut r)? == 1
+        assert (r.lookup("movie.Id") ?? "") == "9"
+        assert (r.lookup("movie.OriginalLanguage") ?? "") == "French"
+        assert step("arr.radarr_rescan", [("url", at.clone()), ("token", "k1")], mut r)? == 1
+        assert step("notify.gotify", [("url", "$at/"), ("token", "k2"), ("message", "say \"hi\"\n{file.Name} \\ end")], mut r)? == 1
+        assert step("server.plex", [("url", at.clone()), ("section", "3")], mut r)? == 1
+        assert step("web.request", [("url", "$at/bad")], mut r)? == 2
+        assert (r.lookup("web.Status") ?? "") == "500"
+        assert refuses("notify.apprise", [("url", "$at/bad")], mut r)
+        assert refuses("web.request", [("url", "file:///etc/passwd")], mut r)
+        assert refuses("web.request", [("url", at.clone()), ("headers", "@/etc/passwd")], mut r)
+
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert log.contains(r#"{\"name\":\"RescanMovie\",\"movieId\":9}"#)
+        assert log.contains(r#"say \\\"hi\\\"\\nf.mkv \\\\ end"#)
+        assert log.contains("/library/sections/3/refresh?path=%2Fmnt%2Ffilms%2FFilm%20%282020%29")
+        assert log.contains(r#""key": "k2""#)
+    }
+}

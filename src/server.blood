@@ -1,0 +1,136 @@
+/// The two background loops: finding files, and processing them.
+namespace bloodflow
+
+@derive(Copy)
+pub struct Tick { seconds: u64 }
+
+pub struct Folders { data: str, temp: str, trash: str, logs: str }
+
+pub fn Folders.under(data: str) -> Folders {
+    Folders { data: data.clone(), temp: std.path.join(data, "temp"), trash: std.path.join(data, "trash"), logs: std.path.join(data, "logs") }
+}
+
+pub fn Folders.create(f: Folders) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in [f.data.clone(), f.temp.clone(), f.trash.clone(), f.logs.clone()] { std.sys.Fs.make_dir_all(p)? }
+}
+
+pub fn log_path(f: Folders, id: i64) -> str { std.path.join(f.logs, "$id.log") }
+
+/// Every regular file under `root`. Links and hidden names are skipped, so a loop cannot happen.
+pub fn walk(root: str) -> Vec<str> needs { std.sys.Fs, Jobs } {
+    let found: Vec<str> = []
+    let dirs: Vec<str> = [root.clone()]
+    while dirs.len() > 0 && !Jobs.stopping() {
+        let dir = dirs.pop() ?? ""
+        for e in (std.sys.Fs.list(dir) ?? []) {
+            if e.name.starts_with(".") { continue }
+            if e.kind is .Dir { dirs.push(std.path.join(dir, e.name)) }
+            if e.kind is .File { found.push(std.path.join(dir, e.name)) }
+        }
+    }
+    found
+}
+
+pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+    let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
+    let queued: u64 = 0
+    for path in walk(l.path) {
+        // The app's own folders may sit inside a library.
+        if path.starts_with("${f.data}/") { continue }
+        if !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
+        if skip is .Some(m) { if regex.is_match(m, path) { continue } }
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        let mtime = st.modified.ns / 1_000_000_000
+        if st.len == 0 || now_s() - mtime < l.settle_s { continue }
+        if offer(l, path, st.len.to_i64(), mtime)? { queued += 1 }
+    }
+    queued
+}
+
+fn pause_s(seconds: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.seconds(seconds)) ?? () }
+
+pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    let last = Map.new<i64, i64>()
+    let swept: i64 = 0
+    while !Jobs.stopping() {
+        let now_asked = Jobs.take_scan()
+        for l in (libraries() ?? []) {
+            let due = now_s() - (last.get_cloned(l.id) ?? 0) >= l.scan_s
+            if !l.enabled || !(due || now_asked) { continue }
+            let n = try { scan(l, f)? } catch { e => {
+                std.sys.Stdio.eprintln("scan of ${l.name} failed: ${std.text.show(e)}")
+                0
+            } }
+            if n > 0 { std.sys.Stdio.eprintln("${l.name}: $n files queued") }
+            last.insert(l.id, now_s())
+        }
+        if now_s() - swept >= 3600 {
+            let days = try { read_settings()?.trash_days } catch { _ => 0 }
+            let gone = empty_trash(f.trash, days)
+            if gone > 0 { std.sys.Stdio.eprintln("removed $gone originals older than $days days from the trash") }
+            swept = now_s()
+        }
+        pause_s(1)
+    }
+}
+
+pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    while !Jobs.stopping() {
+        let next: Option<FileRow> = if Jobs.paused() { .None } else { try { claim()? } catch { _ => .None } }
+        if next is .Some(file) {
+            try { process(file, f)? } catch { e => std.sys.Stdio.eprintln("could not record ${file.path}: ${std.text.show(e)}") }
+        } else { pause_s(1) }
+    }
+}
+
+pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Jobs } fails { sql.Error } {
+    Jobs.begin(file.id, file.path)
+    defer Jobs.end(file.id)
+    let temp = std.path.join(f.temp, "run-${file.id}")
+    std.sys.Fs.remove_tree(temp) ?? ()
+    std.sys.Fs.remove(log_path(f, file.id)) ?? ()
+    let lib = libraries()?.find({ l => l.id == file.library_id })
+    let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
+    let doc: Option<str> = if lib is .Some(l) { flow_doc(l.flow_id)? } else { .None }
+    let r = Run.new(file.path, root, temp, f.trash)
+    let end: Outcome = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } {
+        Monitor.log("file ${file.path}")
+        if doc is .Some(text) {
+            let parsed: Option<Flow> = try { .Some(std.json.decode<Flow>(text)?) } catch { _ => .None }
+            if !(std.sys.Fs.exists(file.path) ?? false) { .Failed { reason: "the file is gone" } }
+            else if (try { std.sys.Fs.make_dir_all(temp)?; true } catch { _ => false }) == false { .Failed { reason: "could not make the temp folder" } }
+            else if parsed is .Some(flow) { run_flow(flow, mut r) }
+            else { .Failed { reason: "the flow could not be read" } }
+        } else { .Failed { reason: "the library has no flow" } }
+    }
+    let (status, reason) = match end {
+        .Completed => ("done", ""),
+        .Failed { reason } => ("failed", reason.clone()),
+        // Stopping the server is not the user's choice about this file, so it is tried again.
+        .Cancelled => (if Jobs.stopping() { "queued" } else { "cancelled" }, "stopped before it finished"),
+    }
+    // While the original is still there it is what the next scan will find, so it is what gets
+    // recorded, wherever the result went. Otherwise the same file would be queued forever.
+    let at = if exists(file.path) { file.path.clone() } else { r.working.clone() }
+    let (seen, mtime) = stat_pair(at)
+    let (size, _) = stat_pair(r.working)
+    std.sys.Fs.remove_tree(temp) ?? ()
+    finish(file.id, status, reason, at, size, seen, mtime)?
+}
+
+fn stat_pair(path: str) -> (i64, i64) needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        (st.len.to_i64(), st.modified.ns / 1_000_000_000)
+    } catch { _ => (0, 0) }
+}
+
+/// Runs `n` workers until the server stops.
+pub fn run_workers(f: Folders, n: u64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    if n <= 1 { return work_loop(f) }
+    scope {
+        let one = fork { work_loop(f) }
+        run_workers(f, n - 1)
+        std.tasks.Task.join_ok(move one)
+    }
+}

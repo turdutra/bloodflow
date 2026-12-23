@@ -1,0 +1,150 @@
+namespace bloodflow
+
+/// Runs one step after an input and returns the output it left by.
+fn step(kind: str, config: Vec<(str, str)>, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+    perform(node("s", kind, config), mut r)?
+}
+
+fn refuses(kind: str, config: Vec<(str, str)>, mut r: Run) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } {
+    try {
+        let _ = step(kind, config, mut r)?
+        false
+    } catch { StepError { .. } => true }
+}
+
+fn build(steps: Vec<(str, Vec<(str, str)>)>, mut r: Run) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+    let _ = step("ff.start", [], mut r)?
+    for s in steps { let _ = step(s.0, s.1, mut r)? }
+    let _ = step("ff.run", [], mut r)?
+}
+
+test "black bars are cropped and the picture scaled, even when the codec already matches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("boxed.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=3", "-vf", "pad=640:480:0:60:black", "-c:v", "libx264", "-preset", "ultrafast", film.clone()], 60)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        build([("ff.video", [("codec", "h264"), ("preset", "ultrafast")]), ("ff.crop", [])], mut r)?
+        let p = probe(r.working)?
+        assert p.streams[0].width == 640
+        assert p.streams[0].height == 360
+        build([("ff.video", [("codec", "h264"), ("preset", "ultrafast")]), ("ff.scale", [("height", "180")])], mut r)?
+        assert probe(r.working)?.streams[0].height == 180
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.scale", [("height", "90")], mut r)?
+        assert refuses("ff.run", [], mut r)
+    }
+}
+
+test "tracks are sorted, titled, defaulted, trimmed and put in mp4" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 4)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        build([
+            ("ff.sort", [("languages", "fre,eng")]), ("ff.default", [("language", "fre")]), ("ff.titles", []),
+            ("ff.normalize", []), ("ff.trim", [("start", "1"), ("end", "1")]),
+            ("ff.video", [("codec", "h264"), ("skip_same", "no"), ("preset", "ultrafast")]), ("ff.container", [("ext", "mp4")]),
+        ], mut r)?
+        let p = probe(r.working)?
+        assert extension(r.working) == "mp4"
+        assert p.streams[1].tag("language") == "fre"
+        assert p.streams[1].flag("default")
+        assert !p.streams[2].flag("default")
+        assert p.seconds() > 1.5 && p.seconds() < 2.5
+    }
+}
+
+test "surround gets a stereo track once, and text subtitles survive mp4" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("s.mkv")?
+        std.sys.write_text(t.join("s.srt")?, "1\n00:00:00,000 --> 00:00:01,000\nHello\n")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2", "-f", "lavfi", "-i", "anoisesrc=duration=2:amplitude=0.1", "-i", t.join("s.srt")?, "-map", "0", "-map", "1", "-map", "2", "-ac", "6", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "ac3", "-c:s", "srt", film.clone()], 60)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        build([("ff.stereo", []), ("ff.container", [("ext", "mp4")])], mut r)?
+        let p = probe(r.working)?
+        assert p.count("audio") == 2
+        assert p.count("subtitle") == 1
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.stereo", [], mut r)?
+        assert step("ff.run", [], mut r)? == 2
+    }
+}
+
+test "renaming leaves the original, and checksum, zip and unpack work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        std.sys.Fs.make_dir_all(t.join("lib/sub")?)?
+        std.sys.Fs.make_dir_all(t.join("tmp")?)?
+        let file = t.join("lib/sub/a (one) b.txt")?
+        std.sys.write_text(file, "abc")?
+        let r = Run.new(file, t.join("lib")?, t.join("tmp")?, t.join("trash")?)
+        let _ = step("tool.checksum", [("kind", "md5")], mut r)?
+        assert (r.lookup("checksum.md5") ?? "") == "900150983cd24fb0d6963f7d28e17f72"
+        let _ = step("file.library_copy", [("to", t.join("out")?)], mut r)?
+        assert exists(t.join("out/sub/a (one) b.txt")?)
+        let _ = step("file.rename_pattern", [("pattern", "[()]"), ("with", "-")], mut r)?
+        assert file_name(r.working) == "a -one- b.txt"
+        assert exists(file)
+        assert refuses("file.rename", [("name", "../out.txt")], mut r)
+        let _ = step("file.zip", [], mut r)?
+        let _ = step("file.unpack", [("to", t.join("un")?)], mut r)?
+        assert std.sys.Fs.read_text(t.join("un/a -one- b.txt")?)? == "abc"
+        assert step("logic.hard_links", [], mut r)? == 2
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(t.join("link")?))?
+        assert step("logic.hard_links", [], mut r)? == 1
+    }
+}
+
+test "an archive cannot write outside its folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let bad = t.join("bad.zip")?
+        let _ = capture("python3", ["-I", "-c", "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('../escaped.txt','x')\nz.close()", bad.clone()], 30)?
+        let r = Run.new(bad, t.path(), t.path(), t.join("trash")?)
+        assert refuses("file.unpack", [("to", t.join("in")?)], mut r)
+        assert !exists(t.join("escaped.txt")?)
+    }
+}
+
+test "a script gets the file from its environment, sets a variable and picks an output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let file = t.join("it's \"quoted\".txt")?
+        std.sys.write_text(file, "x")?
+        let r = Run.new(file, t.path(), t.path(), t.join("trash")?)
+        let code = "import os,sys\nprint('var:n='+os.path.basename(os.environ['BF_FILE']))\nsys.exit(1)"
+        assert step("tool.script", [("language", "python3"), ("code", code)], mut r)? == 2
+        assert (r.lookup("n") ?? "") == file_name(file)
+        assert refuses("tool.script", [("code", "exit 9")], mut r)
+    }
+}
+
+/// The two delete steps are left out here; they are not covered by a test yet.
+test "every step in the catalog is one the engine knows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let seen = Set.new<str>()
+        for e in catalog() {
+            assert seen.insert(e.kind.clone())
+            if e.kind.starts_with("file.delete_") { continue }
+            // Never run here: their default addresses are real services.
+            if e.group == "Notify" || e.group == "Web" || e.group == "Media servers" { continue }
+            let r = Run.new("/nonexistent/a.mkv", "/nonexistent", "/nonexistent/t", "/nonexistent/trash")
+            r.builder.open = true
+            let unknown = try {
+                let _ = perform(node("s", e.kind, [("seconds", "0"), ("program", "true")]), mut r)?
+                false
+            } catch { StepError { message } => message.contains("does not know the step") }
+            if unknown { std.sys.Stdio.eprintln("unknown step ${e.kind}") }
+            assert !unknown
+        }
+    }
+}

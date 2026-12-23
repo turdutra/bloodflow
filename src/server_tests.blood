@@ -1,0 +1,131 @@
+namespace bloodflow
+
+fn film_library(root: str, flow_id: i64) -> Library { Library { id: 0, name: "films", path: root.clone(), flow_id, extensions: "mkv,txt", settle_s: 0 } }
+
+/// Saves a flow and a library for it, and returns the library as stored.
+fn set_up(root: str, flow: Flow) -> Library needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let _ = sql.migrate(migrations())?
+    let id = save_flow(FlowRow { name: "f", doc: std.json.encode(flow) })?
+    let _ = save_library(film_library(root, id))?
+    libraries()?.get(0)?
+}
+
+test "a file is queued once, processed, and not queued again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        let root = t.join("lib")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(t.join("lib/a.txt")?, "one")?
+        std.sys.write_text(t.join("lib/skip.jpg")?, "no")?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let l = set_up(root, chain([node("a", "input.file", []), node("b", "file.copy", [("to", t.join("out")?)])]))?
+        assert scan(l, f)? == 1
+        assert scan(l, f)? == 0
+        let .Some(file) = claim()? else { return }
+        assert claim()?.is_none()
+        process(file, f)?
+        assert files("done")?.len() == 1
+        assert std.sys.Fs.read_text(t.join("out/a.txt")?)? == "one"
+        assert scan(l, f)? == 0
+        std.sys.write_text(t.join("lib/a.txt")?, "changed")?
+        assert scan(l, f)? == 1
+    }
+}
+
+test "a result moved elsewhere does not requeue the original" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("ff")?
+        defer t.close() ?? ()
+        let root = t.join("lib")?
+        std.sys.Fs.make_dir_all(root)?
+        make_clip(t.join("lib/a.mkv")?, 1)?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let l = set_up(root, chain([
+            node("a", "input.video", []), node("b", "ff.start", []), node("c", "ff.remove", [("track", "audio")]),
+            node("d", "ff.run", []), node("e", "file.move", [("to", t.join("out")?), ("name", "{file.Orig.FileName}")]),
+        ]))?
+        assert scan(l, f)? == 1
+        let .Some(file) = claim()? else { return }
+        process(file, f)?
+        let done = files("done")?
+        assert done.len() == 1
+        assert done[0].path == t.join("lib/a.mkv")?
+        assert probe(t.join("out/a.mkv")?)?.streams.len() == 1
+        assert scan(l, f)? == 0
+        assert std.sys.Fs.list(f.temp)?.len() == 0
+    }
+}
+
+test "interrupted work goes back in the queue" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        assert offer(l, "/nowhere/a.mkv", 5, 5)?
+        assert claim()?.is_some()
+        assert requeue_interrupted()? == 1
+        assert claim()?.is_some()
+    }
+}
+
+/// Two flows kept in memory for the tests below.
+layer TwoFlows: Flows {
+    fn find(name: str) -> Option<Flow> {
+        match name {
+            "inner" => .Some(chain([node("a", "input.file", []), node("b", "var.set", [("name", "inner"), ("value", "ran")])])),
+            "loop" => .Some(chain([node("a", "input.file", []), node("b", "flow.run", [("flow", "loop")])])),
+            _ => .None,
+        }
+    }
+}
+
+test "a flow runs another and continues, jumps to one, and cannot nest forever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, TwoFlows } {
+        let r = Run.new("/x/a.mkv", "/x", "/tmp", "/tmp")
+        let sub = chain([node("a", "input.file", []), node("b", "flow.run", [("flow", "inner")]), node("c", "var.set", [("name", "after"), ("value", "{inner}")])])
+        assert run_flow(sub, mut r) is .Completed
+        assert (r.lookup("after") ?? "") == "ran"
+        let jump = Run.new("/x/a.mkv", "/x", "/tmp", "/tmp")
+        assert run_flow(chain([node("a", "input.file", []), node("b", "flow.goto", [("flow", "inner")])]), mut jump) is .Completed
+        assert (jump.lookup("inner") ?? "") == "ran"
+        assert run_flow(chain([node("a", "input.file", []), node("b", "flow.run", [("flow", "loop")])]), mut r) is .Failed { .. }
+        assert run_flow(chain([node("a", "input.file", []), node("b", "flow.goto", [("flow", "gone")])]), mut r) is .Failed { .. }
+    }
+}
+
+test "a schedule opens the right hour of the week" {
+    let only_monday_two = ""
+    for i in 0..168 { only_monday_two.push(if i == 2 { "1" } else { "0" }) }
+    // Monday 5 January 1970, 02:30.
+    let monday: i64 = 4 * 86400 + 2 * 3600 + 1800
+    assert open_at(only_monday_two, monday)
+    assert !open_at(only_monday_two, monday + 3600)
+    assert !open_at(only_monday_two, monday + 86400)
+    assert open_at("", monday)
+}
+
+test "a closed library is not worked on, and settings are kept" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        let _ = offer(l, "/nowhere/a.mkv", 5, 5)?
+        let closed = ""
+        for _ in 0..168 { closed.push("0") }
+        l.schedule = closed
+        let _ = save_library(l)?
+        assert claim()?.is_none()
+        l.schedule = ""
+        let _ = save_library(l)?
+        assert claim()?.is_some()
+        assert read_settings()?.trash_days == 0
+        write_settings(Settings { trash_days: 14 })?
+        assert read_settings()?.trash_days == 14
+    }
+}
+
+test "trash expires by when it arrived, and never when switched off" {
+    assert !expired(1000, 1_000_000_000, 0)
+    assert !expired(0, 1_000_000_000, 14)
+    assert expired(1000, 1000 + 15 * 86400, 14)
+    assert !expired(1000, 1000 + 13 * 86400, 14)
+}
