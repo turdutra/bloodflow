@@ -12,6 +12,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Careful replacing.** A new file is decoded from start to end and compared with the original before it takes its place. Originals go to a trash folder.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.
+- **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
 - **Accounts**, tasks, webhooks and reports, and working hours for the whole server or per library.
 

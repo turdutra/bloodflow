@@ -46,6 +46,7 @@ pub fn catalog() -> Vec<Element> {
     for e in move loop_steps() { all.push(e) }
     for e in move docs_steps() { all.push(e) }
     for e in move extra_steps() { all.push(e) }
+    for e in move subtitle_steps() { all.push(e) }
     for e in move meta_steps() { all.push(e) }
     all
 }
@@ -185,7 +186,8 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             else if meta_step(n, mut r)? is .Some(out) { out }
             else if loop_step(n, mut r)? is .Some(out) { out }
             else if docs_step(n, mut r)? is .Some(out) { out }
-            else if extra_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
+            else if extra_step(n, mut r)? is .Some(out) { out }
+            else if subtitle_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
         },
     }
 }

@@ -228,6 +228,7 @@ pub fn careful_steps(f: Flow) -> Vec<str> {
             "file.delete_original" => "moves the original to the trash",
             "file.delete_empty" => "deletes a folder if it is empty",
             "file.move" => "moves the file away",
+            "subs.translate" => "sends subtitle text to the service set up for the assistant, which may charge for it",
             "ff.custom" => "passes its own options to ffmpeg",
             _ => if n.kind.starts_with("notify.") || n.kind.starts_with("web.") || n.kind.starts_with("server.") || n.kind.starts_with("arr.") { "sends something to another service" } else { "" },
         }
@@ -253,18 +254,24 @@ fn auth_headers(s: AssistantSettings) -> Vec<str> {
 /// Claude models whose safety refusals another Claude model can pick up within the same request.
 fn has_fallback(model: str) -> bool { list_has("claude-fable-5-2,claude-fable-5-1,claude-opus-5-5,claude-opus-5,claude-sonnet-5-5", model) }
 
-/// The request body for one round of talk.
-pub fn chat_body(s: AssistantSettings, system: str, lines: Vec<ChatLine>) -> str {
+/// The request body for one round of talk that is answered in JSON.
+pub fn chat_body(s: AssistantSettings, system: str, lines: Vec<ChatLine>) -> str { chat_body_with(s, system, lines, true, false) }
+
+/// `brief_thought` asks for little hidden reasoning, which is billed as output. Each service has its
+/// own word for it, and a model that does not know the setting refuses the request with 400.
+pub fn chat_body_with(s: AssistantSettings, system: str, lines: Vec<ChatLine>, as_json: bool, brief_thought: bool) -> str {
     let messages: Vec<OaMessage> = [OaMessage { role: if x.role == "assistant" { "assistant" } else { "user" }, content: x.text.clone() } for x in lines]
     let model = std.json.encode(s.model)
     if s.service == "anthropic" {
         let more = if has_fallback(s.model) { ",\"fallbacks\":\"default\"" } else { "" }
+        if brief_thought { more.push(",\"output_config\":{\"effort\":\"low\"}") }
         return "{\"model\":$model,\"max_tokens\":16000,\"system\":${std.json.encode(system)},\"messages\":${std.json.encode(messages)}$more}"
     }
     let with_system: Vec<OaMessage> = [OaMessage { role: "system", content: system.clone() }]
     for m in messages { with_system.push(m.clone()) }
     // Not every compatible server knows this setting, so only the two that document it get it.
-    let format = if s.service == "openai" || s.service == "deepseek" { ",\"response_format\":{\"type\":\"json_object\"}" } else { "" }
+    let format = if as_json && (s.service == "openai" || s.service == "deepseek") { ",\"response_format\":{\"type\":\"json_object\"}" } else { "" }
+    if brief_thought { format.push(",\"reasoning_effort\":\"low\"") }
     "{\"model\":$model,\"messages\":${std.json.encode(with_system)}$format}"
 }
 
@@ -282,12 +289,32 @@ fn api_problem(a: WebAnswer, s: AssistantSettings) -> str {
     if said.is_empty() { hint } else { "$hint ${tail(said, 300)}" }
 }
 
-fn chat(s: AssistantSettings, system: str, lines: Vec<ChatLine>, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+/// One round of talk as a request.
+fn chat_call(s: AssistantSettings, body: str) -> WebCall {
     let claude = s.service == "anthropic"
     let headers = auth_headers(s)
     if claude && has_fallback(s.model) { headers.push("anthropic-beta: server-side-fallback-2026-07-01") }
-    let a = send_for(WebCall { method: "POST", url: "${no_slash(s.url)}/${if claude { "messages" } else { "chat/completions" }}", headers, body: chat_body(s, system, lines) }, folder, false, 300)?
+    WebCall { method: "POST", url: "${no_slash(s.url)}/${if claude { "messages" } else { "chat/completions" }}", headers, body: body.clone() }
+}
+
+fn chat(s: AssistantSettings, system: str, lines: Vec<ChatLine>, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let a = send_for(chat_call(s, chat_body(s, system, lines)), folder, false, 300)?
     if a.status != 200 { fail StepError { message: api_problem(a, s) } }
+    chat_text(s, a)?
+}
+
+@derive(std.Json) struct TokenCount { input_tokens: i64 = 0, output_tokens: i64 = 0, prompt_tokens: i64 = 0, completion_tokens: i64 = 0 }
+@derive(std.Json) struct Counted { usage: TokenCount = TokenCount {} }
+
+/// Tokens read and written, if the service says so.
+fn chat_usage(body: str) -> (i64, i64) {
+    let u = try { std.json.decode<Counted>(body)?.usage } catch { _ => TokenCount {} }
+    (u.input_tokens + u.prompt_tokens, u.output_tokens + u.completion_tokens)
+}
+
+/// The text in an answer, or why there is none.
+fn chat_text(s: AssistantSettings, a: WebAnswer) -> str fails { StepError } {
+    let claude = s.service == "anthropic"
     if claude {
         let r = try { std.json.decode<AnAnswer>(a.body)? } catch { _ => fail step_error("The answer could not be read. Is this address really Anthropic's?") }
         if r.stop_reason is .Some(why) {

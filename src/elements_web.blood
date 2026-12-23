@@ -54,6 +54,27 @@ pub fn send_from(c: WebCall, folder: str, session: bool) -> WebAnswer needs { st
 
 /// The same, waiting up to `seconds` for the answer.
 pub fn send_for(c: WebCall, folder: str, session: bool, seconds: u64) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    web_answer(capture("curl", web_args(c, folder, session, seconds)?, seconds + 10)?)
+}
+
+/// The same for answers that take minutes: it gives up at once when the run is cancelled. No answer
+/// at all comes back as status 0.
+fn send_watched(c: WebCall, folder: str, seconds: u64) -> WebAnswer needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let cmd = std.sys.command("curl")
+    for a in web_args(c, folder, false, seconds)? { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, (seconds + 10) * SECOND_NS)
+    let out = run_watched(cmd)?
+    if out.status is .Code { code: 0 } { web_answer(out.stdout) } else { WebAnswer { status: 0, body: "" } }
+}
+
+fn web_answer(raw: str) -> WebAnswer {
+    let cut: u64 = 0
+    for i in 0..raw.len() { if raw.byte(i) == '\n' { cut = i } }
+    WebAnswer { status: std.num.parse_u64(raw[cut..raw.len()].clone().trim()) ?? 0, body: raw[0..cut].clone() }
+}
+
+/// Writes the request to a private file and says how to run curl with it.
+fn web_args(c: WebCall, folder: str, session: bool, seconds: u64) -> Vec<str> needs { std.sys.Fs } fails { StepError } {
     if !c.url.starts_with("http://") && !c.url.starts_with("https://") { fail step_error("the address must start with http:// or https://") }
     let conf = "url = ${curl_quote(c.url)}\nrequest = ${curl_quote(c.method)}\n"
     for h in c.headers {
@@ -78,10 +99,7 @@ pub fn send_for(c: WebCall, folder: str, session: bool, seconds: u64) -> WebAnsw
         }
         std.sys.write_text(conf_path, conf)?
     } catch { e => fail io_step(e, "could not prepare the request") }
-    let raw = capture("curl", ["-q", "-sS", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "$seconds", "--max-filesize", "67108864", "-w", "\n%{http_code}", "-K", conf_path], seconds + 10)?
-    let cut: u64 = 0
-    for i in 0..raw.len() { if raw.byte(i) == '\n' { cut = i } }
-    WebAnswer { status: std.num.parse_u64(raw[cut..raw.len()].clone().trim()) ?? 0, body: raw[0..cut].clone() }
+    ["-q", "-sS", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "$seconds", "--max-filesize", "67108864", "-w", "\n%{http_code}", "-K", conf_path]
 }
 
 fn must_work(a: WebAnswer, who: str) fails { StepError } {

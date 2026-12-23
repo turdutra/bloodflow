@@ -1,0 +1,170 @@
+namespace bloodflow
+
+/// A translator in three formats. The model's name decides how it misbehaves.
+const TRANSLATE_MOCK: str = r#"
+import http.server,json,os,re,sys
+out=sys.argv[1];seen={}
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def send(self,c,b):
+        b=json.dumps(b).encode();self.send_response(c);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
+    def do_POST(self):
+        raw=self.rfile.read(int(self.headers['content-length'])).decode();q=json.loads(raw);m=q['model']
+        open(out+'/log','a').write(json.dumps(q)+'\n')
+        if (self.headers.get('x-api-key') or self.headers.get('authorization','')[7:])!='KEY1': return self.send(401,{'error':{'message':'no'}})
+        claude=self.path.endswith('/messages')
+        if m=='old' and ('reasoning_effort' in q or 'output_config' in q): return self.send(400,{'error':{'message':'unknown setting'}})
+        seen[m]=seen.get(m,0)+1
+        if m=='busy' and seen[m]==1: return self.send(429,{'error':{'message':'slow down'}})
+        last=q['messages'][-1]['content']
+        if 'Translate:\n' not in last: a='Anna and Bo are friends.'
+        else:
+            L=[x.split('|',1) for x in last.split('Translate:\n')[1].splitlines()]
+            T=['NL '+t for n,t in L]
+            if m=='shifty' and seen[m]==2: T=T[1:]+T[:1]
+            if m=='lazy': T=[t for n,t in L]
+            if m=='droppy' and len(L)>12: T[5]=''
+            if m=='halfdeaf' and len(L)==1 and 'number 7 ' in L[0][1] or m=='halfdeaf' and len(L)>1 and any('number 7 ' in t for n,t in L): T=['']*len(L)
+            a='Here you are:\n'+'\n'.join(f'{n}|{t}' for (n,_),t in zip(L,T))
+        if claude: return self.send(200,{'content':[{'type':'text','text':a}],'stop_reason':'end_turn','usage':{'input_tokens':100,'output_tokens':50}})
+        self.send(200,{'choices':[{'message':{'role':'assistant','content':a},'finish_reason':'stop'}],'usage':{'prompt_tokens':100,'completion_tokens':50}})
+s=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)
+open(out+'/port.tmp','w').write(str(s.server_port));os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+/// A dialogue of `n` lines of uneven length, with a pause after line 50.
+fn dialogue(n: u64) -> str {
+    let out = ""
+    let at: u64 = 1
+    for i in 0..n {
+        out.push("${i + 1}\n00:${two(at / 60)}:${two(at % 60)},000 --> 00:${two(at / 60)}:${two(at % 60)},900\nThis is number ${i + 1} ${"and so on ".repeat(i * 7 % 5)}\n\n")
+        at += if i == 49 { 9 } else { 1 }
+    }
+    out
+}
+
+test "SRT files are read as they come, and written cleanly" {
+    let c = read_srt("\u{feff}1\r\n00:00:01,000 --> 00:00:02,000\r\n{\\an8}<font color=\"#fff\">Hi <i>there</i></font>\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n- One\r\n\r\n- Two\r\n\r\n3\n00:00:05,000 --> 00:00:06,000\n♪ ♪\n")
+    assert c.len() == 3
+    assert c[0].place == "{\\an8}" && c[0].text == "Hi <i>there</i>"
+    assert c[1].text == "- One\n- Two"
+    assert !has_words(c[2].text) && has_words("Ça") && has_words("да") && !has_words("... - 12") && has_words("進撃")
+    assert write_srt(c).starts_with("1\n00:00:01,000 --> 00:00:02,000\n{\\an8}Hi <i>there</i>\n\n2\n")
+    assert read_srt(write_srt(c)).len() == 3
+    assert read_srt("no subtitle").is_empty()
+}
+
+test "translated texts are laid out for a screen" {
+    assert lay_out("Short one") == "Short one"
+    assert lay_out("a\n\n b ") == "a b"
+    assert lay_out("- Yes.\n- No, I really do not think that is what they said to us.") == "- Yes.\n- No, I really do not think that is what they said to us."
+    assert lay_out("If you had told me that yesterday, I would have come with you.") == "If you had told me that yesterday,\nI would have come with you."
+    assert lay_out("x --> y") == "x -> y"
+    let one = "進撃".repeat(30)
+    assert lay_out(one) == one
+}
+
+test "a bad answer is recognised" {
+    let from = [c.text.clone() for c in read_srt(dialogue(40))]
+    let good = ["NL $x" for x in from]
+    assert check_part(from, good) == ""
+    assert check_part(from, from) == "it was not translated"
+    let missing = good.clone()
+    missing[4] = " "
+    assert check_part(from, missing) == "line 5 is missing"
+    let moved = [good[(i + 1) % 40].clone() for i in 0..40]
+    assert check_part(from, moved) == "the texts moved to other lines"
+    let back = [good[(i + 39) % 40].clone() for i in 0..40]
+    assert check_part(from, back) == "the texts moved to other lines"
+    // Only the second half slipped.
+    let half = [if i < 18 { good[i].clone() } else { good[std.num.min(i + 1, 39)].clone() } for i in 0..40]
+    assert !check_part(from, half).is_empty()
+    assert read_numbered("Sure!\n1|a\n 3 | c | d\n9|x\n2|- b / - e", 3) == ["a", "- b\n- e", "c | d"]
+}
+
+test "parts end at pauses and cover every line" {
+    let times = [c.time.clone() for c in read_srt(dialogue(130))]
+    let p = split_parts(times)
+    assert p[0] == (0, 50) && p[p.len() - 1].1 == 130
+    for i in 1..p.len() { assert p[i].0 == p[i - 1].1 }
+    for n in [1u64, 79, 80, 81, 110, 111, 500] {
+        let q = split_parts([times[i % 130].clone() for i in 0..n])
+        let sum: u64 = 0
+        for x in q {
+            assert x.1 > x.0 && x.1 - x.0 <= 80
+            sum += x.1 - x.0
+        }
+        assert sum == n
+    }
+    assert split_parts([]).is_empty()
+}
+
+test "a film's subtitle is translated beside it, whatever the model does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", TRANSLATE_MOCK, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 170 * SECOND_NS)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let at = "http://127.0.0.1:${fake_port(t)?}/v1"
+        put(t, ["run/x", "lib/x"])?
+        let raw = t.join("raw.mkv")?
+        make_clip(raw, 3)?
+        std.sys.write_text(t.join("s.srt")?, dialogue(130))?
+        let film = t.join("lib/Some Film (2020).mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-i", raw.clone(), "-i", t.join("s.srt")?, "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt", "-metadata:s:s:0", "language=eng", film.clone()], 60)?
+        let r = Run.new(film.clone(), t.join("lib")?, t.join("run")?, t.join("trash")?)
+        let made = t.join("lib/Some Film (2020).AI.nl.srt")?
+        let source = read_srt(dialogue(130))
+        for x in [("anthropic", "claude-haiku-5-5"), ("openai", "plain"), ("deepseek", "old"), ("other", "shifty"), ("openai", "droppy"), ("openai", "busy"), ("openai", "halfdeaf")] {
+            let config: Vec<(str, str)> = [("to", "Dutch"), ("ai_service", x.0.clone()), ("ai_url", at.clone()), ("ai_key", "KEY1"), ("model", x.1.clone())]
+            assert step("subs.translate", config, mut r)? == 1
+            let got = read_srt(std.sys.Fs.read_text(made)?)
+            assert got.len() == 130
+            for i in 0..130 {
+                assert got[i].time == source[i].time
+                let want = if x.1 == "halfdeaf" && i == 6 { source[i].text.clone() } else { "NL ${source[i].text}" }
+                assert got[i].text.replace("\n", " ") == want
+            }
+            // There already, and nothing is asked again.
+            let sent = std.sys.Fs.read_text(t.join("log")?)?
+            assert step("subs.translate", config, mut r)? == 2
+            assert std.sys.Fs.read_text(t.join("log")?)? == sent
+            std.sys.Fs.remove(made)?
+        }
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert log.contains("\"output_config\": {\"effort\": \"low\"}") && log.contains("\"reasoning_effort\": \"low\"")
+        assert log.contains("Some Film (2020)") && log.contains("Notes on the film:\\nAnna and Bo") && !log.contains("response_format") && !log.contains("-->")
+        let config: Vec<(str, str)> = [("ai_service", "openai"), ("ai_url", at.clone()), ("ai_key", "KEY1"), ("model", "lazy"), ("to", "Dutch")]
+        assert refuses("subs.translate", config, mut r)
+        assert !exists(made)
+        for bad in [("ai_key", "WRONG"), ("ai_key", ""), ("to", "Klingon"), ("from", "Klingon"), ("label", "../x"), ("label", "en")] {
+            let c: Vec<(str, str)> = [if y.0 == bad.0 { bad.clone() } else if y.0 == "model" { ("model", "plain") } else { y.clone() } for y in config]
+            if !c.any({ y => y.0 == bad.0 }) { c.push(bad.clone()) }
+            assert refuses("subs.translate", c, mut r)
+        }
+        // English is there, French was asked for as the source, and a film without any has none.
+        assert step("subs.translate", [("to", "en"), ("ai_service", "openai"), ("ai_key", "KEY1")], mut r)? == 2
+        assert step("subs.translate", [("to", "nl"), ("from", "fr"), ("ai_service", "openai"), ("ai_key", "KEY1")], mut r)? == 3
+        let bare = Run.new(raw, t.path(), t.join("run")?, t.join("trash")?)
+        assert step("subs.translate", [("to", "nl")], mut bare)? == 3
+        // An old file beside it, in an old encoding.
+        let _ = capture("python3", ["-I", "-c", "import sys;open(sys.argv[1],'wb').write('1\\n00:00:01,000 --> 00:00:02,000\\nDéjà vu, très bien\\n'.encode('cp1252'))", t.join("raw.fr.srt")?], 30)?
+        assert step("subs.translate", [("to", "nl"), ("label", ""), ("ai_service", "openai"), ("ai_url", at), ("ai_key", "KEY1"), ("model", "plain")], mut bare)? == 1
+        assert std.sys.Fs.read_text(t.join("raw.nl.srt")?)?.contains("NL Déjà vu, très bien")
+    }
+}
+
+test "the key reaches the step only while a flow runs" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let doc = std.json.encode(chain([node("a", "input.video", []), node("b", "subs.translate", [("to", "Dutch")]), node("c", "subs.translate", [("model", "tiny")])]))
+        let l = set_up("/nowhere", std.json.decode<Flow>(doc)?)?
+        put_setting("assistant", std.json.encode(AssistantSettings { service: "openai", url: "https://x/v1", key: "SECRET", model: "big" }))?
+        let ready = std.json.decode<Flow>(flow_to_run(l.flow_id)? ?? "")?
+        assert ready.nodes[1].opt("ai_key", "") == "SECRET" && ready.nodes[1].opt("model", "") == "big" && ready.nodes[2].opt("model", "") == "tiny"
+        assert !(flow_doc(l.flow_id)? ?? "").contains("SECRET") && !std.json.encode(make_backup()?.flows).contains("SECRET")
+    }
+}

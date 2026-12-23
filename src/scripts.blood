@@ -48,12 +48,20 @@ pub fn delete_script(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     ""
 }
 
-/// Puts the code into the steps that ask for it, just before a flow runs.
-pub fn with_scripts(doc: str) -> str needs { sql.Db } fails { sql.Error } {
-    if !doc.contains("tool.shared_script") { return doc.clone() }
+/// Fills in what steps take from elsewhere, just before a flow runs: the code of shared scripts, and
+/// the language model's address and key. Saved flows never hold these.
+pub fn ready_to_run(doc: str) -> str needs { sql.Db } fails { sql.Error } {
+    if !doc.contains("tool.shared_script") && !doc.contains("subs.translate") { return doc.clone() }
     let f = try { std.json.decode<Flow>(doc)? } catch { _ => return doc.clone() }
     let all = scripts()?
+    let ai = assistant_settings()?
     for n in mut f.nodes {
+        if n.kind == "subs.translate" {
+            n.config.insert("ai_service", ai.service.clone())
+            n.config.insert("ai_url", ai.url.clone())
+            n.config.insert("ai_key", ai.key.clone())
+            if (n.config.get_cloned("model") ?? "").trim().is_empty() { n.config.insert("model", ai.model.clone()) }
+        }
         if n.kind != "tool.shared_script" { continue }
         let want = n.config.get_cloned("script") ?? ""
         for s in all {
@@ -66,7 +74,7 @@ pub fn with_scripts(doc: str) -> str needs { sql.Db } fails { sql.Error } {
     std.json.encode(f)
 }
 
-pub fn flow_to_run(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { if flow_doc(id)? is .Some(doc) { .Some(with_scripts(doc)?) } else { .None } }
+pub fn flow_to_run(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { if flow_doc(id)? is .Some(doc) { .Some(ready_to_run(doc)?) } else { .None } }
 
 /// `NAME = text` per line, for the script's environment.
 fn script_values(text: str, r: Run) -> Vec<str> fails { StepError } {

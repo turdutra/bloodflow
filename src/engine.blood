@@ -19,7 +19,7 @@ pub layer SavedFlows: Flows needs { sql.Db } {
     fn find(name: str) -> Option<Flow> {
         let doc: Option<str> = try { sql"SELECT doc FROM flows WHERE name = $name ORDER BY id LIMIT 1".scalar_opt<str>()? } catch { _ => .None }
         let .Some(text) = doc else { return .None }
-        try { .Some(std.json.decode<Flow>(with_scripts(text)?)?) } catch { _ => .None }
+        try { .Some(std.json.decode<Flow>(ready_to_run(text)?)?) } catch { _ => .None }
     }
 }
 

@@ -144,13 +144,12 @@ fn add_subtitle_files(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
         let path = std.path.join(dir, name)
         let p = probe(path)?
         if p.count("subtitle") != 1 { continue }
-        let middle = if name.len() > film.len() + extension(name).len() + 2 { name[film.len() + 1..name.len() - extension(name).len() - 1].clone() } else { "" }
-        let language = ""
-        for part in middle.split(".") { if language.is_empty() && !language_codes(part).is_empty() { language = language_codes(part).split(",").get(0) ?? "" } }
+        let (codes, forced) = side_language(name, film)
+        let language = codes.split(",").get(0) ?? ""
         r.builder.extra.push(path)
         r.builder.tracks.push(Track {
             source: r.builder.extra.len(), index: 0, kind: "subtitle", codec: p.streams[0].codec_name.clone(), language, title: "",
-            channels: 0, is_default: false, forced: list_has(middle.replace(".", ","), "forced"), removed: false, width: 0, height: 0,
+            channels: 0, is_default: false, forced, removed: false, width: 0, height: 0,
             transfer: "", filters: [], added: true, options: [], encode: [],
         })
         r.builder.changed = true
