@@ -39,6 +39,8 @@ pub fn catalog() -> Vec<Element> {
     for e in move builder_steps() { all.push(e) }
     for e in move file_steps() { all.push(e) }
     for e in move web_steps() { all.push(e) }
+    for e in move media_steps() { all.push(e) }
+    for e in move meta_steps() { all.push(e) }
     all
 }
 
@@ -81,8 +83,19 @@ pub fn list_has(list: str, want: str) -> bool {
 fn number(n: Node, key: str, fallback: str) -> f64 { std.num.parse_f64(n.opt(key, fallback).trim()) ?? 0.0 }
 fn yes(b: bool) -> i64 { if b { 1 } else { 2 } }
 
+/// Fills in every setting the user never touched with the default the editor shows for it.
+pub fn with_defaults(n: Node) -> Node {
+    let full = n.clone()
+    for e in catalog() {
+        if e.kind != n.kind { continue }
+        for field in e.fields { if !full.config.contains(field.key) { full.config.insert(field.key.clone(), field.default.clone()) } }
+    }
+    full
+}
+
 /// Does one step and says which output to leave by. 0 ends the flow.
-pub fn perform(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+    let n = with_defaults(given)
     match n.kind {
         "input.file" => 1,
         "input.video" => {
@@ -158,7 +171,9 @@ pub fn perform(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
         _ => {
             if n.kind.starts_with("ff.") { builder_step(n, mut r)? }
             else if file_step(n, mut r)? is .Some(out) { out }
-            else if web_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
+            else if web_step(n, mut r)? is .Some(out) { out }
+            else if media_step(n, mut r)? is .Some(out) { out }
+            else if meta_step(n, mut r)? is .Some(out) { out } else { fail step_error("this version does not know the step ${n.kind}") }
         },
     }
 }

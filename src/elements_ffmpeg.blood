@@ -36,6 +36,17 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.titles", g, "Set track titles", next, [pick("track", "Tracks", "audio", kinds), f("title", "Title, using {lang} {codec} {channels}", "text", "{lang} {codec} {channels}")]),
         el("ff.sort", g, "Sort tracks", next, [pick("track", "Tracks", "audio", kinds), f("languages", "Languages in order", "text", "eng")]),
         el("ff.trim", g, "Trim", next, [f("start", "Cut from the start (seconds)", "number", "0"), f("end", "Cut from the end (seconds)", "number", "0")]),
+        el("ff.bitrate", g, "Set video bitrate", next, [f("kbps", "Bitrate (kbit/s)", "number", "4000")]),
+        el("ff.watermark", g, "Watermark", next, [f("image", "Image file", "text", ""), pick("corner", "Corner", "bottom right", ["bottom right", "bottom left", "top right", "top left"])]),
+        el("ff.burn", g, "Burn in subtitles", next, [f("language", "Language", "text", "eng")]),
+        el("ff.add_subs", g, "Add subtitle files next to the film", next, []),
+        el("ff.remove_title", g, "Remove tracks by title", next, [pick("track", "Tracks", "audio", kinds), f("pattern", "Regular expression", "text", "(?i)commentary")]),
+        el("ff.forced", g, "Mark forced subtitles by title", next, []),
+        el("ff.keep_original", g, "Keep original language", next, [pick("track", "Tracks", "audio", kinds), f("also", "Also keep, separated by commas", "text", "eng"), f("name", "Original language (from a find step)", "text", "{movie.OriginalLanguage}")]),
+        el("ff.chapters", g, "Add chapters if missing", next, [f("minutes", "One every (minutes)", "number", "5")]),
+        el("ff.aspect", g, "Set aspect ratio", next, [f("ratio", "Ratio", "text", "16:9")]),
+        el("ff.apple", g, "Tag HEVC for Apple devices", next, []),
+        el("ff.strip_dovi", g, "Remove Dolby Vision layer", next, []),
         el("ff.strip_meta", g, "Remove metadata", next, []),
         el("ff.container", g, "Container", next, [pick("ext", "Container", "mkv", ["mkv", "mp4", "mov", "webm", "ts"])]),
         el("ff.custom", g, "Custom output options", next, [f("args", "Options, one per line", "area", "")]),
@@ -285,11 +296,12 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
                 r.builder.before.push("-t")
                 r.builder.before.push("$left")
                 r.builder.seconds = left
+                r.builder.start = from
                 r.builder.changed = true
             }
         },
         "ff.run" => return run_builder(n, mut r)?,
-        _ => fail step_error("this version does not know the step ${n.kind}"),
+        _ => more_builder(n, mut r)?,
     }
     1
 }
@@ -360,9 +372,10 @@ fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
     }
     if r.builder.kept() == 0 { fail step_error("every track would be removed") }
     r.builder.prepare()?
+    let ends = r.builder.track_ends()?
     let out = r.scratch(r.builder.container.clone())
     let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds)?
-    verify_output(out, r.builder.seconds, r.builder.kept(), n.opt("decode", "yes") == "yes")?
+    verify_output(out, r.builder.seconds, r.builder.kept_media(), n.opt("decode", "yes") == "yes", ends)?
     Monitor.log("made ${size_of(out)?} bytes from ${size_of(r.working)?}")
     r.working = out
     r.builder = Builder.empty()

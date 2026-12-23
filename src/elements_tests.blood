@@ -1,18 +1,22 @@
 namespace bloodflow
 
 /// Runs one step after an input and returns the output it left by.
-fn step(kind: str, config: Vec<(str, str)>, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
-    perform(node("s", kind, config), mut r)?
+fn step(kind: str, config: Vec<(str, str)>, mut r: Run) -> i64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+    try { perform(node("s", kind, config), mut r)? } catch { StepError { message } => {
+        // Shown by the test runner when a test fails.
+        std.sys.Stdio.eprintln("$kind: $message")
+        fail StepError { message }
+    } }
 }
 
-fn refuses(kind: str, config: Vec<(str, str)>, mut r: Run) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } {
+fn refuses(kind: str, config: Vec<(str, str)>, mut r: Run) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } {
     try {
         let _ = step(kind, config, mut r)?
         false
     } catch { StepError { .. } => true }
 }
 
-fn build(steps: Vec<(str, Vec<(str, str)>)>, mut r: Run) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
+fn build(steps: Vec<(str, Vec<(str, str)>)>, mut r: Run) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
     let _ = step("ff.start", [], mut r)?
     for s in steps { let _ = step(s.0, s.1, mut r)? }
     let _ = step("ff.run", [], mut r)?
@@ -136,7 +140,7 @@ test "every step in the catalog is one the engine knows" {
             assert seen.insert(e.kind.clone())
             if e.kind.starts_with("file.delete_") { continue }
             // Never run here: their default addresses are real services.
-            if e.group == "Notify" || e.group == "Web" || e.group == "Media servers" { continue }
+            if e.group == "Notify" || e.group == "Web" || e.group == "Media servers" || e.group == "Metadata" { continue }
             let r = Run.new("/nonexistent/a.mkv", "/nonexistent", "/nonexistent/t", "/nonexistent/trash")
             r.builder.open = true
             let unknown = try {

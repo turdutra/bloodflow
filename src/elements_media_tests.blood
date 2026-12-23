@@ -1,0 +1,188 @@
+namespace bloodflow
+
+test "audio is converted with its cover and tags, and normalized" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let song = t.join("song.flac")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=3", "-metadata", "title=Old", song.clone()], 30)?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=300x300", "-frames:v", "1", t.join("cover.jpg")?], 30)?
+        let r = Run.new(song, t.path(), t.join("tmp")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(r.temp)?
+        assert step("input.audio", [], mut r)? == 1
+        assert (r.lookup("audio.title") ?? "") == "Old"
+        assert step("audio.cover", [], mut r)? == 1
+        assert step("audio.tag", [("tags", "title=New {audio.title}\nartist=A=B")], mut r)? == 1
+        assert step("audio.convert", [("codec", "mp3")], mut r)? == 1
+        let p = probe(r.working)?
+        assert p.count("audio") == 1
+        assert p.count("video") == 1
+        let tags = p.format.tags ?? Map.new<str, str>()
+        assert (tags.get_cloned("title") ?? "") == "New Old"
+        assert (tags.get_cloned("artist") ?? "") == "A=B"
+        assert step("audio.convert", [("codec", "mp3")], mut r)? == 2
+        for c in ["aac", "alac", "opus", "ogg", "wav", "flac"] { assert step("audio.convert", [("codec", c.clone())], mut r)? == 1 }
+        assert step("audio.normalize", [], mut r)? == 1
+        assert step("media.duration", [("seconds", "2")], mut r)? == 1
+        assert step("video.from_audio", [], mut r)? == 1
+        assert exists(song)
+    }
+}
+
+test "images are converted, shrunk, turned and made into video" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let image = t.join("a.png")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=801x401", "-frames:v", "1", image.clone()], 30)?
+        let r = Run.new(image, t.path(), t.path(), t.join("trash")?)
+        assert step("image.landscape", [], mut r)? == 1
+        assert step("image.pixels", [("megapixels", "1")], mut r)? == 2
+        assert step("image.convert", [("format", "jpg")], mut r)? == 1
+        assert step("image.convert", [("format", "webp")], mut r)? == 1
+        assert step("image.resize", [("width", "400"), ("height", "400")], mut r)? == 1
+        assert probe(r.working)?.streams[0].width == 400
+        assert step("image.resize", [("width", "400"), ("height", "400")], mut r)? == 2
+        assert step("image.rotate", [], mut r)? == 1
+        assert step("image.portrait", [], mut r)? == 1
+        assert step("image.flip", [], mut r)? == 1
+        assert step("image.to_video", [("seconds", "2")], mut r)? == 1
+        assert refuses("input.image", [], mut Run.new(t.join("missing.png")?, t.path(), t.path(), t.path()))
+    }
+}
+
+test "side files, burned subtitles, a watermark, chapters and options all reach the output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("It's, a [film]; x:y.mkv")?
+        make_clip(film, 3)?
+        std.sys.write_text(t.join("It's, a [film]; x:y.en.forced.srt")?, "1\n00:00:00,000 --> 00:00:02,000\nHello\n")?
+        let mark = t.join("mark's, [logo].png")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=red:size=40x40", "-frames:v", "1", mark.clone()], 30)?
+        let r = Run.new(film, t.path(), t.join("tmp")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(r.temp)?
+        build([("ff.add_subs", []), ("ff.chapters", [("minutes", "0.02")])], mut r)?
+        let p = probe(r.working)?
+        assert p.count("subtitle") == 1
+        assert p.streams[3].tag("language") == "eng"
+        assert p.streams[3].flag("forced")
+        assert p.chapters.len() == 3
+        build([
+            ("ff.video", [("codec", "hevc"), ("preset", "ultrafast")]), ("ff.burn", []), ("ff.watermark", [("image", mark.clone())]), ("ff.scale", [("height", "120")]),
+            ("ff.bitrate", [("kbps", "300")]), ("ff.aspect", [("ratio", "4:3")]), ("ff.apple", []), ("ff.container", [("ext", "mp4")]),
+        ], mut r)?
+        let done = probe(r.working)?
+        assert done.streams[0].codec_name == "hevc"
+        assert done.streams[0].codec_tag_string == "hvc1"
+        assert done.streams[0].height == 120
+        assert step("video.extract_subs", [], mut r)? == 1
+        assert step("video.thumbnail", [], mut r)? == 1
+        assert exists(t.join("It's, a [film]; x:y.jpg")?)
+        assert step("video.extract_audio", [], mut r)? == 1
+        assert extension(r.working) == "mp3"
+    }
+}
+
+test "the original language is kept by its name, and an unknown one removes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 1)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.keep_original", [], mut r)?
+        assert r.builder.kept() == 3
+        r.vars.insert("movie.OriginalLanguage", "French")
+        let _ = step("ff.keep_original", [("also", "jpn")], mut r)?
+        assert r.builder.kept() == 2
+        assert r.builder.tracks[1].removed
+        assert !r.builder.tracks[2].removed
+    }
+}
+
+test "names are understood" {
+    assert guess_name("Blade.Runner.2049.2017.2160p.BluRay") == Guess { title: "Blade Runner 2049", year: 2017, season: 0, episode: 0 }
+    assert guess_name("2012 (2009)") == Guess { title: "2012", year: 2009, season: 0, episode: 0 }
+    assert guess_name("Amélie (2001) [1080p]") == Guess { title: "Amélie", year: 2001, season: 0, episode: 0 }
+    assert guess_name("The.Show.S01E12.1080p.WEB") == Guess { title: "The Show", year: 0, season: 1, episode: 12 }
+    assert guess_name("1917") == Guess { title: "1917", year: 0, season: 0, episode: 0 }
+    assert guess_name("Sense8 S02E03") == Guess { title: "Sense8", year: 0, season: 2, episode: 3 }
+    assert clean_name("What: If? A/B") == "What - If AB"
+}
+
+const META: str = r#"
+import http.server,json,sys,os
+out=sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        p=self.path; code=200
+        if p.startswith('/search/movie?query=Am%C3%A9lie&year=2001'): d={'page':1,'results':[{'id':194,'title':'Amelie','extra':[1]}]} if self.headers.get('authorization')=='Bearer tok' else {}
+        elif p=='/movie/194': d={'id':194,'title':'Amelie: <A> & B','release_date':'2001-04-25','overview':'x','original_language':'fr','imdb_id':None,'genres':[{'id':1,'name':'Comedy'}]}
+        elif p.startswith('/singlesearch/shows?q=The%20Show'): d={'id':5,'name':'The Show','language':'English','genres':['Drama'],'premiered':None}
+        elif p=='/shows/5/episodebynumber?season=1&number=2': d={'id':1,'name':'Pilot/Two','airdate':'2020-01-01'}
+        else: code,d=404,{}
+        b=json.dumps(d).encode();self.send_response(code);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
+s=http.server.HTTPServer(('127.0.0.1',0),H)
+open(out+'/port.tmp','w').write(str(s.server_port));os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+test "a film and an episode are looked up, renamed and described" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", META, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 60_000_000_000)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let tries: u64 = 0
+        while !exists(t.join("port")?) && tries < 100 {
+            std.tasks.sleep(std.time.millis(50))?
+            tries += 1
+        }
+        let at = "http://127.0.0.1:${std.sys.Fs.read_text(t.join("port")?)?}"
+        let film = t.join("Amélie (2001).mkv")?
+        std.sys.write_text(film, "x")?
+        let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+        assert refuses("meta.rename_movie", [], mut r)
+        assert step("meta.movie", [("url", at.clone()), ("token", "tok")], mut r)? == 1
+        assert step("meta.genre", [("list", "comedy")], mut r)? == 1
+        let _ = step("meta.nfo", [], mut r)?
+        assert std.sys.Fs.read_text(t.join("Amélie (2001).nfo")?)?.contains("<title>Amelie: &lt;A&gt; &amp; B</title>")
+        let _ = step("meta.rename_movie", [], mut r)?
+        assert file_name(r.working) == "Amelie - A & B (2001).mkv"
+        assert exists(film)
+        let ep = t.join("The.Show.S01E02.mkv")?
+        std.sys.write_text(ep, "x")?
+        let e = Run.new(ep, t.path(), t.join("run2")?, t.join("trash")?)
+        assert step("meta.episode", [("url", at.clone())], mut e)? == 1
+        let _ = step("meta.rename_episode", [], mut e)?
+        assert file_name(e.working) == "The Show - S01E02 - PilotTwo.mkv"
+        assert step("meta.episode", [("url", at.clone())], mut Run.new("/x/Unknown.S09E09.mkv", "/x", t.join("run3")?, "/x/t"))? == 2
+    }
+}
+
+test "HDR becomes SDR, and interlaced video in a transport stream survives the length check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let hdr = t.join("hdr.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=2", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", hdr.clone()], 60)?
+        let r = Run.new(hdr, t.path(), t.path(), t.join("trash")?)
+        assert step("logic.hdr", [], mut r)? == 1
+        build([("ff.video", [("codec", "h264"), ("preset", "ultrafast")]), ("ff.sdr", [])], mut r)?
+        assert step("logic.hdr", [], mut r)? == 2
+        assert probe(r.working)?.streams[0].pix_fmt == "yuv420p"
+        let ts = t.join("tv.ts")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=50:duration=4", "-f", "lavfi", "-i", "sine=duration=4", "-vf", "tinterlace=interleave_top", "-flags", "+ildct+ilme", "-c:v", "mpeg2video", "-c:a", "mp2", "-output_ts_offset", "5000", ts.clone()], 60)?
+        assert (std.num.parse_f64(probe(ts)?.format.start_time) ?? 0.0) > 4000.0
+        let v = Run.new(ts, t.path(), t.path(), t.join("trash")?)
+        v.serial = 50
+        build([("ff.video", [("codec", "h264"), ("preset", "ultrafast")]), ("ff.deinterlace", []), ("ff.denoise", []), ("ff.fps", [("fps", "25")]), ("ff.container", [("ext", "mkv")])], mut v)?
+        assert probe(v.working)?.seconds() > 3.5
+    }
+}

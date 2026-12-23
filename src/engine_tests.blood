@@ -85,7 +85,7 @@ test "a short output is refused" {
         let film = t.join("short.mkv")?
         make_clip(film, 2)?
         let refused = try {
-            verify_output(film, 60.0, 3, false)?
+            verify_output(film, 60.0, 3, false, [])?
             false
         } catch { StepError { message } => message.contains("expected 60") }
         assert refused
@@ -102,7 +102,7 @@ test "a damaged file fails the full decode" {
         for i in bytes.len() / 3..bytes.len() / 2 { bytes[i] = 0x55 }
         std.sys.Fs.write(film, bytes)?
         let refused = try {
-            verify_output(film, 3.0, 3, true)?
+            verify_output(film, 3.0, 3, true, [])?
             false
         } catch { StepError { .. } => true }
         assert refused
@@ -167,5 +167,25 @@ test "nvidia encodes 10-bit hevc" {
         let p = probe(r.working)?
         assert p.streams[0].codec_name == "hevc"
         assert p.streams[0].pix_fmt == "yuv420p10le"
+    }
+}
+
+test "a short extra track is fine, but a video that stops early is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("uneven.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=8", "-f", "lavfi", "-i", "sine=duration=8", "-f", "lavfi", "-i", "sine=duration=3", "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", film.clone()], 60)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        let _ = perform(node("a", "ff.start", []), mut r)?
+        let _ = perform(node("b", "ff.video", [("preset", "ultrafast")]), mut r)?
+        assert perform(node("c", "ff.run", []), mut r)? == 1
+        let cut = t.join("cut.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-t", "4", "-i", film.clone(), "-i", film.clone(), "-map", "0:0", "-map", "1:1", "-map", "1:2", "-c", "copy", cut.clone()], 60)?
+        let why = try {
+            verify_output(cut, 8.0, 3, true, [7.9, 7.9, 0.0])?
+            "accepted"
+        } catch { StepError { message } => message.clone() }
+        assert why.starts_with("track 0 stops at")
     }
 }

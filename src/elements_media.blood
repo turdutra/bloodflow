@@ -1,0 +1,247 @@
+/// Audio, image and single-purpose video steps. Each makes a new working file and checks it.
+namespace bloodflow
+
+pub fn media_steps() -> Vec<Element> {
+    let next: Vec<str> = ["Next"]
+    let yes_no: Vec<str> = ["Yes", "No"]
+    [
+        el("input.audio", "Input", "Audio file", next, []),
+        el("input.image", "Input", "Image file", next, []),
+        el("audio.convert", "Audio", "Convert audio file", ["Converted", "Already that codec"], [
+            pick("codec", "Codec", "mp3", ["mp3", "aac", "alac", "flac", "opus", "ogg", "wav"]), f("bitrate", "Bitrate (kbit/s), for lossy codecs", "number", "192"),
+        ]),
+        el("audio.normalize", "Audio", "Normalize audio file", next, [f("lufs", "Target loudness (LUFS)", "number", "-16")]),
+        el("audio.tag", "Audio", "Set audio tags", next, [f("tags", "Tags, one per line, such as artist=Name", "area", "")]),
+        el("audio.cover", "Audio", "Embed album art", ["Added", "No image or already there"], [f("image", "Image file", "text", "{folder.Orig.FullName}/cover.jpg")]),
+        el("audio.bitrate", "Audio", "Audio bitrate at least", yes_no, [f("kbps", "Bitrate (kbit/s)", "number", "320")]),
+        el("media.duration", "Audio", "Longer than", yes_no, [f("seconds", "Seconds", "number", "60")]),
+        el("video.extract_audio", "Video", "Extract audio", next, [pick("codec", "Codec", "mp3", ["mp3", "aac", "flac", "opus", "wav"]), f("bitrate", "Bitrate (kbit/s), for lossy codecs", "number", "192")]),
+        el("video.extract_subs", "Video", "Extract subtitles", ["Extracted", "None found"], [f("to", "Destination folder", "text", "{folder.Orig.FullName}"), f("language", "Language (empty for all)", "text", "")]),
+        el("video.thumbnail", "Video", "Create thumbnail", next, [f("path", "Image to write", "text", "{folder.Orig.FullName}/{file.Orig.FileNameNoExtension}.jpg"), f("width", "Width", "number", "640"), f("percent", "Taken at (% of the film)", "number", "20")]),
+        el("video.from_audio", "Video", "Audio to video", next, []),
+        el("image.convert", "Image", "Convert image", ["Converted", "Already that format"], [pick("format", "Format", "webp", ["webp", "jpg", "png"]), f("quality", "Quality (1 to 100)", "number", "85")]),
+        el("image.resize", "Image", "Shrink image", ["Resized", "Already small enough"], [f("width", "Largest width", "number", "1920"), f("height", "Largest height", "number", "1920")]),
+        el("image.rotate", "Image", "Rotate image", next, [pick("turn", "Turn", "90 right", ["90 right", "90 left", "180"])]),
+        el("image.flip", "Image", "Flip image", next, [pick("way", "Direction", "left to right", ["left to right", "top to bottom"])]),
+        el("image.to_video", "Image", "Image to video", next, [f("seconds", "Seconds", "number", "5")]),
+        el("image.landscape", "Image", "Image is landscape", yes_no, []),
+        el("image.portrait", "Image", "Image is portrait", yes_no, []),
+        el("image.pixels", "Image", "Image has at least", yes_no, [f("megapixels", "Megapixels", "number", "2")]),
+    ]
+}
+
+/// Makes a new working file with one ffmpeg run. `seconds` of 0 skips the length check.
+fn make(mut r: Run, ext: str, before: Vec<str>, args: Vec<str>, seconds: f64) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let out = r.scratch(ext)
+    let a: Vec<str> = before.clone()
+    for x in ["-protocol_whitelist", "file", "-i", r.working.clone()] { a.push(x.clone()) }
+    for x in args { a.push(x.clone()) }
+    a.push(out.clone())
+    let _ = ffmpeg(a, seconds)?
+    verify_output(out, seconds, probe(out)?.media(), true, [])?
+    r.working = out
+}
+
+/// The codec arguments and the extension for an audio file.
+fn audio_format(codec: str, kbps: u64) -> (Vec<str>, str) fails { StepError } {
+    let lossy = "${std.num.max(kbps, 32)}k"
+    match codec {
+        "mp3" => (["-c:a", "libmp3lame", "-b:a", lossy.clone()], "mp3"),
+        "aac" => (["-c:a", "aac", "-b:a", lossy.clone()], "m4a"),
+        "alac" => (["-c:a", "alac"], "m4a"),
+        "flac" => (["-c:a", "flac"], "flac"),
+        "opus" => (["-c:a", "libopus", "-b:a", lossy.clone()], "opus"),
+        "ogg" => (["-c:a", "libvorbis", "-b:a", lossy.clone()], "ogg"),
+        "wav" => (["-c:a", "pcm_s16le"], "wav"),
+        _ => fail step_error("unknown audio codec $codec"),
+    }
+}
+
+fn first_audio(p: Probe) -> ProbeStream fails { StepError } {
+    for s in p.streams { if s.codec_type == "audio" { return s.clone() } }
+    fail step_error("there is no audio in this file")
+}
+
+fn picture(p: Probe) -> ProbeStream fails { StepError } {
+    for s in p.streams { if s.codec_type == "video" && s.width > 0 { return s.clone() } }
+    fail step_error("this is not an image")
+}
+
+/// Cover art survives only in containers that can hold it.
+fn to_audio(codec: str, kbps: u64, keep_cover: bool, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let p = probe(r.working)?
+    let _ = first_audio(p)?
+    let (enc, ext) = audio_format(codec, kbps)?
+    let a: Vec<str> = ["-map", "0:a:0"]
+    let cover = p.streams.any({ s => s.flag("attached_pic") })
+    if keep_cover && cover && list_has("mp3,m4a,flac", ext) { for x in ["-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"] { a.push(x.clone()) } }
+    for x in ["-map_metadata", "0"] { a.push(x.clone()) }
+    for x in enc { a.push(x.clone()) }
+    make(mut r, ext, [], a, p.seconds())?
+}
+
+pub fn media_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let out: i64 = match n.kind {
+        "input.audio" => {
+            let p = probe(r.working)?
+            let s = first_audio(p)?
+            r.vars.insert("audio.Codec", s.codec_name.clone())
+            r.vars.insert("audio.Duration", "${p.seconds()}")
+            if p.format.tags is .Some(t) { t.for_each({ k, v => r.vars.insert("audio.${lower(k)}", v.clone()) }) }
+            1
+        },
+        "input.image" => {
+            let s = picture(probe(r.working)?)?
+            r.vars.insert("image.Width", "${s.width}")
+            r.vars.insert("image.Height", "${s.height}")
+            r.vars.insert("image.Format", s.codec_name.clone())
+            1
+        },
+        "audio.convert" => {
+            let codec = n.opt("codec", "mp3")
+            let now = first_audio(probe(r.working)?)?.codec_name
+            let same = match codec { "ogg" => "vorbis", "wav" => "pcm_s16le", _ => codec.clone() }
+            if now == same { 2 } else {
+                to_audio(codec, number(n, "bitrate", "192").to_u64(), true, mut r)?
+                1
+            }
+        },
+        "audio.normalize" => {
+            let p = probe(r.working)?
+            let codec = match first_audio(p)?.codec_name { "vorbis" => "ogg", "pcm_s16le" => "wav", c => c.clone() }
+            let kbps = std.num.max((std.num.parse_u64(p.format.bit_rate) ?? 192000) / 1000, 96)
+            let (enc, ext) = audio_format(codec, std.num.min(kbps, 320))?
+            let a: Vec<str> = ["-map", "0:a:0", "-map_metadata", "0", "-af", "loudnorm=I=${number(n, "lufs", "-16")}:TP=-1.5:LRA=11,aresample=48000"]
+            for x in enc { a.push(x.clone()) }
+            make(mut r, ext, [], a, p.seconds())?
+            1
+        },
+        "audio.tag" => {
+            let p = probe(r.working)?
+            let a: Vec<str> = ["-map", "0", "-c", "copy"]
+            for line in n.opt("tags", "").lines() {
+                let eq = line.find("=") ?? line.len()
+                if eq == line.len() { continue }
+                a.push("-metadata")
+                a.push("${line[0..eq].clone().trim()}=${r.expand(line[eq + 1..line.len()].clone())}")
+            }
+            make(mut r, extension(r.working), [], a, p.seconds())?
+            1
+        },
+        "audio.cover" => {
+            let p = probe(r.working)?
+            let image = r.expand(n.opt("image", ""))
+            if !exists(image) || p.streams.any({ s => s.flag("attached_pic") }) { 2 } else {
+                if !list_has("mp3,m4a,flac", extension(r.working)) { fail step_error("${extension(r.working)} files cannot hold album art") }
+                make(mut r, extension(r.working), [], ["-protocol_whitelist", "file", "-i", image, "-map", "0:a", "-map", "1:v:0", "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic", "-map_metadata", "0"], p.seconds())?
+                1
+            }
+        },
+        "audio.bitrate" => yes((std.num.parse_f64(probe(r.working)?.format.bit_rate) ?? 0.0) >= number(n, "kbps", "320") * 1000.0),
+        "media.duration" => yes(probe(r.working)?.seconds() > number(n, "seconds", "60")),
+        "video.extract_audio" => {
+            to_audio(n.opt("codec", "mp3"), number(n, "bitrate", "192").to_u64(), false, mut r)?
+            1
+        },
+        "video.extract_subs" => extract_subtitles(n, mut r)?,
+        "video.thumbnail" => {
+            let to = full_path(r.expand(n.opt("path", "")))?
+            let at = probe(r.working)?.seconds() * std.num.clamp(number(n, "percent", "20"), 0.0, 99.0) / 100.0
+            let film = r.working.clone()
+            make(mut r, "jpg", ["-ss", "$at"], ["-map", "0:v:0", "-frames:v", "1", "-update", "1", "-vf", "scale=${number(n, "width", "640").to_u64()}:-2"], 0.0)?
+            copy_safely(r.working, to)?
+            r.working = film
+            1
+        },
+        "video.from_audio" => {
+            let p = probe(r.working)?
+            let _ = first_audio(p)?
+            make(mut r, "mp4", [], ["-filter_complex", "[0:a:0]showwaves=s=1280x720:mode=line:rate=25,format=yuv420p[v]", "-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k"], p.seconds())?
+            1
+        },
+        "image.convert" => {
+            let to = n.opt("format", "webp")
+            let from = picture(probe(r.working)?)?.codec_name
+            if from == to || (from == "mjpeg" && to == "jpg") { 2 } else {
+                image_to(to, [], number(n, "quality", "85"), mut r)?
+                1
+            }
+        },
+        "image.resize" => {
+            let s = picture(probe(r.working)?)?
+            let (w, h) = (number(n, "width", "1920").to_u64(), number(n, "height", "1920").to_u64())
+            if s.width <= w && s.height <= h { 2 } else {
+                same_image(["-vf", "scale=$w:$h:force_original_aspect_ratio=decrease"], mut r)?
+                1
+            }
+        },
+        "image.rotate" => {
+            same_image(["-vf", match n.opt("turn", "90 right") { "90 left" => "transpose=2", "180" => "transpose=1,transpose=1", _ => "transpose=1" }], mut r)?
+            1
+        },
+        "image.flip" => {
+            same_image(["-vf", if n.opt("way", "left to right") == "top to bottom" { "vflip" } else { "hflip" }], mut r)?
+            1
+        },
+        "image.to_video" => {
+            let _ = picture(probe(r.working)?)?
+            let secs = std.num.clamp(number(n, "seconds", "5"), 1.0, 3600.0)
+            make(mut r, "mp4", ["-loop", "1", "-framerate", "25", "-t", "$secs"], ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast"], secs)?
+            1
+        },
+        "image.landscape" => {
+            let s = picture(probe(r.working)?)?
+            yes(s.width > s.height)
+        },
+        "image.portrait" => {
+            let s = picture(probe(r.working)?)?
+            yes(s.height > s.width)
+        },
+        "image.pixels" => {
+            let s = picture(probe(r.working)?)?
+            yes((s.width * s.height).to_f64() / 1000000.0 >= number(n, "megapixels", "2"))
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+fn same_image(filter: Vec<str>, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let ext = extension(r.working)
+    if !list_has("jpg,jpeg,png,webp", ext) { fail step_error("convert this image to jpg, png or webp first") }
+    image_to(ext, filter, 92.0, mut r)?
+}
+
+fn image_to(ext: str, filter: Vec<str>, quality: f64, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let a: Vec<str> = filter.clone()
+    for x in ["-frames:v", "1", "-update", "1", "-map_metadata", "0"] { a.push(x.clone()) }
+    match ext {
+        // JPEG's own scale runs from 2 (best) to 31.
+        "jpg" | "jpeg" => for x in ["-c:v", "mjpeg", "-q:v", "${(31.0 - std.num.clamp(quality, 1.0, 100.0) * 0.29).to_u64()}"] { a.push(x.clone()) },
+        "webp" => for x in ["-c:v", "libwebp", "-quality", "$quality"] { a.push(x.clone()) },
+        "png" => for x in ["-c:v", "png"] { a.push(x.clone()) },
+        _ => fail step_error("unknown image format $ext"),
+    }
+    make(mut r, ext, [], a, 0.0)?
+}
+
+/// Writes each text subtitle beside the film. A file that is already there is left alone.
+fn extract_subtitles(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let dir = full_path(r.expand(n.opt("to", "{folder.Orig.FullName}")))?
+    let want = n.opt("language", "")
+    let made: u64 = 0
+    for s in probe(r.working)?.streams {
+        if s.codec_type != "subtitle" || image_subtitle(s.codec_name) { continue }
+        let lang = s.tag("language")
+        if !want.is_empty() && lang != want { continue }
+        let ext = if s.codec_name == "ass" { "ass" } else { "srt" }
+        let tmp = r.scratch(ext)
+        let _ = ffmpeg(["-protocol_whitelist", "file", "-i", r.working.clone(), "-map", "0:${s.index}", tmp.clone()], 0.0)?
+        let mark = if lang.is_empty() || !plain(lang) { "" } else { ".$lang" }
+        let to = free_name(dir, "${stem(r.original)}$mark${if s.flag("forced") { ".forced" } else { "" }}.$ext")
+        copy_safely(tmp, to)?
+        Monitor.log("wrote $to")
+        made += 1
+    }
+    if made > 0 { 1 } else { 2 }
+}

@@ -1,0 +1,194 @@
+/// More FFmpeg Builder steps: overlays, side files, chapters and track selection by name.
+namespace bloodflow
+
+pub fn more_builder(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    match n.kind {
+        "ff.bitrate" => {
+            if r.builder.wanted.len() < 3 { fail step_error("put an Encode video step before the bitrate") }
+            let kbps = number(n, "kbps", "4000").to_u64()
+            if kbps == 0 { fail step_error("the bitrate must be more than 0") }
+            // An encoder's second and third arguments are its quality option and value.
+            r.builder.wanted[1] = "-b"
+            r.builder.wanted[2] = "${kbps}k"
+            for i in 0..r.builder.tracks.len() {
+                if r.builder.tracks[i].kind == "video" && !r.builder.tracks[i].encode.is_empty() { r.builder.tracks[i].encode = r.builder.wanted.clone() }
+            }
+        },
+        "ff.watermark" => {
+            let image = full_path(r.expand(n.opt("image", "")))?
+            if !exists(image) { fail step_error("the watermark $image does not exist") }
+            let link = plain_link(image, mut r)?
+            let at = match n.opt("corner", "bottom right") {
+                "bottom left" => "20:H-h-20",
+                "top right" => "W-w-20:20",
+                "top left" => "20:20",
+                _ => "W-w-20:H-h-20",
+            }
+            let k = r.serial
+            video_filter(mut r, "null[base$k];movie=$link[mark$k];[base$k][mark$k]overlay=$at")
+        },
+        "ff.burn" => {
+            let want = n.opt("language", "eng")
+            let place: Option<u64> = .None
+            let nth: u64 = 0
+            for t in r.builder.tracks {
+                if t.kind != "subtitle" || t.source != 0 { continue }
+                if place.is_none() && t.language == want && !image_subtitle(t.codec) { place = .Some(nth) }
+                nth += 1
+            }
+            let .Some(si) = place else {
+                Monitor.log("no text subtitles in $want to burn in")
+                return
+            }
+            let link = plain_link(r.builder.input, mut r)?
+            video_filter(mut r, "subtitles=filename=$link:si=$si")
+        },
+        "ff.add_subs" => add_subtitle_files(mut r)?,
+        "ff.remove_title" => {
+            let m = try { regex.Matcher.compile(n.opt("pattern", ""), regex.CompileOptions {})? } catch { _ => fail step_error("the pattern is not a valid regular expression") }
+            let kind = n.opt("track", "audio")
+            let left: u64 = 0
+            for t in r.builder.tracks { if t.kind == kind && !t.removed && !regex.is_match(m, t.title) { left += 1 } }
+            if left == 0 && kind == "audio" {
+                Monitor.log("every audio track matches, so all of them stay")
+                return
+            }
+            for t in mut r.builder.tracks {
+                if t.kind == kind && !t.removed && regex.is_match(m, t.title) {
+                    t.removed = true
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.forced" => {
+            for t in mut r.builder.tracks {
+                if t.kind == "subtitle" && !t.forced && lower(t.title).contains("forced") {
+                    t.forced = true
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.keep_original" => {
+            let name = r.expand(n.opt("name", "{movie.OriginalLanguage}"))
+            let codes = language_codes(name)
+            if codes.is_empty() {
+                Monitor.log("the original language '$name' is not known, so no track is removed")
+                return
+            }
+            let keep = Map.new<str, str>()
+            keep.insert("track", n.opt("track", "audio"))
+            keep.insert("keep", "$codes,und,${n.opt("also", "eng")}")
+            remove_languages(Node { id: n.id.clone(), kind: n.kind.clone(), config: move keep }, mut r)?
+        },
+        "ff.chapters" => add_chapters(n, mut r)?,
+        "ff.aspect" => {
+            for t in mut r.builder.tracks {
+                if t.kind == "video" {
+                    t.options.push("-aspect")
+                    t.options.push(n.opt("ratio", "16:9"))
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.apple" => {
+            let will_be_hevc = !r.builder.wanted.is_empty() && (r.builder.wanted[0] == "libx265" || r.builder.wanted[0].starts_with("hevc"))
+            for t in mut r.builder.tracks {
+                if t.kind == "video" && (will_be_hevc || (t.codec == "hevc" && t.encode.is_empty())) {
+                    t.options.push("-tag")
+                    t.options.push("hvc1")
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.strip_dovi" => {
+            for t in mut r.builder.tracks {
+                if t.kind == "video" && t.codec == "hevc" && t.encode.is_empty() {
+                    t.options.push("-bsf")
+                    t.options.push("dovi_rpu=strip=1")
+                    r.builder.changed = true
+                }
+            }
+        },
+        _ => fail step_error("this version does not know the step ${n.kind}"),
+    }
+}
+
+/// A link with a plain name, because ffmpeg's filter syntax gives meaning to quotes, colons,
+/// brackets and commas in a path.
+fn plain_link(path: str, mut r: Run) -> str needs { std.sys.Fs } fails { StepError } {
+    let ext = extension(path)
+    let safe_ext = if plain(ext) { ext } else { "bin" }
+    let link = r.scratch(safe_ext)
+    if !plain(link) { fail step_error("the data folder's path may only contain letters, digits, / . _ and - for this step") }
+    try { std.sys.Fs.symlink(path, link)? } catch { e => fail io_step(e, "could not link $path") }
+    link
+}
+
+pub fn plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// `Film.srt`, `Film.en.srt` and `Film.en.forced.srt` belong to `Film.mkv`.
+fn add_subtitle_files(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let dir = parent_dir(r.original)
+    let film = stem(r.original)
+    let names: Vec<str> = []
+    for e in (std.sys.Fs.list(dir) ?? []) { if e.kind is .File && e.name.starts_with("$film.") && list_has("srt,ass,vtt", extension(e.name)) { names.push(e.name.clone()) } }
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let p = probe(path)?
+        if p.count("subtitle") != 1 { continue }
+        let middle = if name.len() > film.len() + extension(name).len() + 2 { name[film.len() + 1..name.len() - extension(name).len() - 1].clone() } else { "" }
+        let language = ""
+        for part in middle.split(".") { if language.is_empty() && !language_codes(part).is_empty() { language = language_codes(part).split(",").get(0) ?? "" } }
+        r.builder.extra.push(path)
+        r.builder.tracks.push(Track {
+            source: r.builder.extra.len(), index: 0, kind: "subtitle", codec: p.streams[0].codec_name.clone(), language, title: "",
+            channels: 0, is_default: false, forced: list_has(middle.replace(".", ","), "forced"), removed: false, width: 0, height: 0,
+            transfer: "", filters: [], added: true, options: [], encode: [],
+        })
+        r.builder.changed = true
+        Monitor.log("adding $name")
+    }
+}
+
+fn add_chapters(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if !probe(r.builder.input)?.chapters.is_empty() {
+        Monitor.log("the file already has chapters")
+        return
+    }
+    let every = number(n, "minutes", "5") * 60.0
+    if every < 1.0 { fail step_error("chapters must be at least a second long") }
+    let text = ";FFMETADATA1\n"
+    let start: f64 = 0.0
+    let k: u64 = 1
+    while start < r.builder.seconds {
+        let end = std.num.min(start + every, r.builder.seconds)
+        text.push("[CHAPTER]\nTIMEBASE=1/1000\nSTART=${(start * 1000.0).to_u64()}\nEND=${(end * 1000.0).to_u64()}\ntitle=Chapter $k\n")
+        start += every
+        k += 1
+    }
+    let path = r.scratch("txt")
+    try { std.sys.write_text(path, text)? } catch { e => fail io_step(e, "could not write the chapters") }
+    r.builder.extra.push(path)
+    r.builder.chapters = r.builder.extra.len()
+    r.builder.changed = true
+}
+
+/// The codes a file may use for a language, from its English name or any of the codes; empty if unknown.
+pub fn language_codes(name: str) -> str {
+    let table: Vec<str> = [
+        "eng,en,english", "fre,fra,fr,french", "ger,deu,de,german", "spa,es,spanish", "ita,it,italian", "por,pt,portuguese",
+        "jpn,ja,japanese", "kor,ko,korean", "chi,zho,zh,chinese,mandarin,cantonese", "rus,ru,russian", "dut,nld,nl,dutch,flemish",
+        "swe,sv,swedish", "nor,no,nob,norwegian", "dan,da,danish", "fin,fi,finnish", "pol,pl,polish", "cze,ces,cs,czech",
+        "hun,hu,hungarian", "tur,tr,turkish", "gre,ell,el,greek", "heb,he,hebrew", "ara,ar,arabic", "hin,hi,hindi", "tha,th,thai",
+        "vie,vi,vietnamese", "ukr,uk,ukrainian", "rum,ron,ro,romanian", "bul,bg,bulgarian", "ind,id,indonesian", "ice,isl,is,icelandic",
+    ]
+    for row in table { if !name.is_empty() && list_has(row, name) { return row.clone() } }
+    ""
+}

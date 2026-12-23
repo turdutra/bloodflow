@@ -2,6 +2,8 @@
 namespace bloodflow
 
 pub struct Track {
+    /// Which input it comes from: 0 is the film, the rest are `Builder.extra`.
+    source: u64,
     index: u64,
     kind: str,
     codec: str,
@@ -18,6 +20,8 @@ pub struct Track {
     filters: Vec<str>,
     /// A second output made from the same input track.
     added: bool,
+    /// Options for this output track that also work without encoding.
+    options: Vec<str>,
     /// Output codec arguments; empty means copy.
     encode: Vec<str>,
 }
@@ -26,9 +30,15 @@ pub struct Builder {
     open: bool,
     input: str,
     seconds: f64,
+    /// Where a trim starts.
+    start: f64,
     tracks: Vec<Track>,
     /// The encoder asked for, kept even when the codec already matched, because a filter needs one.
     wanted: Vec<str>,
+    /// More input files, such as a subtitle beside the film.
+    extra: Vec<str>,
+    /// The input whose chapters are used.
+    chapters: u64,
     /// Options that go before the input, such as a start time.
     before: Vec<str>,
     custom: Vec<str>,
@@ -39,13 +49,15 @@ pub struct Builder {
 }
 
 pub fn Builder.empty() -> Builder {
-    Builder { open: false, input: "", seconds: 0.0, tracks: [], wanted: [], before: [], custom: [], container: "", strip_metadata: false, changed: false }
+    Builder { open: false, input: "", seconds: 0.0, start: 0.0, tracks: [], wanted: [], extra: [], chapters: 0, before: [], custom: [], container: "", strip_metadata: false, changed: false }
 }
 
 pub fn Builder.start(file: str, p: Probe) -> Builder {
     let tracks: Vec<Track> = []
     for s in p.streams {
         tracks.push(Track {
+            source: 0,
+            options: [],
             index: s.index,
             kind: s.codec_type.clone(),
             codec: s.codec_name.clone(),
@@ -69,9 +81,16 @@ pub fn Builder.start(file: str, p: Probe) -> Builder {
         }
     }
     Builder {
-        open: true, input: file.clone(), seconds: p.seconds(), tracks: move tracks, wanted: [], before: [], custom: [],
+        open: true, input: file.clone(), seconds: p.seconds(), start: 0.0, tracks: move tracks, wanted: [], extra: [], chapters: 0, before: [], custom: [],
         container: extension(file), strip_metadata: false, changed: false,
     }
+}
+
+/// How many media tracks the output should have.
+pub fn Builder.kept_media(b: Builder) -> u64 {
+    let n: u64 = 0
+    for t in b.tracks { if !t.removed && t.kind != "data" { n += 1 } }
+    n
 }
 
 pub fn Builder.kept(b: Builder) -> u64 {
@@ -84,16 +103,17 @@ pub fn Builder.kept(b: Builder) -> u64 {
 pub fn Builder.arguments(b: Builder, output: str) -> Vec<str> {
     let a: Vec<str> = b.before.clone()
     for x in ["-protocol_whitelist", "file", "-i", b.input.clone()] { a.push(x.clone()) }
+    for e in b.extra { for x in ["-protocol_whitelist", "file", "-i", e.clone()] { a.push(x.clone()) } }
     for t in b.tracks {
         if !t.removed {
             a.push("-map")
-            a.push("0:${t.index}")
+            a.push("${t.source}:${t.index}")
         }
     }
     a.push("-map_metadata")
     a.push(if b.strip_metadata { "-1" } else { "0" })
     a.push("-map_chapters")
-    a.push("0")
+    a.push("${b.chapters}")
     a.push("-c")
     a.push("copy")
     let out: u64 = 0
@@ -117,6 +137,7 @@ pub fn Builder.arguments(b: Builder, output: str) -> Vec<str> {
             a.push("-metadata:s:$out")
             a.push("title=${t.title}")
         }
+        for i in 0..t.options.len() { a.push(if i % 2 == 0 { "${t.options[i]}:$out" } else { t.options[i].clone() }) }
         a.push("-disposition:$out")
         a.push(disposition(t))
         out += 1
@@ -140,6 +161,8 @@ fn disposition(t: Track) -> str {
 pub fn Builder.prepare(mut b: Builder) fails { StepError } {
     let mp4 = b.container == "mp4" || b.container == "mov"
     let wanted = b.wanted.clone()
+    // A cut moves the film's clock but not the other file's, so its subtitles would be out of step.
+    if !b.extra.is_empty() && !b.before.is_empty() { fail step_error("trim in a separate run: it cannot be combined with added subtitles or chapters") }
     for t in mut b.tracks {
         if t.removed { continue }
         if t.kind == "video" && !t.filters.is_empty() && t.encode.is_empty() {
@@ -167,12 +190,72 @@ pub fn audio_encoder(codec: str, channels: u64, per_channel: u64) -> Vec<str> {
     [name, "-b", "${per_channel * std.num.max(channels, 1)}k"]
 }
 
+/// The last timestamp of each track that is still running in the film's last half minute, by track
+/// number. A track missing here ended early in the source too, so its length is not checked.
+pub fn late_ends(path: str) -> Map<u64, f64> needs { std.sys.Process } fails { StepError } {
+    let p = probe(path)?
+    let start = std.num.parse_f64(p.format.start_time) ?? 0.0
+    let from = start + std.num.max(p.seconds() - 30.0, 0.0)
+    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-read_intervals", "$from%", "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0", path.clone()], 300)?
+    let ends = Map.new<u64, f64>()
+    for line in text.lines() {
+        let parts = line.split(",")
+        if parts.len() < 2 { continue }
+        let track = std.num.parse_u64(parts[0]) ?? 0
+        let at = (std.num.parse_f64(parts[1]) ?? 0.0) - start
+        if at > (ends.get_cloned(track) ?? 0.0) { ends.insert(track, at) }
+    }
+    ends
+}
+
+/// When each output track should end: 0 where that is not known.
+pub fn Builder.track_ends(b: Builder) -> Vec<f64> needs { std.sys.Process } fails { StepError } {
+    let source = late_ends(b.input)?
+    let ends: Vec<f64> = []
+    for t in b.tracks {
+        if t.removed { continue }
+        let known = if t.source == 0 && (t.kind == "video" || t.kind == "audio") { source.get_cloned(t.index) ?? 0.0 } else { 0.0 }
+        ends.push(if known > b.start { std.num.min(known - b.start, b.seconds) } else { 0.0 })
+    }
+    ends
+}
+
+/// Decodes every sound and picture track and returns where each one stopped, by track number.
+/// ffmpeg's own progress cannot tell: it follows the shortest track.
+fn decode_ends(path: str, p: Probe, seconds: f64) -> Map<u64, f64> needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } {
+    let a: Vec<str> = ["-xerror", "-protocol_whitelist", "file", "-i", path.clone()]
+    let k: u64 = 0
+    let which: Vec<u64> = []
+    for s in p.streams {
+        // Cover art is one frame, so it has no end to check.
+        if (s.codec_type != "video" && s.codec_type != "audio") || s.flag("attached_pic") { continue }
+        for x in ["-map", "0:${s.index}", "-stats_enc_post:$k", "$path.end$k", "-stats_enc_post_fmt:$k", "{t}"] { a.push(x.clone()) }
+        if s.codec_type == "audio" { for x in ["-filter:$k", "asetnsamples=n=12000:p=0"] { a.push(x.clone()) } }
+        which.push(s.index)
+        k += 1
+    }
+    let ends = Map.new<u64, f64>()
+    if which.is_empty() { return ends }
+    for x in ["-f", "null", "-"] { a.push(x.clone()) }
+    let seen = ffmpeg(a, seconds)?
+    if !seen.messages.is_empty() { fail step_error("the output has errors: ${seen.messages}") }
+    for i in 0..which.len() {
+        let file = "$path.end$i"
+        let last = 0.0
+        for line in tail(std.text.from_utf8_lossy(std.sys.Fs.read(file) ?? []), 200).lines() { last = std.num.parse_f64(line.trim()) ?? last }
+        std.sys.Fs.remove(file) ?? ()
+        ends.insert(which[i], last)
+    }
+    ends
+}
+
 /// ffmpeg can exit cleanly after writing a short or damaged file, so nothing is trusted unread.
-pub fn verify_output(path: str, seconds: f64, tracks: u64, full_decode: bool) needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } {
+/// `ends` is where each track should stop (see `Builder.track_ends`), or empty.
+pub fn verify_output(path: str, seconds: f64, tracks: u64, full_decode: bool, ends: Vec<f64>) needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } {
     let st = try { std.sys.Fs.stat(path)? } catch { e => fail io_step(e, "the output is missing") }
     if st.len == 0 { fail step_error("the output is empty") }
     let p = probe(path)?
-    if p.streams.len() != tracks { fail step_error("the output has ${p.streams.len()} tracks, expected $tracks") }
+    if p.media() != tracks { fail step_error("the output has ${p.media()} tracks, expected $tracks") }
     let allowed = std.num.max(1.0, seconds * 0.01)
     if seconds > 0.0 {
         let diff = p.seconds() - seconds
@@ -180,14 +263,18 @@ pub fn verify_output(path: str, seconds: f64, tracks: u64, full_decode: bool) ne
             fail step_error("the output lasts ${p.seconds()}s, expected ${seconds}s")
         }
     }
-    if full_decode {
-        Monitor.log("checking the output by decoding all of it")
-        let seen = ffmpeg(["-xerror", "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"], seconds)?
-        // ffmpeg exits with 0 when it loses its place in a damaged file and stops early, while the
-        // header still claims the full length. How far it got, and what it printed, tell the truth.
-        if !seen.messages.is_empty() { fail step_error("the output has errors: ${seen.messages}") }
-        if seconds > 0.0 && seen.seconds < seconds - allowed {
-            fail step_error("only ${seen.seconds}s of ${seconds}s could be decoded")
-        }
+    if !full_decode { return }
+    Monitor.log("checking the output by decoding all of it")
+    let got = decode_ends(path, p, seconds)?
+    // ffmpeg exits with 0 when it loses its place in a damaged file and stops early, while the
+    // header still claims the full length. Where each track really stopped tells the truth.
+    let longest: f64 = 0.0
+    for s in p.streams { longest = std.num.max(longest, got.get_cloned(s.index) ?? 0.0) }
+    if seconds > 0.0 && longest < seconds - allowed { fail step_error("only ${longest}s of ${seconds}s could be decoded") }
+    let slack = std.num.min(allowed, 5.0)
+    for i in 0..ends.len() {
+        if ends[i] <= 0.0 { continue }
+        let end = got.get_cloned(i) ?? 0.0
+        if end < ends[i] - slack { fail step_error("track $i stops at ${end}s, but should reach ${ends[i]}s") }
     }
 }

@@ -1,0 +1,184 @@
+/// Finding out which film or episode a file is, from its name and from TMDb or TVmaze.
+namespace bloodflow
+
+pub fn meta_steps() -> Vec<Element> {
+    let found: Vec<str> = ["Found", "Not found"]
+    let next: Vec<str> = ["Next"]
+    [
+        el("meta.movie", "Metadata", "Look up movie (TMDb)", found, [f("token", "TMDb read access token", "password", ""), f("url", "Server", "text", "https://api.themoviedb.org/3"), pick("source", "Take the name from", "file", ["file", "folder"])]),
+        el("meta.episode", "Metadata", "Look up TV episode (TVmaze)", found, [f("url", "Server", "text", "https://api.tvmaze.com")]),
+        el("meta.rename_movie", "Metadata", "Rename movie", next, [f("name", "Name", "text", "{movie.Title} ({movie.Year}).{ext}")]),
+        el("meta.rename_episode", "Metadata", "Rename episode", next, [f("name", "Name", "text", "{show.Title} - S{episode.Season2}E{episode.Number2} - {episode.Title}.{ext}")]),
+        el("meta.nfo", "Metadata", "Write NFO file", next, [f("path", "File to write", "text", "{folder.Orig.FullName}/{file.Orig.FileNameNoExtension}.nfo")]),
+        el("meta.genre", "Metadata", "Genre is", ["Yes", "No"], [f("list", "Genres, separated by commas", "text", "Animation")]),
+    ]
+}
+
+@derive(Eq, Show)
+pub struct Guess { title: str, year: u64, season: u64, episode: u64 }
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Reads `Show.Name.S01E02.1080p.mkv`, `Film (2020)` and `Film.2020.BluRay`. Zero means absent.
+pub fn guess_name(name: str) -> Guess {
+    let t = name.replace(".", " ").replace("_", " ")
+    let cut = t.len()
+    let year: u64 = 0
+    let season: u64 = 0
+    let episode: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let starts = i == 0 || !letter_or_digit(t.byte(i - 1))
+        if starts && season == 0 && episode == 0 && (t.byte(i) == 'S' || t.byte(i) == 's') {
+            let (s, after) = read_number(t, i + 1)
+            if after > i + 1 && after < t.len() && (t.byte(after) == 'E' || t.byte(after) == 'e') {
+                let (e, end) = read_number(t, after + 1)
+                if end > after + 1 {
+                    season = s
+                    episode = e
+                    cut = std.num.min(cut, i)
+                }
+            }
+        }
+        // The last year wins, so "2012 (2009)" and "Blade Runner 2049 2017" both work. A year at the
+        // very start is the title.
+        if starts && i > 0 && digit(t.byte(i)) {
+            let (y, end) = read_number(t, i)
+            if end == i + 4 && y >= 1900 && y <= 2099 && (end == t.len() || !letter_or_digit(t.byte(end))) && episode == 0 {
+                year = y
+                cut = i
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    let title = t[0..cut].clone().trim()
+    while title.ends_with("(") || title.ends_with("[") || title.ends_with("-") || title.ends_with(" ") { title = title[0..title.len() - 1].clone() }
+    Guess { title, year, season, episode }
+}
+
+fn letter_or_digit(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128 }
+
+/// Up to four digits from `at`, and where they end.
+fn read_number(t: str, at: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let i = at
+    while i < t.len() && i < at + 5 && digit(t.byte(i)) {
+        n = n * 10 + (t.byte(i) - '0').to_u64()
+        i += 1
+    }
+    (n, i)
+}
+
+@derive(std.Json) struct TmdbHit { id: i64, title: str = "", release_date: str = "" }
+@derive(std.Json) struct TmdbSearch { results: Vec<TmdbHit> = [] }
+@derive(std.Json) struct Named { name: str = "", english_name: str = "" }
+@derive(std.Json)
+struct TmdbMovie { id: i64, title: str = "", release_date: str = "", overview: str = "", original_language: str = "", imdb_id: Option<str> = .None, genres: Vec<Named> = [] }
+@derive(std.Json)
+struct MazeShow { id: i64, name: str = "", language: Option<str> = .None, genres: Vec<str> = [], premiered: Option<str> = .None }
+@derive(std.Json) struct MazeEpisode { name: str = "", airdate: str = "" }
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn get_json(url: str, token: str, mut r: Run) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let headers: Vec<str> = ["Accept: application/json"]
+    if !token.is_empty() { headers.push("Authorization: Bearer $token") }
+    let a = send(WebCall { method: "GET", url: url.clone(), headers, body: "" }, mut r)?
+    if a.status == 404 { return .None }
+    must_work(a, "the metadata server")?
+    .Some(a.body.clone())
+}
+
+fn unreadable() -> StepError { step_error("the metadata server's answer could not be read") }
+
+pub fn meta_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let out: i64 = match n.kind {
+        "meta.movie" => {
+            let g = guess_name(if n.opt("source", "file") == "folder" { file_name(parent_dir(r.original)) } else { stem(r.original) })
+            Monitor.log("looking for '${g.title}'${if g.year > 0 { " (${g.year})" } else { "" }}")
+            let year = if g.year > 0 { "&year=${g.year}" } else { "" }
+            let .Some(text) = get_json("${base(n)}/search/movie?query=${url_part(g.title)}$year", n.opt("token", ""), mut r)? else { return .Some(2) }
+            let hits = try { std.json.decode<TmdbSearch>(text)?.results } catch { _ => fail unreadable() }
+            if hits.is_empty() { return .Some(2) }
+            let .Some(full) = get_json("${base(n)}/movie/${hits[0].id}", n.opt("token", ""), mut r)? else { return .Some(2) }
+            let m = try { std.json.decode<TmdbMovie>(full)? } catch { _ => fail unreadable() }
+            r.vars.insert("movie.Title", m.title.clone())
+            r.vars.insert("movie.Year", if m.release_date.len() >= 4 { m.release_date[0..4].clone() } else { "${g.year}" })
+            r.vars.insert("movie.Overview", m.overview.clone())
+            r.vars.insert("movie.OriginalLanguage", m.original_language.clone())
+            r.vars.insert("movie.TmdbId", "${m.id}")
+            r.vars.insert("movie.ImdbId", m.imdb_id ?? "")
+            r.vars.insert("genres", std.text.join([x.name.clone() for x in m.genres], ","))
+            Monitor.log("found ${m.title}")
+            1
+        },
+        "meta.episode" => {
+            let g = guess_name(stem(r.original))
+            if g.episode == 0 { return .Some(2) }
+            let .Some(text) = get_json("${base(n)}/singlesearch/shows?q=${url_part(g.title)}", "", mut r)? else { return .Some(2) }
+            let show = try { std.json.decode<MazeShow>(text)? } catch { _ => fail unreadable() }
+            let .Some(ep_text) = get_json("${base(n)}/shows/${show.id}/episodebynumber?season=${g.season}&number=${g.episode}", "", mut r)? else { return .Some(2) }
+            let ep = try { std.json.decode<MazeEpisode>(ep_text)? } catch { _ => fail unreadable() }
+            r.vars.insert("show.Title", show.name.clone())
+            r.vars.insert("show.OriginalLanguage", show.language ?? "")
+            r.vars.insert("episode.Title", ep.name.clone())
+            r.vars.insert("episode.AirDate", ep.airdate.clone())
+            r.vars.insert("episode.Season", "${g.season}")
+            r.vars.insert("episode.Number", "${g.episode}")
+            r.vars.insert("episode.Season2", two(g.season))
+            r.vars.insert("episode.Number2", two(g.episode))
+            r.vars.insert("genres", std.text.join(show.genres, ","))
+            Monitor.log("found ${show.name}: ${ep.name}")
+            1
+        },
+        "meta.rename_movie" | "meta.rename_episode" => {
+            let name = r.expand(n.opt("name", if n.kind == "meta.rename_movie" { "{movie.Title} ({movie.Year}).{ext}" } else { "{show.Title} - S{episode.Season2}E{episode.Number2} - {episode.Title}.{ext}" }))
+            // A name still holding braces means the lookup did not run, and would be a bad name to keep.
+            if name.contains("{") { fail step_error("not everything in the name is known: $name") }
+            rename_working(clean_name(name), mut r)?
+            1
+        },
+        "meta.nfo" => {
+            let path = full_path(r.expand(n.opt("path", "")))?
+            if exists(path) { Monitor.log("$path is already there, so it is kept") } else {
+                try { std.sys.write_text(path, nfo(r)?)? } catch {
+                    StepError { message } => fail StepError { message },
+                    std.sys.IoError { kind, path: at } => fail io_step(std.sys.io(kind, at), "could not write the NFO file"),
+                }
+            }
+            1
+        },
+        "meta.genre" => {
+            let hit = false
+            for g in (r.lookup("genres") ?? "").split(",") { if !g.is_empty() && list_has(n.opt("list", ""), g) { hit = true } }
+            yes(hit)
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// Drops what a file name cannot hold on Linux, Windows or a network share.
+pub fn clean_name(s: str) -> str {
+    let out = s.replace(": ", " - ")
+    for bad in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(bad, "") }
+    out.trim()
+}
+
+pub fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+fn nfo(r: Run) -> str fails { StepError } {
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    if r.lookup("movie.Title").is_some() {
+        return "$head<movie>\n  <title>${known(r, "movie.Title")}</title>\n  <year>${known(r, "movie.Year")}</year>\n  <plot>${known(r, "movie.Overview")}</plot>\n  <uniqueid type=\"tmdb\">${known(r, "movie.TmdbId")}</uniqueid>\n</movie>\n"
+    }
+    if r.lookup("episode.Title").is_some() {
+        return "$head<episodedetails>\n  <title>${known(r, "episode.Title")}</title>\n  <showtitle>${known(r, "show.Title")}</showtitle>\n  <season>${known(r, "episode.Season")}</season>\n  <episode>${known(r, "episode.Number")}</episode>\n  <aired>${known(r, "episode.AirDate")}</aired>\n</episodedetails>\n"
+    }
+    fail step_error("put a look-up step before the NFO step")
+}
+
+/// A variable's value, ready to stand inside XML.
+fn known(r: Run, k: str) -> str { xml(r.lookup(k) ?? "") }

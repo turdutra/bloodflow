@@ -18,12 +18,18 @@ pub struct ProbeStream {
 }
 
 @derive(std.Json)
-pub struct ProbeFormat { duration: str = "0", size: str = "0", bit_rate: str = "0", format_name: str = "" }
+pub struct ProbeFormat { start_time: str = "0", duration: str = "0", size: str = "0", bit_rate: str = "0", format_name: str = "", tags: Option<Map<str, str>> = .None }
 
 @derive(std.Json)
-pub struct Probe { streams: Vec<ProbeStream>, format: ProbeFormat }
+pub struct ProbeChapter { start_time: str = "0" }
+
+@derive(std.Json)
+pub struct Probe { streams: Vec<ProbeStream>, format: ProbeFormat, chapters: Vec<ProbeChapter> = [] }
 
 pub fn Probe.seconds(p: Probe) -> f64 { std.num.parse_f64(p.format.duration) ?? 0.0 }
+
+/// Tracks other than data. MP4 keeps chapters as a data track that nobody asked for.
+pub fn Probe.media(p: Probe) -> u64 { p.streams.len() - p.count("data") }
 
 pub fn Probe.count(p: Probe, kind: str) -> u64 {
     let n: u64 = 0
@@ -59,7 +65,7 @@ pub fn tail(s: str, max: u64) -> str {
 
 /// Only local files may be opened, whatever a crafted playlist asks for.
 pub fn probe(path: str) -> Probe needs { std.sys.Process } fails { StepError } {
-    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", path.clone()], 120)?
+    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path.clone()], 120)?
     try { std.json.decode<Probe>(text)? } catch { _ => fail step_error("ffprobe gave an answer that could not be read for $path") }
 }
 
