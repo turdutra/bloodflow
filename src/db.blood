@@ -66,6 +66,13 @@ CREATE INDEX files_by_status ON files(status, priority, id);
 ALTER TABLE libraries ADD COLUMN schedule TEXT NOT NULL DEFAULT '';
 CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 "# },
+        sql.Migration { version: 3, name: "flow history and tasks", up: r#"
+CREATE TABLE flow_history(id INTEGER PRIMARY KEY AUTOINCREMENT, flow_id INTEGER NOT NULL, name TEXT NOT NULL, doc TEXT NOT NULL, saved INTEGER NOT NULL);
+CREATE INDEX flow_history_by_flow ON flow_history(flow_id, id);
+CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, trigger TEXT NOT NULL, minutes INTEGER NOT NULL DEFAULT 60,
+  language TEXT NOT NULL, code TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, token TEXT NOT NULL UNIQUE,
+  last_run INTEGER NOT NULL DEFAULT 0, last_ok INTEGER NOT NULL DEFAULT 1, last_output TEXT NOT NULL DEFAULT '');
+"# },
     ]
 }
 
@@ -77,15 +84,29 @@ pub fn flows() -> Vec<FlowRow> needs { sql.Db } fails { sql.Error } { sql"SELECT
 
 pub fn flow_doc(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { sql"SELECT doc FROM flows WHERE id = $id".scalar_opt<str>()? }
 
-pub fn save_flow(row: FlowRow) -> i64 needs { sql.Db } fails { sql.Error } {
+/// Keeps the version being replaced, and the last 50 of each flow.
+pub fn save_flow(row: FlowRow) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if row.id == 0 { return sql"INSERT INTO flows(name, doc) VALUES(${row.name}, ${row.doc}) RETURNING id".returning_one<IdRow>()?.id }
+    let now = now_s()
+    let _ = sql"INSERT INTO flow_history(flow_id, name, doc, saved) SELECT id, name, doc, $now FROM flows WHERE id = ${row.id} AND (doc <> ${row.doc} OR name <> ${row.name})".exec()?
+    let _ = sql"DELETE FROM flow_history WHERE flow_id = ${row.id} AND id NOT IN (SELECT id FROM flow_history WHERE flow_id = ${row.id} ORDER BY id DESC LIMIT 50)".exec()?
     let _ = sql"UPDATE flows SET name = ${row.name}, doc = ${row.doc} WHERE id = ${row.id}".exec()?
     row.id
 }
 
+@derive(sql.Row, std.Json)
+pub struct FlowVersion { id: i64, name: str, doc: str, saved: i64 }
+
+pub fn flow_versions(id: i64) -> Vec<FlowVersion> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, doc, saved FROM flow_history WHERE flow_id = $id ORDER BY id DESC".query_as<FlowVersion>()?
+}
+
 @derive(sql.Row) struct IdRow { id: i64 }
 
-pub fn delete_flow(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM flows WHERE id = $id".exec()? }
+pub fn delete_flow(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM flow_history WHERE flow_id = $id".exec()?
+    let _ = sql"DELETE FROM flows WHERE id = $id".exec()?
+}
 
 pub fn libraries() -> Vec<Library> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule FROM libraries ORDER BY name".query_as<Library>()?

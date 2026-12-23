@@ -208,7 +208,7 @@ fn command_step(n: Node, r: Run) -> i64 needs { std.sys.Process, Monitor } fails
     let cmd = std.sys.command(program)
     for line in n.opt("args", "").lines() { if !line.is_empty() { std.sys.arg(mut cmd, r.expand(line)) } }
     std.sys.timeout(mut cmd, number(n, "timeout", "3600").to_u64() * 1_000_000_000)
-    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not run $program") }
+    let out = run_watched(cmd)?
     if !out.stdout.is_empty() { Monitor.log(tail(out.stdout, 4000)) }
     if !out.stderr.is_empty() { Monitor.log(tail(out.stderr, 4000)) }
     yes(out.status is .Code { code: 0 })

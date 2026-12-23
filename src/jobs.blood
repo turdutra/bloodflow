@@ -4,7 +4,13 @@ namespace bloodflow
 @derive(std.Json)
 pub struct Job { file_id: i64, path: str, step: str, percent: f64, cancel: bool }
 
-struct Board { jobs: Vec<Job>, stopping: bool, paused: bool, scan_now: bool }
+/// A request to run a task, with what caused it.
+pub struct TaskAsk { id: i64, file: str, reason: str, body: str }
+
+/// Beyond this many waiting requests, new ones are turned away.
+const MAX_ASKS: u64 = 1000
+
+struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, stopping: bool, paused: bool, scan_now: bool }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -20,10 +26,12 @@ pub shareable service Jobs {
     fn paused() -> bool
     fn ask_scan()
     fn take_scan() -> bool
+    fn ask_task(ask: TaskAsk) -> bool
+    fn take_task() -> Option<TaskAsk>
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], stopping: false, paused: false, scan_now: true })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], stopping: false, paused: false, scan_now: true })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -56,6 +64,16 @@ pub layer LiveJobs: Jobs {
     fn pause(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.paused = on }) }
     fn paused() -> bool { std.sync.Shared.with_mutex(board, { b => b.paused }) }
     fn ask_scan() { std.sync.Shared.with_mutex(board, { mut b => b.scan_now = true }) }
+    fn ask_task(ask: TaskAsk) -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let room = b.asks.len() < MAX_ASKS
+            if room { b.asks.push(ask.clone()) }
+            room
+        })
+    }
+    fn take_task() -> Option<TaskAsk> {
+        std.sync.Shared.with_mutex(board, { mut b => if b.asks.is_empty() { .None } else { try { .Some(b.asks.remove(0)?) } catch { _ => .None } } })
+    }
     fn take_scan() -> bool {
         std.sync.Shared.with_mutex(board, { mut b =>
             let was = b.scan_now

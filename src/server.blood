@@ -116,6 +116,8 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let (size, _) = stat_pair(r.working)
     std.sys.Fs.remove_tree(temp) ?? ()
     finish(file.id, status, reason, at, size, seen, mtime)?
+    if status == "done" { raise("file_done", at, "") }
+    if status == "failed" { raise("file_failed", at, reason) }
 }
 
 fn stat_pair(path: str) -> (i64, i64) needs { std.sys.Fs } {

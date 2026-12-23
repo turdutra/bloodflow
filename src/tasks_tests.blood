@@ -1,0 +1,84 @@
+namespace bloodflow
+
+fn a_task(trigger: str, minutes: i64, code: str) -> TaskRow { TaskRow { name: "t", trigger: trigger.clone(), minutes, code: code.clone() } }
+
+test "tasks are due at the right time" {
+    let day: i64 = 100 * 86400
+    assert !task_due(a_task("every", 10, ""), day, day + 599)
+    assert task_due(a_task("every", 10, ""), day, day + 600)
+    let three = a_task("daily", 180, "")
+    assert !task_due(three, day - 3600, day + 10799)
+    assert task_due(three, day - 3600, day + 10800)
+    assert !task_due(three, day + 10800, day + 80000)
+    assert task_due(three, day + 10800, day + 86400 + 10800)
+    assert !task_due(a_task("webhook", 1, ""), 0, day)
+}
+
+test "a task gets what caused it, and its result is kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let code = "import os\nprint(os.environ['BF_FILE'], open(os.environ['BF_BODY']).read(), 'BF_PASSWORD' in os.environ)\nraise SystemExit(3)"
+        let row = TaskRow { language: "python3", ..a_task("file_done", 1, code) }
+        let id = save_task(row, "00000000000000000000000000000001")?
+        raise("file_failed", "/a", "")
+        assert Jobs.take_task().is_none()
+        raise("file_done", "/films/it's.mkv", "")
+        let .Some(ask) = Jobs.take_task() else { return }
+        assert ask.id == id
+        run_task(tasks()?.get(0)?, TaskAsk { body: "hello", ..ask }, f)
+        let after = tasks()?.get(0)?
+        assert after.last_output.contains("/films/it's.mkv hello False")
+        assert !after.last_ok
+        assert std.sys.Fs.list(f.temp)?.len() == 0
+    }
+}
+
+test "a cancelled program is stopped at once" {
+    provide { std.sys.Host, CancelledMonitor } {
+        let cmd = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let from = std.sys.Clock.now()
+        let stopped = try {
+            let _ = run_watched(cmd)?
+            false
+        } catch { StepError { message } => message == "cancelled" }
+        assert stopped
+        assert std.sys.Clock.now() - from < 5_000_000_000
+    }
+}
+
+test "a webhook needs only its own secret, and everything else still needs the password" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let _ = sql.migrate(migrations())?
+        let token = "0123456789abcdef0123456789abcdef"
+        let id = save_task(a_task("webhook", 1, "true"), token)?
+        provide { WebApp(Folders.under("/nowhere"), "secret"), http.Call.Loopback } {
+            assert http.call(.Post, "/hook/$token").status == 202
+            assert http.call(.Post, "/hook/ffffffffffffffffffffffffffffffff").status == 404
+            assert http.call(.Post, "/hook/x").status == 404
+            assert http.call(.Get, "/hook/$token").status == 401
+            assert http.call(.Post, "/api/tasks/$id/run").status == 401
+            assert http.call(.Get, "/api/tasks").status == 401
+        }
+        assert (Jobs.take_task() ?? TaskAsk { id: 0, file: "", reason: "", body: "" }).id == id
+        assert Jobs.take_task().is_none()
+    }
+}
+
+test "flow history keeps each replaced version" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        let id = save_flow(FlowRow { name: "one", doc: "a" })?
+        let _ = save_flow(FlowRow { id, name: "one", doc: "a" })?
+        assert flow_versions(id)?.len() == 0
+        for i in 0..60 { let _ = save_flow(FlowRow { id, name: "one", doc: "v$i" })? }
+        let v = flow_versions(id)?
+        assert v.len() == 50
+        assert v[0].doc == "v58"
+        assert (flow_doc(id)? ?? "") == "v59"
+    }
+}

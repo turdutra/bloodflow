@@ -32,10 +32,12 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("listening on port $port with $workers workers")
                     scope {
                         let s = fork { scan_loop(f) }
+                        let k = fork { task_loop(f) }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
                             std.tasks.Task.join_ok(move w)
+                            std.tasks.Task.join_ok(move k)
                             std.tasks.Task.join_ok(move s)
                         }
                         http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?

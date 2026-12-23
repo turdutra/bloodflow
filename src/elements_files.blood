@@ -194,19 +194,9 @@ fn rename_working(name: str, mut r: Run) needs { std.sys.Fs } fails { StepError 
 /// Values reach the script through its environment, never pasted into its code.
 fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let language = n.opt("language", "sh")
-    if !list_has("sh,bash,python3,node", language) { fail step_error("unknown script language $language") }
     let path = r.scratch("script")
-    try { std.sys.write_text(path, n.opt("code", ""))? } catch { e => fail io_step(e, "could not write the script") }
-    let cmd = std.sys.command("env")
-    std.sys.arg(mut cmd, "BF_FILE=${r.working}")
-    std.sys.arg(mut cmd, "BF_ORIGINAL=${r.original}")
-    std.sys.arg(mut cmd, "BF_LIBRARY=${r.library_root}")
-    std.sys.arg(mut cmd, "BF_TEMP=${r.temp}")
-    std.sys.arg(mut cmd, language)
-    std.sys.arg(mut cmd, path)
-    std.sys.in_dir(mut cmd, r.temp)
-    std.sys.timeout(mut cmd, number(n, "timeout", "3600").to_u64() * 1_000_000_000)
-    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not run the script") }
+    let env: Vec<str> = ["BF_FILE=${r.working}", "BF_ORIGINAL=${r.original}", "BF_LIBRARY=${r.library_root}", "BF_TEMP=${r.temp}"]
+    let out = run_script(language, n.opt("code", ""), path, r.temp, env, number(n, "timeout", "3600").to_u64())?
     for line in out.stdout.lines() {
         let eq = line.find("=") ?? line.len()
         if line.starts_with("var:") && eq < line.len() {

@@ -1,0 +1,153 @@
+/// Scripts that run outside a flow: on a schedule, after a file, or when a web address is called.
+namespace bloodflow
+
+/// `trigger` is every, daily, file_done, file_failed, webhook or manual.
+@derive(sql.Row, std.Json)
+pub struct TaskRow {
+    id: i64 = 0,
+    name: str,
+    trigger: str,
+    /// Minutes between runs for `every`; minutes after midnight, local time, for `daily`.
+    minutes: i64 = 60,
+    language: str = "sh",
+    code: str,
+    enabled: bool = true,
+    /// The secret part of a webhook's address. Made by the server.
+    token: str = "",
+    last_run: i64 = 0,
+    last_ok: bool = true,
+    last_output: str = "",
+}
+
+@derive(sql.Row) struct TaskId { id: i64 }
+
+const TASK_COLS: str = "id, name, trigger, minutes, language, code, enabled, token, last_run, last_ok, last_output"
+
+pub fn tasks() -> Vec<TaskRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(TASK_COLS)} FROM tasks ORDER BY name".query_as<TaskRow>()?
+}
+
+/// A new task counts as just run, so making a daily one in the evening does not start it at once.
+pub fn save_task(t: TaskRow, token: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    if t.id == 0 {
+        return sql"INSERT INTO tasks(name, trigger, minutes, language, code, enabled, token, last_run) VALUES(${t.name}, ${t.trigger}, ${t.minutes}, ${t.language}, ${t.code}, ${t.enabled}, $token, $now) RETURNING id".returning_one<TaskId>()?.id
+    }
+    let _ = sql"UPDATE tasks SET name = ${t.name}, trigger = ${t.trigger}, minutes = ${t.minutes}, language = ${t.language}, code = ${t.code}, enabled = ${t.enabled} WHERE id = ${t.id}".exec()?
+    t.id
+}
+
+pub fn delete_task(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM tasks WHERE id = $id".exec()? }
+
+pub fn task_for_token(token: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if token.len() < 32 { return .None }
+    sql"SELECT id FROM tasks WHERE token = $token AND trigger = 'webhook' AND enabled = 1".scalar_opt<i64>()?
+}
+
+/// Whether a timed task should start now. Both times are local seconds.
+pub fn task_due(t: TaskRow, last: i64, now: i64) -> bool {
+    match t.trigger {
+        "every" => now - last >= std.num.max(t.minutes, 1) * 60,
+        "daily" => {
+            let today = now - now % 86_400
+            let at = today + t.minutes * 60
+            now >= at && last < at
+        },
+        _ => false,
+    }
+}
+
+/// Asks for every enabled task with this trigger.
+pub fn raise(trigger: str, file: str, reason: str) needs { sql.Db, Jobs } {
+    for t in (tasks() ?? []) { if t.enabled && t.trigger == trigger { let _ = Jobs.ask_task(TaskAsk { id: t.id, file: file.clone(), reason: reason.clone(), body: "" }) } }
+}
+
+/// Collects a task's output; the server stopping is what cancels it.
+layer TaskMonitor(log_path: str): Monitor needs { Jobs, std.sys.Fs, std.sys.Clock } {
+    fn log(line: str) { append_line(log_path, line) }
+    fn progress(percent: f64) { let _ = percent }
+    fn cancelled() -> bool { Jobs.stopping() }
+}
+
+pub fn task_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    while !Jobs.stopping() {
+        let wall = std.sys.Clock.wall()
+        let shift = std.sys.Clock.zone_offset(wall) ?? 0
+        let now = wall.ns / 1_000_000_000 + shift
+        for t in (tasks() ?? []) {
+            if t.enabled && task_due(t, t.last_run + shift, now) { run_task(t, TaskAsk { id: t.id, file: "", reason: "", body: "" }, f) }
+        }
+        while !Jobs.stopping() {
+            let .Some(ask) = Jobs.take_task() else { break }
+            let row = (tasks() ?? []).find({ t => t.id == ask.id })
+            if row is .Some(t) { run_task(t, ask, f) }
+        }
+        pause_s(1)
+    }
+}
+
+pub fn run_task(t: TaskRow, ask: TaskAsk, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Jobs } {
+    let folder = std.path.join(f.temp, "task-${t.id}")
+    std.sys.Fs.remove_tree(folder) ?? ()
+    let (ok, text) = try {
+        std.sys.Fs.make_dir_all(folder)?
+        let body = std.path.join(folder, "body")
+        std.sys.write_text(body, ask.body)?
+        let env: Vec<str> = ["BF_TASK=${t.name}", "BF_FILE=${ask.file}", "BF_REASON=${ask.reason}", "BF_BODY=$body", "BF_TRIGGER=${t.trigger}"]
+        let out = provide { TaskMonitor(std.path.join(f.logs, "tasks.log")) } { run_script(t.language, t.code, std.path.join(folder, "script"), folder, env, 3600)? }
+        let good = out.status is .Code { code: 0 }
+        (good, "${out.stdout}${out.stderr}${if good { "" } else { "\nended with ${out.status}" }}")
+    } catch {
+        StepError { message } => (false, message.clone()),
+        std.sys.IoError { kind, path } => (false, std.text.show(std.sys.io(kind, path))),
+    }
+    std.sys.Fs.remove_tree(folder) ?? ()
+    // Stopped by a restart: leave last_run alone, so a timed task gets its turn again.
+    if Jobs.stopping() { return }
+    let now = now_s()
+    let kept = tail(text, 8000)
+    let saved = try {
+        let _ = sql"UPDATE tasks SET last_run = $now, last_ok = $ok, last_output = $kept WHERE id = ${t.id}".exec()?
+        true
+    } catch { _ => false }
+    if !saved { std.sys.Stdio.eprintln("could not record the task ${t.name}") }
+}
+
+/// Runs a program and waits, but gives up at once when the run is cancelled or the server stops.
+pub fn run_watched(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process, Monitor } fails { StepError } {
+    let opts = std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail io_step(e, "could not start ${cmd.program}") }
+    let why = ""
+    loop {
+        if Monitor.cancelled() {
+            why = "cancelled"
+            break
+        }
+        let ended: bool = try { child.wait_within(500_000_000)?.is_some() } catch { e => {
+            why = "stopped waiting for ${cmd.program}: ${std.text.show(e)}"
+            true
+        } }
+        if ended { break }
+        continue
+    }
+    if !why.is_empty() {
+        child.abort()
+        fail StepError { message: why }
+    }
+    try { std.sys.IoChild.close(move child)? } catch { e => fail io_step(e, "${cmd.program} did not finish") }
+}
+
+/// Values reach a script through its environment, never pasted into its code.
+pub fn run_script(language: str, code: str, path: str, folder: str, env: Vec<str>, seconds: u64) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if !list_has("sh,bash,python3,node", language) { fail step_error("unknown script language $language") }
+    try { std.sys.write_text(path, code)? } catch { e => fail io_step(e, "could not write the script") }
+    let cmd = std.sys.command("env")
+    // The web password is BloodFlow's own business.
+    for a in ["-u", "BF_PASSWORD"] { std.sys.arg(mut cmd, a) }
+    for e in env { std.sys.arg(mut cmd, e) }
+    std.sys.arg(mut cmd, language)
+    std.sys.arg(mut cmd, path)
+    std.sys.in_dir(mut cmd, folder)
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    run_watched(cmd)?
+}

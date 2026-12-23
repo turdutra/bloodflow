@@ -63,10 +63,35 @@ fn read_library(req: http.Request) -> Library needs { std.sys.Fs } fails { BadIn
     l
 }
 
+fn read_task(req: http.Request) -> TaskRow fails { BadInput } {
+    let t = try { std.json.decode<TaskRow>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the task could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    if t.name.trim().is_empty() { fail bad("give the task a name") }
+    if !list_has("every,daily,file_done,file_failed,webhook,manual", t.trigger) { fail bad("unknown trigger ${t.trigger}") }
+    if !list_has("sh,bash,python3,node", t.language) { fail bad("unknown language ${t.language}") }
+    if t.trigger == "every" && t.minutes < 1 { fail bad("it can run at most once a minute") }
+    if t.trigger == "daily" && (t.minutes < 0 || t.minutes > 1439) { fail bad("the time of day is not valid") }
+    t
+}
+
+/// 32 random characters: the address is the only thing protecting a webhook.
+fn new_token() -> str needs { std.sys.Random } fails { BadInput } {
+    let hex = "0123456789abcdef"
+    let bytes = try { std.sys.Random.bytes(16)? } catch { _ => fail bad("no random numbers available") }
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
 fn done() -> http.Response { http.Response.no_content() }
 fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
 
-fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, std.sys.Fs } fails { sql.Error, BadInput } {
+fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
     match req.route_id() {
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
             .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
@@ -123,6 +148,19 @@ fn answer(req: http.Request, f: Folders) -> http.Response needs { sql.Db, Jobs, 
             write_settings(s)?
             done()
         },
+        19 => http.Response.json(200, flow_versions(id_of(req)?)?),
+        20 => http.Response.json(200, tasks()?),
+        21 => http.Response.json(200, Saved { id: save_task(read_task(req)?, new_token()?)? }),
+        22 => {
+            delete_task(id_of(req)?)?
+            done()
+        },
+        23 => hit(Jobs.ask_task(TaskAsk { id: id_of(req)?, file: "", reason: "", body: "" })),
+        HOOK_ROUTE => {
+            let .Some(id) = task_for_token(req.param(0) ?? "")? else { return http.Response.text(404, move "Not found.") }
+            let body = body_text(req)?
+            if Jobs.ask_task(TaskAsk { id, file: "", reason: "", body }) { http.Response.text(202, move "Started.") } else { http.Response.text(429, move "Too many tasks are waiting.") }
+        },
         _ => http.Response.text(404, move "Not found."),
     }
 }
@@ -139,7 +177,9 @@ fn allowed(req: http.Request, password: str) -> bool {
     std.crypto.ct_eq(std.bytes.of_str(text[at + 1..text.len()]), std.bytes.of_str(password))
 }
 
-pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, std.sys.Fs } {
+const HOOK_ROUTE: u32 = 24
+
+pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/api/state", 1)?
@@ -160,15 +200,23 @@ pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs
         b.add(.Post, "/api/resume", 16)?
         b.add(.Get, "/api/settings", 17)?
         b.add(.Post, "/api/settings", 18)?
+        b.add(.Get, "/api/flows/{id}/history", 19)?
+        b.add(.Get, "/api/tasks", 20)?
+        b.add(.Post, "/api/tasks", 21)?
+        b.add(.Post, "/api/tasks/{id}/delete", 22)?
+        b.add(.Post, "/api/tasks/{id}/run", 23)?
+        b.add(.Post, "/hook/{token}", HOOK_ROUTE)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !allowed(req, password) {
+        // A webhook's caller has no password; the secret in the address stands in for it.
+        let hook = req.route_id() == HOOK_ROUTE && req.method() is .Post && std.text.from_utf8_lossy(req.path()).starts_with("/hook/")
+        if !hook && !allowed(req, password) {
             return http.Response.text(401, move "Password needed.").with_header("www-authenticate", "Basic realm=\"bloodflow\"")
         }
         if http.unmatched_response(req) is .Some(r) { return r }
         // Another site's page cannot send this header without permission, so it cannot act as the user.
-        if req.method() is .Post && req.header("x-bloodflow").is_none() {
+        if !hook && req.method() is .Post && req.header("x-bloodflow").is_none() {
             return http.Response.text(403, move "Missing x-bloodflow header.")
         }
         try { answer(req, folders)? } catch {
