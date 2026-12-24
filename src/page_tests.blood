@@ -1,0 +1,58 @@
+/// What the page's first screen, its lists and its installation ask of the server.
+namespace bloodflow
+
+const H: str = "host: localhost\r\nx-bloodflow: 1\r\n"
+
+fn page_text(path: str) -> str needs { http.App, http.Call } { body_of(http.call(.Get, path, H)) }
+
+test "the first screen counts new failures only, files can be searched, and all failed ones run again" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        let flow = save_flow(FlowRow { id: 0, name: "f", doc: "{}" })?
+        let lib = save_library(Library { name: "films", path: "/a", flow_id: flow })?
+        for x in [("/a/One 100%.mkv", "done", 10i64), ("/a/two.mkv", "failed", 20i64), ("/b/three.mkv", "failed", 30i64)] {
+            let _ = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, size_after, reason, added, started, finished) VALUES($lib, ${x.0}, ${x.1}, 5, 1, 5, 3, '', 1, 1, ${x.2})".exec()?
+        }
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            assert page_text("/api/home").contains("\"fresh\":2")
+            let later = page_text("/api/home?since=20")
+            assert later.contains("\"fresh\":1") && later.contains("three.mkv") && later.contains("One 100%")
+            assert files("", "100%")?.len() == 1 && files("", "a_t")?.len() == 0 && files("failed", "TWO")?.len() == 1
+            assert page_text("/api/files/failed?find=three").contains("three") && !page_text("/api/files/failed?find=three").contains("two")
+            assert page_text("/api/files/1/row").contains("One 100%")
+            assert http.call(.Get, "/api/files/99/row", H).status == 404
+            assert http.call(.Post, "/api/files/failed/retry", H, "{}").status == 204
+            assert files("failed")?.len() == 0 && files("queued")?.len() == 2
+        }
+    }
+}
+
+test "torrents needing a person are shown together" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        for x in [("a", "problem"), ("b", "review"), ("c", "ready"), ("d", "linked")] {
+            let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded) VALUES(${x.0}, ${x.0}, '', 'movie', ${x.1}, '', '', 0, '', '', 0, '', '[]', 0, 'qb', '', 0, 0)".exec()?
+        }
+        let some = torrent_page("qb", "", "", "review")?
+        assert some.rows.len() == 2 && some.found == 2 && some.counts.len() == 4
+        assert torrent_page("qb", "", "", "ready")?.rows[0].hash == "c"
+        assert torrent_page("qb", "", "")?.rows.len() == 4
+    }
+}
+
+test "a browser gets what it needs to install the page, also before the login" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        assert save_user(UserEdit { name: "Boss", role: ADMIN, password: "0123456789" })? == ""
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            let m = http.call(.Get, "/manifest.webmanifest", "host: localhost\r\n")
+            assert m.status == 200 && (m.header("content-type") ?? "").contains("manifest")
+            for name in ["icon-192", "icon-512", "maskable-512", "apple-180"] {
+                let r = http.call(.Get, "/icon/$name.png", "host: localhost\r\n")
+                assert r.status == 200 && r.body.as_bytes().len() > 500 && r.body.as_bytes()[1] == 'P'
+            }
+            assert http.call(.Get, "/icon/other.png", "host: localhost\r\n").status == 404
+            assert http.call(.Get, "/api/home", "host: localhost\r\n").status == 401
+        }
+    }
+}

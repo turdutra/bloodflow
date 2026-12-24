@@ -105,17 +105,18 @@ const PAGE_ROWS: i64 = 300
 @derive(std.Json)
 pub struct TorrentPage { status: str, rows: Vec<TorrentRow>, counts: Vec<StatusCount>, found: i64 }
 
-pub fn torrent_page(origin: str, find: str, status: str) -> TorrentPage needs { sql.Db } fails { sql.Error } {
+/// `show` is one status, or empty for all. The ones needing a person are shown together.
+pub fn torrent_page(origin: str, find: str, status: str, show: str = "") -> TorrentPage needs { sql.Db } fails { sql.Error } {
     TorrentPage {
-        status: status.clone(), rows: previews(origin, find)?,
+        status: status.clone(), rows: previews(origin, find, show)?,
         counts: sql"SELECT status, count(*) AS files FROM torrents WHERE origin = $origin GROUP BY status".query_as<StatusCount>()?,
-        found: sql"SELECT count(*) FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0)".scalar<i64>()?,
+        found: sql"SELECT count(*) FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0)".scalar<i64>()?,
     }
 }
 
 /// Previews of torrents (`qb`) or of library entries (`lib`), the ones needing a person first.
-pub fn previews(origin: str, find: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
+pub fn previews(origin: str, find: str = "", show: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
 }
 
 fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {

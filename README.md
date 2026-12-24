@@ -9,7 +9,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 ## What it does
 
 - **Flows** with about 160 steps for video, audio, images, comics, PDFs, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
-- **Import from FileFlows.** Export your flows there, then choose the .json or .zip files under **Flows > Import**, sub-flows included. Common steps are converted, and the page lists what needs a look. Other steps are replaced by one that stops the flow with an error, so nothing is skipped unnoticed.
+- **Import from FileFlows.** Export your flows there, then choose the .json or .zip files under **Automation > Flows > Import**, sub-flows included. Common steps are converted, and the page lists what needs a look. Other steps are replaced by one that stops the flow with an error, so nothing is skipped unnoticed.
 - **One flow, several libraries.** Write `{size}` in a step, and each library fills in its own number.
 - **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
@@ -17,6 +17,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Tidying** an existing library, always with a preview, and with undo.
 - **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
+- **On your phone too.** Everything fits a small screen, and a flow shows as a list of steps you can adjust. Open it by an `https` address and choose **Settings > Install as an app** to put it on your home screen.
 - **Accounts**, tasks, webhooks and reports, and working hours for the whole server or per library.
 
 A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own and the rest is the program file. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026. With 50,000 files in its libraries it uses about 18 MB, and the first scan takes about 5 seconds.

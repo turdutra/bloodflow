@@ -33,7 +33,7 @@ test "every address is closed to strangers and to roles below its own" {
         provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
             for r in route_list() {
                 let path = sample(r.1)
-                let open = r.2 == 0 || r.2 == LOGIN_ROUTE || r.2 == LOGIN_END_ROUTE || r.2 == HOOK_ROUTE
+                let open = is_page(r.2) || r.2 == LOGIN_ROUTE || r.2 == LOGIN_END_ROUTE || r.2 == HOOK_ROUTE
                 let stranger = http.call(r.0, path, "${POST_HEAD}host: localhost\r\n", "{}").status
                 // An unknown ticket is refused like an expired one.
                 if r.2 == LOGIN_END_ROUTE { assert stranger == 401 } else if open { assert stranger != 403 } else { assert stranger == 401 }
@@ -168,7 +168,7 @@ test "a new server is claimed once, soon, and by nobody from outside" {
             for until in [now_s() + 100, now_s() - 1] {
                 put_setting("setup_until", "$until")?
                 for r in route_list() {
-                    if r.2 == 0 || r.2 == SETUP_ROUTE || r.2 == HOOK_ROUTE { continue }
+                    if is_page(r.2) || r.2 == SETUP_ROUTE || r.2 == HOOK_ROUTE { continue }
                     for name in ["192.168.1.10:19200", "localhost", "127.0.0.1:19200", "[::1]"] {
                         let s = http.call(r.0, sample(r.1), "${POST_HEAD}host: $name\r\n", "{}").status
                         assert s == 401 || s == 403

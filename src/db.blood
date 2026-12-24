@@ -306,10 +306,17 @@ pub fn forget_file(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"DELETE FROM files WHERE id = $id AND status <> 'processing'".exec()?
 }
 
-pub fn files(status: str) -> Vec<FileRow> needs { sql.Db } fails { sql.Error } {
+/// The newest 500 files with this status, or with any; `find` is part of a path.
+pub fn files(status: str, find: str = "", most: i64 = 500) -> Vec<FileRow> needs { sql.Db } fails { sql.Error } {
     let cols = sql.unsafe_raw(FILE_COLS)
-    if status.is_empty() { return sql"SELECT $cols FROM files ORDER BY finished DESC, id DESC LIMIT 500".query_as<FileRow>()? }
-    sql"SELECT $cols FROM files WHERE status = $status ORDER BY finished DESC, id DESC LIMIT 500".query_as<FileRow>()?
+    if status.is_empty() { return sql"SELECT $cols FROM files WHERE $find = '' OR instr(lower(path), lower($find)) > 0 ORDER BY finished DESC, id DESC LIMIT $most".query_as<FileRow>()? }
+    sql"SELECT $cols FROM files WHERE status = $status AND ($find = '' OR instr(lower(path), lower($find)) > 0) ORDER BY finished DESC, id DESC LIMIT $most".query_as<FileRow>()?
+}
+
+pub fn file_row(id: i64) -> Option<FileRow> needs { sql.Db } fails { sql.Error } {
+    let cols = sql.unsafe_raw(FILE_COLS)
+    let all = sql"SELECT $cols FROM files WHERE id = $id".query_as<FileRow>()?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
 }
 
 pub fn counts() -> Vec<StatusCount> needs { sql.Db } fails { sql.Error } {

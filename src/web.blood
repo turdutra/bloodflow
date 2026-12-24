@@ -8,6 +8,15 @@ struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paus
     /// Something about this installation that needs the owner's attention.
     notice: str }
 
+/// What the first page shows beside the running files.
+@derive(std.Json)
+struct HomeView { recent: Vec<FileRow>, failed: Vec<FileRow>, torrents: Vec<StatusCount>,
+    /// Failures since the time the page asks about.
+    fresh: i64 }
+
+/// Lets a browser install the page as an app.
+const MANIFEST: str = r##"{"name":"BloodFlow","short_name":"BloodFlow","id":"/","start_url":"/","scope":"/","display":"standalone","background_color":"#0a0506","theme_color":"#0a0506","description":"Sends media files through flows you draw","icons":[{"src":"/icon/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/icon/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/icon/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##
+
 @derive(std.Json)
 struct Saved { id: i64 }
 
@@ -96,9 +105,12 @@ fn new_token() -> str needs { std.sys.Random } fails { BadInput } {
 }
 
 /// What stands after `?find=` in an address.
-fn find_of(req: http.Request) -> str {
+fn find_of(req: http.Request) -> str { asked(req, "find") }
+
+/// One value from the part of the address after the question mark.
+fn asked(req: http.Request, name: str) -> str {
     let pairs = try { http.parse_query_pairs(std.text.from_utf8_lossy(req.query()))? } catch { _ => return "" }
-    for x in pairs { if x.0 == "find" { return tail(x.1, 200) } }
+    for x in pairs { if x.0 == name { return tail(x.1, 200) } }
     ""
 }
 
@@ -147,12 +159,26 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
     match req.route_id() {
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
             .with_header("x-content-type-options", "nosniff").with_header("referrer-policy", "no-referrer")
-            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-$UI_SCRIPT_SHA256'; connect-src 'self'; img-src data:; frame-ancestors 'none'"),
+            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-$UI_SCRIPT_SHA256'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; frame-ancestors 'none'"),
         1 => {
             let (n, saved) = totals()?
             http.Response.json(200, State { running: Jobs.running(), counts: n, saved, paused: Jobs.paused(), opens: server_opens()?, notice: about()?.notice(now_s()) })
         },
         67 => http.Response.json(200, about()?),
+        70 => {
+            let since = std.num.parse_i64(asked(req, "since")) ?? 0
+            let waiting: Vec<StatusCount> = if who.role >= OPERATOR { sql"SELECT status, count(*) AS files FROM torrents WHERE origin = 'qb' GROUP BY status".query_as<StatusCount>()? } else { [] }
+            http.Response.json(200, HomeView { recent: files("done", "", 5)?, failed: files("failed", "", 1)?, torrents: waiting, fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()? })
+        },
+        71 => {
+            let .Some(x) = file_row(id_of(req)?)? else { return http.Response.text(404, move "That file is no longer in the list.") }
+            http.Response.json(200, x)
+        },
+        72 => http.Response.text(200, move MANIFEST.clone()).with_content_type("application/manifest+json"),
+        73 => {
+            let code = match req.param(0) ?? "" { "icon-192.png" => PNG_ICON_192, "icon-512.png" => PNG_ICON_512, "maskable-512.png" => PNG_MASKABLE_512, "apple-180.png" => PNG_APPLE_180, _ => return http.Response.text(404, move "There is no such picture.") }
+            http.Response.bytes(200, std.enc.base64_decode_vec(std.bytes.of_str(code), .Standard) ?? []).with_content_type("image/png").with_header("cache-control", "max-age=86400")
+        },
         2 => http.Response.json(200, catalog()),
         // A flow can hold keys and scripts, so only an admin gets more than its name.
         3 => http.Response.json(200, if who.role >= ADMIN { flows()? } else { [FlowRow { id: x.id, name: x.name.clone(), doc: "{\"nodes\":[],\"edges\":[]}" } for x in flows()?] }),
@@ -182,9 +208,13 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         9 => {
             let status = req.param(0) ?? "all"
-            http.Response.json(200, files(if status == "all" { "" } else { status })?)
+            http.Response.json(200, files(if status == "all" { "" } else { status }, find_of(req))?)
         },
-        10 => hit(set_queued(id_of(req)?)? > 0),
+        10 => {
+            if (req.param(0) ?? "") != "failed" { return hit(set_queued(id_of(req)?)? > 0) }
+            for x in files("failed")? { let _ = set_queued(x.id)? }
+            done()
+        },
         11 => hit(Jobs.cancel(id_of(req)?)),
         12 => hit(forget_file(id_of(req)?)? > 0),
         13 => {
@@ -226,7 +256,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             done()
         },
         23 => hit(Jobs.ask_task(TaskAsk { id: id_of(req)?, file: "", reason: "", body: "" })),
-        25 => http.Response.json(200, torrent_page("qb", find_of(req), Jobs.torrent_status())?),
+        25 => http.Response.json(200, torrent_page("qb", find_of(req), Jobs.torrent_status(), asked(req, "show"))?),
         26 => {
             Jobs.ask_torrent_check()
             done()
@@ -274,7 +304,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let .Some(x) = torrent_fix(req.param(0) ?? "")? else { return http.Response.text(404, move "This torrent has no correction.") }
             http.Response.json(200, x)
         },
-        37 => http.Response.json(200, torrent_page("lib", find_of(req), Jobs.torrent_status())?),
+        37 => http.Response.json(200, torrent_page("lib", find_of(req), Jobs.torrent_status(), asked(req, "show"))?),
         69 => {
             let .Some(x) = torrent(req.param(0) ?? "")? else { return http.Response.text(404, move "That torrent is gone.") }
             http.Response.json(200, x)
@@ -441,7 +471,7 @@ fn unclaimed(req: http.Request, folders: Folders, nobody: Who) -> http.Response 
     let host = req.header("host") ?? ""
     // The name in BF_URL is the owner's own. Any other could be a stranger's website that points here.
     if !home_name(host) && !same_name(host, get_setting("own_url")?) { return http.Response.text(403, "This server does not know the address ${tail(host, 200)} yet. Add it to the compose file and start BloodFlow again:\n\n  BF_URL: https://${tail(host, 200)}\n\nOr open this page by the server's IP address.") }
-    if req.route_id() == 0 { return answer(req, folders, nobody)? }
+    if is_page(req.route_id()) { return answer(req, folders, nobody)? }
     // Another site's page cannot send this header.
     if req.route_id() != SETUP_ROUTE || req.header("x-bloodflow").is_none() { return http.Response.text(401, move "Set up first.") }
     let ask = try { std.json.decode<LoginAsk>(body_text(req)?)? } catch {
@@ -496,6 +526,9 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
     [
         (.Get, "/", 0),
         (.Get, "/api/state", 1),
+        (.Get, "/api/home", 70),
+        (.Get, "/manifest.webmanifest", 72),
+        (.Get, "/icon/{name}", 73),
         (.Get, "/api/elements", 2),
         (.Get, "/api/flows", 3),
         (.Post, "/api/flows", 4),
@@ -507,6 +540,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/files/{id}/retry", 10),
         (.Post, "/api/files/{id}/cancel", 11),
         (.Post, "/api/files/{id}/forget", 12),
+        (.Get, "/api/files/{id}/row", 71),
         (.Get, "/api/files/{id}/log", 13),
         (.Post, "/api/scan", 14),
         (.Post, "/api/pause", 15),
@@ -582,7 +616,7 @@ fn guarded(req: http.Request, folders: Folders, password: str, hook: bool) -> ht
     if http.unmatched_response(req) is .Some(r) { return if who.is_some() { r } else { http.Response.text(401, move "Log in first.") } }
     let bare = req.method() is .Post && req.header("x-bloodflow").is_none()
     // The page itself holds no secrets, and shows the login form.
-    if accounts && req.route_id() == 0 { return answer(req, folders, nobody)? }
+    if accounts && is_page(req.route_id()) { return answer(req, folders, nobody)? }
     if accounts && req.route_id() == LOGIN_ROUTE && !bare { return log_in(req)? }
     if accounts && req.route_id() == LOGIN_END_ROUTE && !bare { return log_in_end(req)? }
     let .Some(w) = who else {
@@ -594,7 +628,7 @@ fn guarded(req: http.Request, folders: Folders, password: str, hook: bool) -> ht
     // Another site's page cannot send this header without permission, so it cannot act as the user.
     if bare { return http.Response.text(403, move "Missing x-bloodflow header.") }
     let route = req.route_id()
-    if route != 0 && w.role < role_for(route) { return http.Response.text(403, move "Your account is not allowed to do that.") }
+    if !is_page(route) && w.role < role_for(route) { return http.Response.text(403, move "Your account is not allowed to do that.") }
     let out = answer(req, folders, w)?
     if req.method() is .Post && out.status < 300 && !action_name(route).is_empty() { note(w.name, action_name(route), subject(req))? }
     out
