@@ -16,6 +16,8 @@ pub struct Track {
     width: u64,
     height: u64,
     transfer: str,
+    /// See `ProbeStream.dolby_only`.
+    dolby_only: bool,
     /// Filters for this track; they need `encode`.
     filters: Vec<str>,
     /// A second output made from the same input track.
@@ -80,6 +82,7 @@ pub fn Builder.start(file: str, p: Probe) -> Builder {
             width: s.shown().0,
             height: s.shown().1,
             transfer: s.color_transfer.clone(),
+            dolby_only: s.dolby_only(),
             filters: [],
             added: false,
             encode: [],
@@ -201,6 +204,8 @@ pub fn Builder.prepare(mut b: Builder) fails { StepError } {
     // A cut moves the film's clock but not the other file's, so its subtitles would be out of step.
     if !b.extra.is_empty() && !b.before.is_empty() { fail step_error("trim in a separate run: it cannot be combined with added subtitles or chapters") }
     let cut = !b.before.is_empty()
+    // Custom options can encode as well.
+    let encodes_video = b.custom.any({ x => x.starts_with("-c:v") || x.starts_with("-codec:v") || x.starts_with("-filter:v") || x == "-vcodec" || x == "-vf" })
     for t in mut b.tracks {
         if t.removed { continue }
         // A copied FLAC keeps the uncut length in its header. Encoding it anew loses nothing.
@@ -209,6 +214,7 @@ pub fn Builder.prepare(mut b: Builder) fails { StepError } {
             if wanted.is_empty() { fail step_error("a video filter needs an Encode video step") }
             t.encode = wanted.clone()
         }
+        if t.kind == "video" && t.dolby_only && (!t.encode.is_empty() || encodes_video) { fail step_error(DOLBY_ONLY) }
         if t.kind == "audio" && !t.filters.is_empty() && t.encode.is_empty() {
             t.encode = audio_encoder(if can_encode_audio(t.codec) { t.codec.clone() } else { "aac" }, t.channels, 64)
         }

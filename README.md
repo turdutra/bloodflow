@@ -12,6 +12,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Import from FileFlows.** Export your flows there, then choose the .json or .zip files under **Automation > Flows > Import**, sub-flows included. Common steps are converted, and the page lists what needs a look. Other steps are replaced by one that stops the flow with an error, so nothing is skipped unnoticed.
 - **One flow, several libraries.** Write `{size}` in a step, and each library fills in its own number.
 - **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
+- **Colours are kept.** 10-bit and HDR films stay that way. Films whose colours exist only in Dolby Vision (profile 5) are refused with a clear reason, because converting would spoil them; the step "Only in Dolby Vision" lets a flow pass them by.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.

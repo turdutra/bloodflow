@@ -20,7 +20,16 @@ pub struct ProbeStream {
 
 /// Phones store upright films lying down, with a note to turn them.
 @derive(std.Json)
-pub struct SideData { rotation: f64 = 0.0 }
+pub struct SideData { rotation: f64 = 0.0, dv_profile: i64 = 0, dv_bl_signal_compatibility_id: i64 = 0 }
+
+/// Whether the picture only makes sense together with its Dolby Vision data. Such films (profile 5, and 10
+/// without a compatible base) keep their colours in a form of their own: encoded by anything that does not
+/// know it, they come out green and purple. Other profiles carry an ordinary HDR or SDR picture as well.
+pub fn ProbeStream.dolby_only(s: ProbeStream) -> bool {
+    if s.side_data_list is .Some(all) { all.any({ x => x.dv_profile == 5 || (x.dv_profile == 10 && x.dv_bl_signal_compatibility_id == 0) }) } else { false }
+}
+
+pub const DOLBY_ONLY: str = "this film has its colours only in Dolby Vision (profile 5), and converting it would spoil them. It was left as it is"
 
 /// Width and height as a player shows them.
 pub fn ProbeStream.shown(s: ProbeStream) -> (u64, u64) {

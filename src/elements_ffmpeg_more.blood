@@ -104,6 +104,8 @@ pub fn more_builder(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Mo
         "ff.strip_dovi" => {
             for t in mut r.builder.tracks {
                 if t.kind == "video" && t.codec == "hevc" && t.encode.is_empty() {
+                    // Without that layer nothing is left that tells a player the real colours.
+                    if t.dolby_only { fail step_error("this film has its colours only in Dolby Vision (profile 5), so that layer cannot be removed") }
                     t.options.push("-bsf")
                     t.options.push("dovi_rpu=strip=1")
                     r.builder.changed = true
@@ -153,7 +155,7 @@ fn add_subtitle_files(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
         r.builder.tracks.push(Track {
             source: r.builder.extra.len(), index: 0, kind: "subtitle", codec: p.streams[0].codec_name.clone(), language, title: "",
             channels: 0, is_default: false, forced, removed: false, width: 0, height: 0,
-            transfer: "", filters: [], added: true, options: [], encode: [],
+            transfer: "", dolby_only: false, filters: [], added: true, options: [], encode: [],
         })
         r.builder.changed = true
         Monitor.log("adding $name")

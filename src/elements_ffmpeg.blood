@@ -210,6 +210,8 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
                     Monitor.log("video is already $codec")
                     continue
                 }
+                // Said here, before anyone spends time on black bars or samples.
+                if r.builder.tracks[i].dolby_only { fail step_error(DOLBY_ONLY) }
                 r.builder.tracks[i].encode = r.builder.wanted.clone()
                 r.builder.changed = true
             }

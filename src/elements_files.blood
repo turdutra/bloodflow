@@ -15,6 +15,7 @@ pub fn file_steps() -> Vec<Element> {
         el("logic.hard_links", "Logic", "Original has hard links", yes_no, []),
         el("logic.video", "Logic", "Video resolution at least", yes_no, [f("height", "Height", "number", "1080")]),
         el("logic.hdr", "Logic", "Video is HDR", yes_no, []),
+        el("logic.dolby_only", "Logic", "Only in Dolby Vision (cannot be converted)", yes_no, []),
         el("logic.subtitles", "Logic", "Has subtitles in language", yes_no, [f("language", "Language (empty for any)", "text", "")]),
         el("logic.audio_codec", "Logic", "Audio codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "aac")]),
         el("file.create_folder", "Files", "Create folder", next, [f("path", "Folder", "text", "")]),
@@ -68,6 +69,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             yes(count > 1)
         },
         "logic.video" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "video" && !s.flag("attached_pic") && s.height.to_f64() >= number(n, "height", "1080") })),
+        "logic.dolby_only" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "video" && s.dolby_only() })),
         "logic.hdr" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "video" && is_hdr(s.color_transfer) })),
         "logic.subtitles" => {
             let want = n.opt("language", "")

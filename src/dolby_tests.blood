@@ -1,0 +1,64 @@
+/// Films whose colours exist only in Dolby Vision must never be encoded.
+namespace bloodflow
+
+/// Writes a Dolby Vision marking into an MP4, the way such films carry it: profile, then compatibility.
+const MARK: str = r#"
+import sys,struct
+src,dst,profile,compat=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4])
+b=bytearray(open(src,'rb').read())
+box=struct.pack('>I4sBBHI',32,b'dvcC',1,0,(profile<<9)|(6<<3)|0b101,compat<<28)+bytes(16)
+at=b.index(b'hvcC')-4; end=at+struct.unpack('>I',b[at:at+4])[0]
+for name in(b'moov',b'trak',b'mdia',b'minf',b'stbl',b'stsd',b'hev1'):
+    i=b.rindex(name,0,at)-4; b[i:i+4]=struct.pack('>I',struct.unpack('>I',b[i:i+4])[0]+32)
+b[end:end]=box; open(dst,'wb').write(b)
+"#
+
+fn dolby_film(folder: str, profile: str, compat: str) -> str needs { std.sys.Process } fails { StepError } {
+    let (plain, marked, film) = (std.path.join(folder, "plain.mp4"), std.path.join(folder, "p$profile.mp4"), std.path.join(folder, "p$profile.mkv"))
+    let _ = capture("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12:duration=2", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-pix_fmt", "yuv420p10le", plain.clone()], 60)?
+    let _ = capture("python3", ["-I", "-c", MARK, plain.clone(), marked.clone(), profile.clone(), compat.clone()], 30)?
+    let _ = capture("ffmpeg", ["-v", "error", "-y", "-i", marked.clone(), "-c", "copy", "-strict", "unofficial", film.clone()], 30)?
+    film
+}
+
+test "a film that exists only in Dolby Vision is not converted, and says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for film in [dolby_film(t.path(), "5", "0")?, t.join("p5.mp4")?] {
+            let size = std.sys.Fs.stat(film)?.len
+            let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+            let flow = chain([node("a", "input.video", []), node("b", "ff.start", []), node("c", "ff.video", [("codec", "h264"), ("preset", "ultrafast")]), node("d", "ff.run", []), node("e", "file.replace", [])])
+            let end = run_flow(flow, mut r)
+            assert end is .Failed { .. }
+            if end is .Failed { reason } { assert reason.contains("only in Dolby Vision") }
+            assert std.sys.Fs.stat(film)?.len == size && !exists(t.join("trash")?)
+            assert step("logic.dolby_only", [], mut r)? == 1
+        }
+        let r = Run.new(t.join("p5.mkv")?, t.path(), t.path(), t.join("trash")?)
+        // The codec already matches here, but a filter would encode it all the same.
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.video", [("codec", "hevc")], mut r)?
+        let _ = step("ff.scale", [("height", "120")], mut r)?
+        assert refuses("ff.run", [], mut r)
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.custom", [("args", "-c:v\nlibx264")], mut r)?
+        assert refuses("ff.run", [], mut r)
+        let _ = step("ff.start", [], mut r)?
+        assert refuses("ff.strip_dovi", [], mut r)
+        // Anything that leaves the picture alone still works, and keeps the marking.
+        build([("ff.strip_meta", [])], mut r)?
+        assert probe(r.working)?.streams[0].dolby_only()
+    }
+}
+
+test "Dolby Vision over an ordinary HDR picture is converted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let r = Run.new(dolby_film(t.path(), "8", "1")?, t.path(), t.path(), t.join("trash")?)
+        assert step("logic.dolby_only", [], mut r)? == 2
+        build([("ff.video", [("codec", "h264"), ("preset", "ultrafast")])], mut r)?
+        assert probe(r.working)?.streams[0].codec_name == "h264"
+    }
+}
