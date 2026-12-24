@@ -171,7 +171,9 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     // recorded, wherever the result went. Otherwise the same file would be queued forever.
     let at = if exists(path) { path } else { r.working.clone() }
     let (seen, mtime) = stat_pair(at)
-    let (size, _) = stat_pair(r.working)
+    // A result that went nowhere, for example because it was not smaller, is thrown away with the work folder.
+    let dropped = r.working.starts_with("${r.temp}/") && !r.used && exists(path)
+    let (size, _) = stat_pair(if dropped { path } else { r.working.clone() })
     for x in [r.temp.clone(), "${r.temp}-private"] { std.sys.Fs.remove_tree(x) ?? () }
     // Asked to come back: neither done nor failed, and nothing to report yet.
     if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, props: kept_props(r), later: r.later } }

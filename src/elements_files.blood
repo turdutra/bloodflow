@@ -143,6 +143,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             let target = std.path.join(dir, name)
             r.may_change(target)?
             put_in_place(target, r)?
+            r.used = true
             1
         },
         "file.zip" => {
@@ -226,6 +227,7 @@ fn own_copy(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } 
 
 fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     own_copy(n, mut r)?
+    r.used = true
     let language = n.opt("language", "sh")
     // Not in the work folder: python also looks for modules beside the script.
     r.serial += 1

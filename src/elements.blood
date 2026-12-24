@@ -63,7 +63,7 @@ fn core_steps() -> Vec<Element> {
         el("logic.fail", "Logic", "Fail flow", [], [f("reason", "Reason", "text", "Stopped by the flow")]),
         el("logic.extension", "Logic", "File extension is", yes_no, [f("list", "Extensions, separated by commas", "text", "mkv,mp4")]),
         el("logic.size", "Logic", "File size within", yes_no, [f("min_mb", "Smallest (MB)", "number", "0"), f("max_mb", "Largest (MB), 0 for no limit", "number", "0")]),
-        el("logic.size_compare", "Logic", "Smaller than original", yes_no, []),
+        el("logic.size_compare", "Logic", "Smaller than original", yes_no, [f("anyway", "Say yes at any size if the original was in one of these codecs, such as av1", "text", "")]),
         el("logic.matches", "Logic", "Text matches pattern", yes_no, [f("text", "Text", "text", "{file.Name}"), f("pattern", "Regular expression", "text", "")]),
         el("logic.exists", "Logic", "File exists", yes_no, [f("path", "Path", "text", "{file.FullName}")]),
         el("logic.var_exists", "Logic", "Variable exists", yes_no, [f("name", "Variable", "text", "")]),
@@ -151,7 +151,17 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             let max = number(n, "max_mb", "0")
             yes(mb >= number(n, "min_mb", "0") && (max <= 0.0 || mb <= max))
         },
-        "logic.size_compare" => yes(size_of(r.working)? < size_of(r.original)?),
+        "logic.size_compare" => {
+            let (now, before) = (size_of(r.working)?, size_of(r.original)?)
+            if now < before { return 1 }
+            // Some people convert a codec to be rid of it, not to save space.
+            let codecs = n.opt("anyway", "")
+            if codecs.trim().is_empty() || r.working == r.original { return 2 }
+            let .Some(s) = probe(r.original)?.picture() else { return 2 }
+            if !list_has(codecs, s.codec_name) { return 2 }
+            Monitor.log("not smaller ($now bytes instead of $before), but the original is ${s.codec_name}")
+            1
+        },
         "logic.matches" => {
             let m = try { regex.Matcher.compile(n.opt("pattern", ""), regex.CompileOptions {})? } catch { _ => fail step_error("the pattern is not a valid regular expression") }
             yes(regex.is_match(m, r.expand(n.opt("text", ""))))
@@ -178,6 +188,7 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         "tool.command" => command_step(n, mut r)?,
         "file.copy" => {
             put_in_place(destination(n, r)?, r)?
+            r.used = true
             1
         },
         "file.move" => {
@@ -295,6 +306,7 @@ fn remember_video(p: Probe, mut r: Run) {
 /// Runs a program directly, never through a shell, so a file name cannot become a command.
 fn command_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     own_copy(n, mut r)?
+    r.used = true
     let program = r.expand(n.opt("program", ""))
     let cmd = std.sys.command(program)
     for line in n.opt("args", "").lines() { if !line.is_empty() { std.sys.arg(mut cmd, r.expand(line)) } }

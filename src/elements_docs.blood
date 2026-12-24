@@ -422,6 +422,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "web.links" => page_links(n, mut r)?,
         "web.nextcloud" => {
+            r.used = true
             nextcloud(n, mut r)?
             1
         },

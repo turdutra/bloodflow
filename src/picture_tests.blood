@@ -113,3 +113,44 @@ test "black bars are found in 10-bit films too" {
         assert s.height < 280 && s.pix_fmt == "yuv420p10le"
     }
 }
+
+test "an unwanted codec is replaced at any size, if the flow says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for c in [("", "av1", "av1"), ("vp9, av1", "av1", "hevc"), ("av1", "h264", "h264")] {
+            let film = t.join("film.mkv")?
+            let encoder: Vec<str> = if c.1 == "av1" { ["-c:v", "libsvtav1", "-crf", "60", "-preset", "12"] } else { ["-c:v", "libx264", "-crf", "45"] }
+            let a: Vec<str> = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12:duration=2"]
+            for x in encoder { a.push(x.clone()) }
+            a.push(film.clone())
+            let _ = capture("ffmpeg", a, 60)?
+            let before = std.sys.Fs.stat(film)?.len
+            let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+            // So good a quality that the result is larger.
+            let flow = chain([node("a", "input.video", []), node("b", "ff.start", []), node("c", "ff.video", [("codec", "hevc"), ("quality", "4"), ("preset", "ultrafast")]), node("d", "ff.run", []), node("e", "logic.size_compare", [("anyway", c.0.clone())]), node("f", "file.replace", [])])
+            assert run_flow(flow, mut r) is .Completed
+            assert probe(film)?.streams[0].codec_name == c.2
+            assert (std.sys.Fs.stat(film)?.len > before) == (c.2 == "hevc")
+        }
+    }
+}
+
+test "a result that is thrown away does not count as the file's new size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        std.sys.Fs.make_dir_all(t.join("out")?)?
+        let film = t.join("film.mkv")?
+        make_picture(film, "320x240", ["-crf", "45"])?
+        let before = std.sys.Fs.stat(film)?.len.to_i64()
+        for copied in [false, true] {
+            let nodes: Vec<Node> = [node("a", "input.video", []), node("b", "ff.start", []), node("c", "ff.video", [("codec", "hevc"), ("quality", "4"), ("preset", "ultrafast")]), node("d", "ff.run", [])]
+            nodes.push(if copied { node("e", "file.copy", [("to", t.join("out")?)]) } else { node("e", "tool.log", []) })
+            let r = Run.new(film, t.path(), t.join("tmp")?, t.join("trash")?)
+            let x = run_file(mut r, .Some(std.json.encode(chain(move nodes))))
+            assert x.status == "done"
+            assert (x.size == before) == !copied
+        }
+    }
+}

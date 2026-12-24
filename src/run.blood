@@ -53,6 +53,8 @@ pub struct Run {
     seen: Option<(str, Probe)>,
     /// Names of the values the library gave.
     given: Vec<str>,
+    /// A step has taken the working file somewhere, or a script may have.
+    used: bool,
     /// A flow run by another one has ended both.
     finished: bool,
 }
@@ -100,7 +102,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         guard: Guard { folders: [], except: [] },
         reads: [],
         later: 0,
-        seen: .None, given: [], finished: false,
+        seen: .None, given: [], used: false, finished: false,
     }
 }
 
