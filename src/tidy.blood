@@ -104,6 +104,8 @@ pub fn tidy_trouble(root: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.E
 pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let s = torrent_settings()?
     let root = library_for(kind, s)
+    let how = if shelf(kind, s) is .Some(x) { x.how.clone() } else { "" }
+    if how == "name" { fail step_error("only a library whose titles are looked up can be tidied") }
     let trouble = tidy_trouble(root)?
     if !trouble.is_empty() { fail StepError { message: trouble } }
     let folder = std.path.join(f.temp, "tidy")
@@ -144,7 +146,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
         }
         row.files = std.json.encode(files)
         let fix = torrent_fix(row.hash)?
-        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else { identify_entry(e.name, single, kind == "show", s, folder)? }
+        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else { identify_entry(e.name, single, how == "series", s, folder)? }
         judge(mut row, files, s, fix, m, unsure)
         store(row)?
     }

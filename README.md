@@ -24,6 +24,16 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 
 A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own and the rest is the program file. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026. With 50,000 files in its libraries it uses about 18 MB, and the first scan takes about 5 seconds.
 
+## Custom torrent destinations
+
+Under **Torrents > Settings > Destinations**, add a destination for each group of downloads. Existing movie and TV folders carry over. The first matching category or tag wins, so put specific destinations above broader ones. Unmatched torrents stay in qBittorrent.
+
+For example, create **Audiobooks**, enter the tag `audiobooks` and choose an existing folder such as `/media/library/audiobooks`. The folder must be on the same filesystem as the downloads for hard links to work. Choose **Use the name of the download**. This works without TMDb.
+
+- To keep each download together with its subfolders, leave the input patterns blank and use `{torrent}/{path}`.
+- To sort by author, try the input pattern `{author} - {title} ({year})*` and the output `{author}/{title} ({year})/{path}`. A track called `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. Use **Try it on a name** to preview the result. A name that matches none of your patterns waits for review.
+- To limit files, enter extensions such as `mp3,m4b,jpg`. Leave this blank to include all non-hidden files. You can define your own fields such as `{publisher}` or `{volume}` in the input pattern and reuse them in the output.
+
 ## Install on TrueNAS or with Docker
 
 The image is `ghcr.io/turdutra/bloodflow:latest`, for 64-bit Intel and AMD processors from about 2013 on.

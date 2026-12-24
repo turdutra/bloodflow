@@ -1,0 +1,133 @@
+/// Destinations people define themselves.
+namespace bloodflow
+
+fn plain_shelf(naming: str, read: str = "", files: str = "") -> Shelf { Shelf { id: "d1", name: "Audiobooks", labels: "audiobooks", folder: "/lib/audio", how: "name", naming: naming.clone(), read: read.clone(), files: files.clone() } }
+fn read_as(pattern: str, name: str, word: str) -> str { if read_download(plain_shelf("x", pattern), name) is .Some(v) { v.get_cloned(word) ?? "" } else { "no match" } }
+fn try_one(naming: str, read: str, name: str) -> str { try_shelf(ShelfTry { shelf: plain_shelf(naming, read), name: name.clone() }) }
+
+test "names are read by the pattern someone wrote" {
+    let p = "{author} - {title} ({year})*"
+    assert read_as(p, "Frank Herbert - Dune (1965) [MP3 64kbps]", "author") == "Frank Herbert"
+    assert read_as(p, "Frank Herbert - Dune (1965) [MP3 64kbps]", "title") == "Dune"
+    assert read_as(p, "Frank Herbert - Dune (1965)", "year") == "1965"
+    // A bracket that holds no year is passed over.
+    assert read_as(p, "A - B (Unabridged) (2001)", "title") == "B (Unabridged)"
+    assert read_as(p, "No year here - Title", "title") == "no match"
+    assert read_as(p, " - Dune (1965)", "author") == "no match"
+    // Dots for spaces, another letter case, letters of more than one byte, and a second pattern.
+    assert read_as("{title} BY {author}", "The.Long.Way.by.Becky.Chambers", "author") == "Becky Chambers"
+    assert read_as("{author} – {title}", "Émile Zola – Germinal", "title") == "Germinal"
+    assert read_as("{author} - {title}\n{title}", "Beowulf", "title") == "Beowulf"
+    assert read_as("", "Some.Book_v2", "title") == "Some Book v2"
+    // Very ambiguous names give up instead of taking for ever.
+    let dashes = ""
+    for _ in 0..120 { dashes.push("a-") }
+    assert read_as("{a}-{b}-{c}-{d}-{e}-{f}!", dashes, "a") == "no match"
+}
+
+test "files go where the template says" {
+    let files: Vec<TorrentFile> = [tf("Dune/CD1/01.mp3", 5), tf("Dune/CD1/02.mp3", 5), tf("Dune/cover.jpg", 1), tf("Dune/.nfo", 1), tf("Dune/info.txt", 1)]
+    let p = plan_named(plain_shelf("{author}/{title} ({year})/{path}", "{author} - {title}", "mp3, jpg"), "Frank Herbert - Dune", files, .None, [])
+    assert p.doubt == "" && p.links.len() == 3
+    assert to_of(p, "Dune/CD1/01.mp3") == "Frank Herbert/Dune/CD1/01.mp3"
+    assert to_of(p, "Dune/cover.jpg") == "Frank Herbert/Dune/cover.jpg"
+    assert would_lose(p) == ["Dune/info.txt"]
+    // What a person fills in counts more than the name.
+    let told = Map.new<str, str>()
+    for x in [("author", "F. Herbert"), ("title", "Dune: Part/One"), ("year", "1965")] { told.insert(x.0.clone(), x.1.clone()) }
+    let q = plan_named(plain_shelf("{author}/{title} ({year})/{file}", "{author} - {title}"), "odd name", files, .Some(told), [FileFix { file: "Dune/info.txt", skip: true }])
+    assert q.doubt == "" && to_of(q, "Dune/CD1/02.mp3").starts_with("F. Herbert/Dune") && to_of(q, "Dune/CD1/02.mp3").ends_with(" (1965)/02.mp3")
+    assert to_of(q, "Dune/CD1/02.mp3").split("/").len() == 3
+    // One file: its name is the torrent's, and keeps its extension.
+    let one = plan_named(plain_shelf("{title}"), "Some.Book.epub", [tf("Some.Book.epub", 5)], .None, [])
+    assert to_of(one, "Some.Book.epub") == "Some Book.epub"
+    assert plan_named(plain_shelf("{torrent}/{path}"), "Some.Book.epub", [tf("Some.Book.epub", 5)], .None, []).links[0].to == "Some.Book/Some.Book.epub"
+}
+
+test "unclear downloads wait, and nothing leads out of the folder" {
+    let two: Vec<TorrentFile> = [tf("X/a.mp3", 1), tf("X/b.mp3", 1)]
+    assert plan_named(plain_shelf("{title}"), "X", two, .None, []).doubt.contains("Add {path}")
+    assert plan_named(plain_shelf("{title}/{path}", "{author} - {title}"), "X", two, .None, []).doubt.contains("none of the patterns")
+    assert plan_named(plain_shelf("{title}/{path}", "", "flac"), "X", two, .None, []).doubt.contains("no file of the types")
+    assert !plan_named(plain_shelf("{title}/{path}"), "X", [tf("../../etc/passwd", 1), tf("X/a.mp3", 1)], .None, []).doubt.is_empty()
+    for bad in ["../../x", "a/../../b", "..", "/etc", "{path}{author}/.."] {
+        let p = plan_named(plain_shelf("{title}/{file}"), bad, [tf("X/a.mp3", 1)], .None, [])
+        for l in p.links { assert !p.doubt.is_empty() || (sound_path(l.to) && !l.to.contains("..")) }
+    }
+}
+
+test "what someone typed is checked before it is kept" {
+    assert check_shelves([plain_shelf("{author}/{title}/{path}", "{author} - {title}")]) == ""
+    assert check_shelves([plain_shelf("{autor}/{path}", "{author} - {title}")]).contains("{autor} is not known")
+    assert check_shelves([plain_shelf("../{path}")]).contains("not a usable name")
+    assert check_shelves([plain_shelf("{title}", "{a}{b}")]).contains("nothing between")
+    assert check_shelves([plain_shelf("{title}", "{path} - {b}")]).contains("already stands")
+    assert check_shelves([Shelf { labels: " , ", ..plain_shelf("{title}") }]).contains("categories or tags")
+    assert check_shelves([plain_shelf("{title}"), Shelf { id: "d2", ..plain_shelf("{title}") }]).contains("two destinations")
+    let film = Shelf { how: "film", ..plain_shelf("{title} ({year}) {tmdb-{tmdb}}/{title}") }
+    assert check_shelves([film.clone()]) == "" && check_shelves([Shelf { naming: "{name}", ..film.clone() }]).contains("needs {title}")
+    assert check_shelves([Shelf { how: "series", ..film.clone() }]).contains("{season}")
+    assert check_shelves([plain_shelf("{title}", "{author} - {title}*")]).contains("nothing between")
+    assert try_one("{author}/{title}/{path}", "{author} - {title}", "A - B") == "A/B/Part 1.ext"
+    assert try_one("{author}/{title}/{path}", "{author} - {title}", "nothing").contains("wait for you")
+    assert try_shelf(ShelfTry { shelf: Shelf { files: "m4b", ..plain_shelf("{torrent}/{path}") }, name: "A Book" }) == "A Book/Part 1.m4b"
+    assert try_shelf(ShelfTry { shelf: film, name: "Film.One.2020.1080p-GRP" }) == "Film One (2020) {tmdb-123}/Film One.mkv"
+}
+
+test "settings from before keep their two folders, and their torrents" {
+    let old = TorrentSettings { movies: "/m", shows: "/s", movie_labels: "films", preset: "plex" }
+    let all = shelves_of(old)
+    assert all.len() == 2 && all[0].id == "movie" && all[0].labels == "films" && all[0].naming.contains("{tmdb-{tmdb}}") && all[1].id == "show" && all[1].how == "series"
+    let seen = view_settings(old).settings
+    assert seen.listed && seen.movies == "" && check_shelves(seen.shelves) == ""
+    assert shelves_of(std.json.decode<TorrentSettings>(std.json.encode(seen))?).len() == 2
+    assert kind_of("films", "", seen) == "movie" && shelves_of(TorrentSettings {}).is_empty()
+    // An emptied list stays empty.
+    assert shelves_of(TorrentSettings { listed: true, ..old }).is_empty()
+}
+
+test "an audiobook and a book go to their own folders, and their torrent can go later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let dune = "Frank Herbert - Dune (1965) [MP3]"
+        for x in ["$dune/CD1/01.mp3", "$dune/cover.jpg", "Loose.Book.epub"] {
+            std.sys.Fs.make_dir_all(parent_dir(t.join("downloads/$x")?))?
+            std.sys.write_text(t.join("downloads/$x")?, x)?
+        }
+        for x in ["lib/audio", "lib/books"] { std.sys.Fs.make_dir_all(t.join(x)?)? }
+        std.sys.write_text(t.join("extra.json")?, "{\"b1\":[\"$dune\",[\"$dune/CD1/01.mp3\",\"$dune/cover.jpg\"],\"audiobooks\"],\"b2\":[\"Loose.Book.epub\",[\"Loose.Book.epub\"],\"reading/new\"]}")?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        s = TorrentSettings { password: s.password.clone(), tmdb_token: "tok", ..view_settings(s).settings }
+        s.shelves.push(Shelf { id: "d1", name: "Audiobooks", labels: "audiobooks", folder: t.join("lib/audio")?, how: "name", read: "{author} - {title} ({year})*", naming: "{author}/{title} ({year})/{path}" })
+        s.shelves.push(Shelf { id: "d2", name: "Books", labels: "reading", folder: t.join("lib/books")?, how: "name", naming: "{title}", files: "epub,pdf" })
+        assert check_shelves(s.shelves) == ""
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert row("b1")?.status == "ready" && row("b1")?.kind == "d1" && row("b1")?.title == "Dune" && row("b1")?.year == 1965
+        // Films are still looked up as before.
+        assert row("a1")?.status == "ready" && row("a1")?.tmdb == "11"
+        assert link_torrent("b1", s)? && link_torrent("b2", s)?
+        let made = t.join("lib/audio/Frank Herbert/Dune (1965)/CD1/01.mp3")?
+        assert exists(made) && exists(t.join("lib/books/Loose Book.epub")?)
+        assert undo_torrent("b1", s)? && !exists(made) && exists(t.join("lib/audio")?) && !exists(t.join("lib/audio/Frank Herbert")?)
+        assert link_torrent("b1", s)?
+        // No library takes audiobooks, so none has to be waited for: the library name keeps the data.
+        s.rules = [SeedRule { by: "label", what: "audiobooks", mode: "now", ratio: 0.0, hours: 0.0, both: false }]
+        s.remove = true
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        let _ = step_on("b1", s, f)?
+        let said = step_on("b1", s, f)?
+        assert row("b1")?.status == "removed"
+        assert exists(made) && !exists(t.join("downloads/$dune/CD1/01.mp3")?)
+        assert !said.contains("stays")
+        // Its destination is taken off the list: undoing still works, and removes no folder.
+        s.shelves = [x.clone() for x in s.shelves if x.id != "d2"]
+        assert undo_torrent("b2", s)? && !exists(t.join("lib/books/Loose Book.epub")?) && exists(t.join("lib/books")?)
+    }
+}

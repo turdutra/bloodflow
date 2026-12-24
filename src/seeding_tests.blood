@@ -76,7 +76,7 @@ test "seed, transcode, check, and only then remove" {
         let _ = save_flow(FlowRow { name: "f", doc: std.json.encode(flow) })?
         l.id = save_library(l)?
         assert step_on("a1", s, f)?.contains("waiting for the next scan")
-        assert step_on("a1", s, f)? == "transcoding: 0 of 1 done"
+        assert step_on("a1", s, f)? == "waiting for its flow: 0 of 1 done"
         assert scan(l, f)? == 1
         let .Some(job) = claim()? else { fail std.NotFound {} }
         process(job, f)?
@@ -150,7 +150,7 @@ test "a season waits for every episode, and a failure keeps the torrent" {
         assert scan(l, f)? == 2
         let .Some(one) = claim()? else { fail std.NotFound {} }
         process(one, f)?
-        assert step_on("a3", s, f)? == "transcoding: 1 of 2 done"
+        assert step_on("a3", s, f)? == "waiting for its flow: 1 of 2 done"
         // The second episode is not a real video, so it fails.
         let .Some(two) = claim()? else { fail std.NotFound {} }
         process(two, f)?

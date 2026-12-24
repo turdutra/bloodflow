@@ -1,0 +1,272 @@
+/// Destinations for finished downloads, as many as someone wants: which torrents, which folder, which names.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct Shelf {
+    /// Stays the same when the name changes. Torrents remember it as their kind.
+    id: str,
+    name: str,
+    /// Categories or tags, separated by commas.
+    labels: str = "",
+    folder: str = "",
+    /// Where the title comes from: film and series ask TMDb, name takes the download's own name.
+    how: str = "name",
+    /// The path of each file below the folder.
+    naming: str = "",
+    /// How downloads are named, one pattern per line, such as `{author} - {title} ({year})*`. Only for `name`.
+    read: str = "",
+    /// Extensions to take, separated by commas; empty takes every file. Only for `name`.
+    files: str = "",
+}
+
+/// What the page needs to offer a destination.
+@derive(std.Json)
+pub struct ShelfView { id: str, name: str, how: str, fields: Vec<str> }
+
+/// Words that stand for the download itself.
+const OWN_WORDS: str = "torrent,path,file,name"
+
+/// The destinations. Settings from before there was a list name one folder for films and one for series.
+pub fn shelves_of(s: TorrentSettings) -> Vec<Shelf> {
+    if s.listed { return s.shelves.clone() }
+    let n = naming(s.preset, s.movie_name, s.episode_name)
+    let out: Vec<Shelf> = []
+    if !s.movies.is_empty() { out.push(Shelf { id: "movie", name: "Movies", labels: s.movie_labels.clone(), folder: s.movies.clone(), how: "film", naming: n.movie.clone() }) }
+    if !s.shows.is_empty() { out.push(Shelf { id: "show", name: "TV shows", labels: s.show_labels.clone(), folder: s.shows.clone(), how: "series", naming: n.episode.clone() }) }
+    out
+}
+
+pub fn shelf(id: str, s: TorrentSettings) -> Option<Shelf> { shelves_of(s).find({ x => x.id == id }) }
+
+pub fn shelf_views(s: TorrentSettings) -> Vec<ShelfView> { [ShelfView { id: x.id.clone(), name: x.name.clone(), how: x.how.clone(), fields: fields_of(x) } for x in shelves_of(s)] }
+
+/// The words a person may have to fill in for a download: those its patterns can read.
+fn fields_of(x: Shelf) -> Vec<str> {
+    if x.how != "name" { return [] }
+    let out: Vec<str> = []
+    for line in x.read.lines() { for p in pieces(line) { if p.word && p.text != "*" && !out.contains(p.text) { out.push(p.text.clone()) } } }
+    if out.is_empty() { out.push("title") }
+    out
+}
+
+// ---- patterns and templates ----
+
+/// Where the character after this one begins.
+fn next_char(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    i
+}
+
+struct Piece { word: bool, text: str }
+
+/// `{author} - {title}*` as its parts. `*` stands for anything, or nothing.
+fn pieces(pattern: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let plain = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        let close = if pattern.byte(at) == '{' { pattern.find_from("}", at) ?? 0 } else { 0 }
+        let star = pattern.byte(at) == '*'
+        if close > at + 1 || star {
+            if !plain.is_empty() { out.push(Piece { word: false, text: plain.clone() }) }
+            plain = ""
+            out.push(Piece { word: true, text: if star { "*" } else { pattern[at + 1..close].clone() } })
+            at = if star { at + 1 } else { close + 1 }
+        } else {
+            let end = next_char(pattern, at)
+            plain.push(pattern[at..end])
+            at = end
+        }
+    }
+    if !plain.is_empty() { out.push(Piece { word: false, text: plain }) }
+    out
+}
+
+/// Reads a name by one pattern. Each word takes as little as it can, and a year is four digits.
+pub fn read_by(pattern: str, name: str) -> Option<Map<str, str>> {
+    let parts = pieces(pattern.trim())
+    if parts.is_empty() { return .None }
+    let found = Map.new<str, str>()
+    // A name with many dashes can be tried in many ways, so there is a limit.
+    let tries: u64 = 0
+    if read_from(parts, 0, name, lower(name), 0, mut found, mut tries) { .Some(found) } else { .None }
+}
+
+fn read_from(parts: Vec<Piece>, k: u64, name: str, low: str, at: u64, mut found: Map<str, str>, mut tries: u64) -> bool {
+    if k == parts.len() { return at == name.len() }
+    tries += 1
+    if tries > 5000 { return false }
+    if !parts[k].word {
+        let want = lower(parts[k].text)
+        if !low[at..low.len()].clone().starts_with(want) { return false }
+        return read_from(parts, k + 1, name, low, at + want.len(), mut found, mut tries)
+    }
+    let word = parts[k].text.clone()
+    if k + 1 == parts.len() { return keep_word(word, name[at..name.len()].clone(), mut found) }
+    let next = lower(parts[k + 1].text)
+    let from = at
+    loop {
+        let end = low.find_from(next, from) ?? low.len() + 1
+        if end > low.len() { return false }
+        if keep_word(word, name[at..end].clone(), mut found) && read_from(parts, k + 1, name, low, end, mut found, mut tries) { return true }
+        if tries > 5000 { return false }
+        if end >= low.len() { return false }
+        from = next_char(low, end)
+    }
+}
+
+fn keep_word(word: str, value: str, mut found: Map<str, str>) -> bool {
+    if word == "*" { return true }
+    let v = value.trim()
+    if v.is_empty() || (word == "year" && !is_year(v)) { return false }
+    found.insert(word.clone(), v)
+    true
+}
+
+fn is_year(v: str) -> bool {
+    if v.len() != 4 { return false }
+    for i in 0..4 { if !digit(v.byte(i)) { return false } }
+    v.byte(0) == '1' || v.byte(0) == '2'
+}
+
+/// `The.Name_of.it` as words. Names with spaces are left as they are.
+fn spaced(name: str) -> str {
+    let t = if name.contains(" ") { name.clone() } else { name.replace(".", " ").replace("_", " ") }
+    while t.contains("  ") { t = t.replace("  ", " ") }
+    t.trim()
+}
+
+/// The words of a download's name by the first pattern that fits, or nothing.
+pub fn read_download(x: Shelf, name: str) -> Option<Map<str, str>> {
+    let any = false
+    for line in x.read.lines() {
+        if line.trim().is_empty() { continue }
+        any = true
+        for way in [name.clone(), spaced(name)] { if read_by(line, way) is .Some(got) { return .Some(got) } }
+    }
+    if any { return .None }
+    let all = Map.new<str, str>()
+    all.insert("title", spaced(name))
+    .Some(all)
+}
+
+/// Fills in a template. A word without a value disappears along with its brackets, and so does a folder
+/// that had nothing else in its name.
+pub fn fill_words(template: str, values: Map<str, str>) -> str {
+    let t = template.clone()
+    for p in pieces(template) {
+        if !p.word || !(values.get_cloned(p.text) ?? "").is_empty() { continue }
+        for gone in [" ({${p.text}})", "({${p.text}})", " [{${p.text}}]", "[{${p.text}}]", " - {${p.text}}", "{${p.text}} - ", "{${p.text}}"] { t = t.replace(gone, "") }
+    }
+    let out = ""
+    // One pass, so braces inside a value are never read as a word.
+    for p in pieces(t) { out.push(if p.word { values.get_cloned(p.text) ?? "" } else { p.text.clone() }) }
+    std.text.join([x.trim() for x in out.split("/") if !x.trim().is_empty()], "/")
+}
+
+/// Plans a download by its own name. `told` holds what a person has filled in.
+pub fn plan_named(x: Shelf, download: str, files: Vec<TorrentFile>, told: Option<Map<str, str>>, fixes: Vec<FileFix>) -> Plan {
+    let p = Plan { links: [], left: [], doubt: "" }
+    // A single file gives the torrent its name, extension included.
+    let name = if files.len() == 1 && files[0].name == download { stem(download) } else { download.clone() }
+    let values = Map.new<str, str>()
+    if told is .Some(v) { values = v.clone() } else if read_download(x, name) is .Some(v) { values = v } else { p.doubt = "its name fits none of the patterns of ${x.name}" }
+    p.values = values.clone()
+    if (values.get_cloned("title") ?? "").is_empty() { values.insert("title", spaced(name)) }
+    let clean = Map.new<str, str>()
+    values.for_each({ k, v => clean.insert(k.clone(), clean_name(v)) })
+    clean.insert("torrent", clean_name(name))
+    // The torrent's own folder, if every file is in one.
+    let top = "${top_of(if files.is_empty() { "" } else { files[0].name.clone() })}/"
+    let folder = top != "/" && files.all({ f => f.name.starts_with(top) })
+    let whole = x.naming.contains("{path}") || x.naming.contains("{file}")
+    let taken = Set.new<str>()
+    for f in files {
+        let why = if !sound_source(f.name) { "unsafe path" }
+            else if fix_for(fixes, f.name) is .Some(y) && y.skip { "left out by you" }
+            else if ("/${f.name}").contains("/.") { "hidden file" }
+            else if !x.files.trim().is_empty() && !list_has(x.files, extension(f.name)) { "not one of the file types of ${x.name}" } else { "" }
+        if !why.is_empty() {
+            if why == "unsafe path" { p.doubt = "the torrent lists a file outside its own folder" }
+            p.left.push(Left { file: f.name.clone(), why })
+            continue
+        }
+        clean.insert("path", if folder { f.name[top.len()..f.name.len()].clone() } else { f.name.clone() })
+        clean.insert("file", file_name(f.name))
+        clean.insert("name", stem(f.name))
+        let base = fill_words(x.naming, clean)
+        let to = if whole || extension(f.name).is_empty() { base } else { "$base.${extension(f.name)}" }
+        if !sound_path(to) && p.doubt.is_empty() { p.doubt = "'$to' is not a usable name" }
+        if !taken.insert(lower(to)) && p.doubt.is_empty() { p.doubt = "two files would both become $to${if whole { "" } else { ". Add {path} or {file} to the name of ${x.name}" }}" }
+        p.links.push(Link { from: f.name.clone(), to })
+    }
+    if p.links.is_empty() && p.doubt.is_empty() { p.doubt = "it holds no file of the types that ${x.name} takes" }
+    p
+}
+
+// ---- checking what someone typed ----
+
+fn word_ok(w: str) -> bool {
+    if w.is_empty() || w.len() > 30 { return false }
+    for i in 0..w.len() { if !(letter_or_digit(w.byte(i)) || w.byte(i) == '_') { return false } }
+    true
+}
+
+/// What is wrong with a list of destinations, if anything.
+pub fn check_shelves(all: Vec<Shelf>) -> str {
+    let ids = Set.new<str>()
+    let names = Set.new<str>()
+    for x in all {
+        let n = x.name.trim()
+        if n.is_empty() { return "give every destination a name" }
+        if !names.insert(lower(n)) { return "two destinations are called $n" }
+        if !word_ok(x.id) || x.id == "skip" || !ids.insert(x.id.clone()) { return "$n could not be saved: remove it and add it again" }
+        if x.labels.replace(",", "").trim().is_empty() { return "$n: say which categories or tags belong there" }
+        if x.folder.trim().is_empty() { return "$n: choose a folder" }
+        if !list_has("film,series,name", x.how) { return "$n: choose where the title comes from" }
+        if x.naming.trim().is_empty() { return "$n: say how files are named" }
+        if x.how == "name" {
+            let known = [w.trim() for w in OWN_WORDS.split(",")]
+            for w in fields_of(x) { known.push(w.clone()) }
+            known.push("title")
+            for line in x.read.lines() {
+                let last = false
+                for p in pieces(line) {
+                    if p.word && last { return "$n: in the pattern '${line.trim()}' two words follow each other with nothing between them" }
+                    if p.word && p.text != "*" && !word_ok(p.text) { return "$n: '{${p.text}}' is not a usable word; take letters, digits and _" }
+                    if p.word && p.text != "*" && list_has(OWN_WORDS, p.text) { return "$n: {${p.text}} already stands for the download itself; take another word in the pattern" }
+                    last = p.word
+                }
+            }
+            let sample = Map.new<str, str>()
+            for p in pieces(x.naming) { if p.word {
+                if !known.contains(p.text) { return "$n: {${p.text}} is not known. You can use ${std.text.join(["{$w}" for w in known if w != "title"], ", ")} and {title}, or add it to a pattern" }
+                sample.insert(p.text.clone(), "x")
+            } }
+            if !sound_path(fill_words(x.naming, sample)) { return "$n: '${x.naming}' is not a usable name" }
+        } else {
+            let one = fill(x.naming, Match { title: "Title", year: 2020, tmdb: "1" }, 1, 2, 2)
+            if !x.naming.contains("{title}") || !sound_path(one) || one.contains("{") && !x.naming.contains("{tmdb-{tmdb}}") { return "$n: '${x.naming}' is not a usable name. It needs {title}, and can use {year} and {tmdb}${if x.how == "series" { ", {season} and {episode}" } else { "" }}" }
+            if x.how == "series" && (!x.naming.contains("{season}") || !x.naming.contains("{episode}")) { return "$n: names of episodes need {season} and {episode}" }
+        }
+    }
+    ""
+}
+
+/// What a destination would make of a download with this name, for trying things out.
+@derive(std.Json)
+pub struct ShelfTry { shelf: Shelf, name: str }
+
+pub fn try_shelf(x: ShelfTry) -> str {
+    let wrong = check_shelves([Shelf { name: if x.shelf.name.trim().is_empty() { "This destination" } else { x.shelf.name.clone() }, labels: "x", folder: "/x", ..x.shelf.clone() }])
+    if !wrong.is_empty() { return wrong }
+    let ext = x.shelf.files.split(",").get(0) ?? ""
+    let p = if x.shelf.how == "name" { plan_named(x.shelf, x.name, [TorrentFile { name: "${x.name}/Part 1.${if ext.trim().is_empty() { "ext" } else { ext.trim() }}", size: 1 }], .None, []) } else {
+        let tv = x.shelf.how == "series"
+        let g = guess_torrent(x.name, tv)
+        plan_torrent([TorrentFile { name: "${x.name}/${x.name}.mkv", size: 1 }], tv, Match { title: g.title, year: g.year, tmdb: "123" }, Naming { movie: x.shelf.naming.clone(), episode: x.shelf.naming.clone() })
+    }
+    if !p.doubt.is_empty() { return "Would wait for you: ${p.doubt}" }
+    if p.links.is_empty() { "Nothing would be linked." } else { p.links[0].to.clone() }
+}

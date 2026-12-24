@@ -115,6 +115,8 @@ pub fn undo_links(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, 
             kept.push(why)
             continue
         }
+        // Its destination is gone from the settings: without knowing where that began, no folder is removed.
+        if root.is_empty() { continue }
         // rmdir refuses a folder with anything in it; the library folder itself is never tried.
         let dir = parent_dir(m.target)
         while dir.starts_with("$root/") {

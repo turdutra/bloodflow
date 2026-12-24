@@ -13,6 +13,10 @@ pub struct TorrentSettings {
     /// The same folder as qBittorrent sees it and as this server sees it.
     map_from: str = "",
     map_to: str = "",
+    /// Where downloads go. `listed` is set once they come from this list; before it, the fields for films and
+    /// series below stood for two fixed ones (see `shelves_of`).
+    shelves: Vec<Shelf> = [],
+    listed: bool = false,
     movies: str = "",
     shows: str = "",
     /// Categories or tags, separated by commas.
@@ -82,7 +86,7 @@ pub fn torrent_settings() -> TorrentSettings needs { sql.Db } fails { sql.Error 
 }
 
 pub fn view_settings(s: TorrentSettings) -> TorrentSettingsView {
-    TorrentSettingsView { has_password: !s.password.is_empty(), has_token: !s.tmdb_token.is_empty(), settings: TorrentSettings { password: "", tmdb_token: "", ..s.clone() } }
+    TorrentSettingsView { has_password: !s.password.is_empty(), has_token: !s.tmdb_token.is_empty(), settings: TorrentSettings { password: "", tmdb_token: "", shelves: shelves_of(s), listed: true, movies: "", shows: "", movie_name: "", episode_name: "", ..s.clone() } }
 }
 
 /// A new address must come with its password, so a stored one is never sent somewhere new.
@@ -123,11 +127,10 @@ fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded".exec()?
 }
 
-/// Which rule a torrent follows. Skip wins; a torrent with neither label is left alone.
+/// Which destination a torrent has. Skip wins, then the first in the list; without any label it is left alone.
 pub fn kind_of(category: str, tags: str, s: TorrentSettings) -> str {
     if labelled(category, tags, s.skip_labels) { return "skip" }
-    if labelled(category, tags, s.movie_labels) { return "movie" }
-    if labelled(category, tags, s.show_labels) { return "show" }
+    for x in shelves_of(s) { if labelled(category, tags, x.labels) { return x.id.clone() } }
     ""
 }
 
@@ -326,7 +329,7 @@ pub fn sure_match(g: Guess, found: Vec<(Match, str)>) -> Option<Match> {
 /// A person's decision about one torrent.
 @derive(std.Json)
 pub struct TorrentFix {
-    /// movie or show.
+    /// The destination.
     kind: str,
     title: str,
     year: u64 = 0,
@@ -334,6 +337,8 @@ pub struct TorrentFix {
     files: Vec<FileFix> = [],
     /// Use this title for the rest of the show too.
     remember: bool = false,
+    /// The words of a destination that goes by the download's name.
+    values: Map<str, str> = Map.new<str, str>(),
 }
 
 fn get_fix(name: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT value FROM fixes WHERE name = $name".scalar_opt<str>()? ?? "" }
@@ -350,8 +355,10 @@ pub fn torrent_fix(hash: str) -> Option<TorrentFix> needs { sql.Db } fails { sql
 
 fn files_of(t: TorrentRow) -> Vec<TorrentFile> { try { std.json.decode<Vec<TorrentFile>>(t.files)? } catch { _ => [] } }
 
-fn plan_for(origin: str, tv: bool, files: Vec<TorrentFile>, m: Match, s: TorrentSettings, fixes: Vec<FileFix>) -> Plan {
-    let n = naming(s.preset, s.movie_name, s.episode_name)
+fn plan_for(origin: str, x: Shelf, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>) -> Plan {
+    if x.how == "name" { return plan_named(x, download, files, told, fixes) }
+    let n = Naming { movie: x.naming.clone(), episode: x.naming.clone() }
+    let tv = x.how == "series"
     if origin == "lib" { plan_tidy(files, tv, m, n, fixes) } else { plan_fixed(files, tv, m, n, fixes) }
 }
 
@@ -360,7 +367,8 @@ pub fn preview_fix(hash: str, x: TorrentFix) -> Option<Plan> needs { sql.Db } fa
     let .Some(t) = torrent(hash)? else { return .None }
     let s = torrent_settings()?
     let m = Match { title: x.title.trim(), year: x.year, tmdb: x.tmdb.clone() }
-    .Some(plan_for(t.origin, if t.origin == "lib" { t.kind == "show" } else { x.kind == "show" }, files_of(t), m, s, x.files))
+    let .Some(place) = shelf(if t.origin == "lib" { t.kind.clone() } else { x.kind.clone() }, s) else { return .Some(Plan { links: [], left: [], doubt: "that destination is gone" }) }
+    .Some(plan_for(t.origin, place, t.name, files_of(t), m, .Some(x.values.clone()), x.files))
 }
 
 /// Saves a correction and judges the torrent again. A linked torrent has to be undone first.
@@ -368,7 +376,7 @@ pub fn save_fix(hash: str, x: TorrentFix) -> bool needs { sql.Db, std.sys.Fs } f
     let .Some(t) = torrent(hash)? else { return false }
     if t.status == "linked" || !made_links(hash)?.is_empty() { return false }
     put_fix("torrent:$hash", std.json.encode(x))?
-    if x.remember && x.kind == "show" {
+    if x.remember && shelf(x.kind, torrent_settings()?) is .Some(place) && place.how == "series" {
         let g = guess_torrent(t.name, true)
         if !g.title.is_empty() { put_fix("show:${plain_title(g.title)}", std.json.encode(Match { title: x.title.trim(), year: x.year, tmdb: x.tmdb.clone() }))? }
     }
@@ -395,7 +403,9 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     let m = found.clone()
     let doubt = unsure.clone()
     let marks: Vec<FileFix> = []
+    let told: Option<Map<str, str>> = .None
     if fix is .Some(x) {
+        told = .Some(x.values.clone())
         // A library entry stays in its own library.
         if row.origin != "lib" { row.kind = x.kind.clone() }
         m = Match { title: x.title.trim(), year: x.year, tmdb: x.tmdb.clone() }
@@ -403,8 +413,9 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
         marks = x.files.clone()
     }
     row.fixed = fix.is_some()
-    let tv = row.kind == "show"
-    let plan = plan_for(row.origin, tv, files, m, s, marks)
+    let place = shelf(row.kind, s)
+    let plan = if place is .Some(p) { plan_for(row.origin, p, row.name, files, m, told, marks) } else { Plan { links: [], left: [], doubt: "its destination is no longer in the settings; choose another one" } }
+    if place is .Some(p) && p.how == "name" { m = Match { title: plan.values.get_cloned("title") ?? row.name.clone(), year: std.num.parse_u64(plan.values.get_cloned("year") ?? "") ?? 0, tmdb: "" } }
     row.title = m.title.clone()
     row.year = m.year.to_i64()
     row.tmdb = m.tmdb.clone()
@@ -413,9 +424,10 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     row.status = if row.message.is_empty() { "ready" } else { "review" }
     if row.origin == "lib" { return judge_tidy(mut row, plan) }
     let root = library_for(row.kind, s)
-    let trouble = if root.is_empty() { "choose a ${if tv { "TV" } else { "movie" }} library folder in the settings" }
+    if place.is_none() { return }
+    let trouble = if root.is_empty() { "choose a folder for this destination in the settings" }
         else if !exists(row.folder) { "this server cannot see ${row.folder}: check the two folder settings that translate qBittorrent's paths" }
-        else if !exists(root) { "the library folder $root does not exist" }
+        else if !exists(root) { "the folder $root does not exist" }
         else { link_trouble(row.folder, root) }
     if trouble.is_empty() { for l in plan.links { if trouble.is_empty() && !exists(std.path.join(row.folder, l.from)) { trouble = "'${l.from}' is not in ${row.folder}" } } }
     if !trouble.is_empty() {
@@ -468,7 +480,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
             continue
         }
         if kind == "" || kind == "skip" {
-            row.message = if kind == "skip" { "labelled to be skipped" } else { "no movie or TV label" }
+            row.message = if kind == "skip" { "labelled to be skipped" } else { "no category or tag of any destination" }
             store(row)?
             continue
         }
@@ -484,7 +496,8 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         row.files = std.json.encode(wanted)
         let fix = torrent_fix(t.hash)?
         // A corrected torrent needs no looking up.
-        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else { identify(guess_torrent(t.name, kind == "show"), kind == "show", s, folder)? }
+        let how = if shelf(kind, s) is .Some(x) { x.how.clone() } else { "name" }
+        let (m, unsure) = if fix.is_some() || how == "name" { (Match { title: "", year: 0, tmdb: "" }, "") } else { identify(guess_torrent(t.name, how == "series"), how == "series", s, folder)? }
         judge(mut row, wanted, s, fix, m, unsure)
         store(row)?
     }
@@ -509,7 +522,8 @@ fn set_status(hash: str, status: str, message: str, hold: bool) needs { sql.Db }
     let _ = sql"UPDATE torrents SET status = $status, message = $message, hold = $hold, stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
 }
 
-fn library_for(kind: str, s: TorrentSettings) -> str { no_slash(if kind == "show" { s.shows } else { s.movies }) }
+/// The folder of a destination; empty when it has none, or is gone.
+fn library_for(kind: str, s: TorrentSettings) -> str { if shelf(kind, s) is .Some(x) { no_slash(x.folder) } else { "" } }
 
 /// Links one torrent and records the outcome on it. Returns whether it was linked.
 pub fn link_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
@@ -597,7 +611,7 @@ pub fn torrent_guard() -> Guard needs { sql.Db } fails { sql.Error } {
     let s = torrent_settings()?
     let folders: Vec<str> = []
     for t in sql"SELECT DISTINCT folder AS target FROM torrents WHERE origin = 'qb' AND folder <> ''".query_as<TargetRow>()? { folders.push(std.path.normalize(t.target)) }
-    Guard { folders: move folders, except: [no_slash(x) for x in [s.movies.clone(), s.shows.clone()] if !x.is_empty()] }
+    Guard { folders: move folders, except: [no_slash(x.folder) for x in shelves_of(s) if !x.folder.is_empty()] }
 }
 
 pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } {

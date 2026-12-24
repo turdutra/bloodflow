@@ -20,7 +20,9 @@ pub struct Left { file: str, why: str }
 
 /// `doubt` says why a person should look first; empty means the plan can be trusted.
 @derive(std.Json)
-pub struct Plan { links: Vec<Link>, left: Vec<Left>, doubt: str }
+pub struct Plan { links: Vec<Link>, left: Vec<Left>, doubt: str,
+    /// What a pattern has read from the name, for destinations that go by it.
+    values: Map<str, str> = Map.new<str, str>() }
 
 @derive(Eq, Show)
 pub struct EpisodeName { season: u64, first: u64, last: u64, at: u64 }

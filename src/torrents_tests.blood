@@ -10,7 +10,7 @@ T=[t('a1','Film.One.2020.1080p-GRP','movies/hd'),t('a2','Loose.Film.2019.mkv','m
 F={'a1':['Film.One.2020.1080p-GRP/film.one.mkv','Film.One.2020.1080p-GRP/Sample/sample.mkv','Film.One.2020.1080p-GRP/film.one.en.srt'],'a2':['Loose.Film.2019.mkv'],'a3':['Show.Name.S01.1080p/Show.Name.S01E01.mkv','Show.Name.S01.1080p/Show.Name.S01E02.mkv'],'a6':['Gone.2018/gone.mkv'],'a8':['Twin.Film.2001.mkv'],'a9':['Part.2020/part.mkv','Part.2020/unwanted.mkv']}
 def live():
     x=json.load(open(out+'/extra.json')) if os.path.exists(out+'/extra.json') else {}
-    return T+[t(h,n,'movies') for h,(n,_) in x.items()],{**F,**{h:f for h,(_,f) in x.items()}}
+    return T+[t(h,v[0],v[2] if len(v)>2 else 'movies') for h,v in x.items()],{**F,**{h:v[1] for h,v in x.items()}}
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def send(self,code,b,extra={}):
@@ -159,7 +159,7 @@ test "finished torrents are previewed, and nothing is changed" {
 }
 
 test "labels, paths and mounts" {
-    let s = TorrentSettings { map_from: "/downloads", map_to: "/mnt/pool/media/downloads/" }
+    let s = TorrentSettings { map_from: "/downloads", map_to: "/mnt/pool/media/downloads/", movies: "/m", shows: "/s" }
     assert kind_of("movies/4k", "", s) == "movie"
     assert kind_of("", "a, TV", s) == "show"
     assert kind_of("movies", "skip", s) == "skip"

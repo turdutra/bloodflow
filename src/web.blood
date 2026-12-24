@@ -121,32 +121,31 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.F
     }
     if !s.url.starts_with("http://") && !s.url.starts_with("https://") { fail bad("qBittorrent's address must start with http:// or https://") }
     if s.minutes < 1 { fail bad("it can check at most once a minute") }
-    for folder in [s.movies.clone(), s.shows.clone(), s.map_to.clone()] {
-        if !folder.is_empty() && (!folder.starts_with("/") || !exists(folder)) { fail bad("the folder $folder does not exist on this server") }
+    let unclear = check_shelves(s.shelves)
+    if !unclear.is_empty() { fail BadInput { message: unclear } }
+    let folders = [x.folder.clone() for x in s.shelves]
+    folders.push(s.map_to.clone())
+    for folder in folders {
+        if !folder.is_empty() && (!folder.starts_with("/") || !exists(folder)) { fail bad("the folder $folder does not exist on this server. Give its full path, as BloodFlow sees it, such as /media/library/books") }
     }
     let wrong = check_rules(s.rules)
     if !wrong.is_empty() { fail BadInput { message: wrong } }
     if s.keep_days < -1 || s.keep_days > 36500 { fail bad("the days must be between 0 and 36500, or -1") }
-    if s.preset == "custom" {
-        let sample = Match { title: "Title", year: 2020, tmdb: "1" }
-        for t in [s.movie_name.clone(), s.episode_name.clone()] { if !sound_path(fill(t, sample, 1, 2, 2)) || !t.contains("{title}") { fail bad("'$t' is not a usable name: it needs {title}, and no empty or hidden parts") } }
-        if !s.episode_name.contains("{season}") || !s.episode_name.contains("{episode}") { fail bad("episode names need {season} and {episode}") }
-    }
     s
 }
 
-fn read_fix(req: http.Request) -> TorrentFix fails { BadInput } {
+fn read_fix(req: http.Request) -> TorrentFix needs { sql.Db } fails { BadInput, sql.Error } {
     let x = try { std.json.decode<TorrentFix>(body_text(req)?)? } catch {
         std.json.Bad { .. } => fail bad("the correction could not be read"),
         BadInput { message } => fail BadInput { message },
     }
-    if x.kind != "movie" && x.kind != "show" { fail bad("choose movie or TV show") }
+    if shelf(x.kind, torrent_settings()?).is_none() { fail bad("choose a destination") }
     if x.year > 2200 || x.files.any({ y => y.season > 9999 || y.first > 9999 || y.last > 9999 }) { fail bad("a number is too large") }
     for i in 0..x.tmdb.len() { if !digit(x.tmdb.byte(i)) { fail bad("the TMDb id must be a number") } }
     x
 }
 
-fn read_search(req: http.Request) -> TorrentFix fails { BadInput } {
+fn read_search(req: http.Request) -> TorrentFix needs { sql.Db } fails { BadInput, sql.Error } {
     let x = read_fix(req)?
     if x.title.trim().is_empty() { fail bad("type a title to look for") }
     x
@@ -277,7 +276,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         31 => {
             let x = read_search(req)?
-            Jobs.ask_search(SearchAsk { show: x.kind == "show", title: x.title.trim(), year: x.year })
+            Jobs.ask_search(SearchAsk { show: if shelf(x.kind, torrent_settings()?) is .Some(p) { p.how == "series" } else { false }, title: x.title.trim(), year: x.year })
             done()
         },
         32 => {
@@ -288,9 +287,18 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let .Some(p) = preview_fix(req.param(0) ?? "", read_fix(req)?)? else { return http.Response.text(404, move "That torrent is gone.") }
             http.Response.json(200, p)
         },
+        74 => http.Response.json(200, shelf_views(torrent_settings()?)),
+        75 => {
+            let x = try { std.json.decode<ShelfTry>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the destination could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            http.Response.text(200, try_shelf(x))
+        },
         34 => {
             let x = read_fix(req)?
-            if x.title.trim().is_empty() { fail bad("give it a title") }
+            let looked_up = shelf(x.kind, torrent_settings()?) is .Some(p) && p.how != "name"
+            if looked_up && x.title.trim().is_empty() { fail bad("give it a title") }
             if !save_fix(req.param(0) ?? "", x)? { fail bad("undo this torrent before correcting it") }
             if x.remember { Jobs.ask_torrent_check() }
             done()
@@ -309,8 +317,8 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let .Some(x) = torrent(req.param(0) ?? "")? else { return http.Response.text(404, move "That torrent is gone.") }
             http.Response.json(200, x)
         },
-        38 | 39 => {
-            Jobs.ask_torrent("tidy", if req.route_id() == 38 { "movie" } else { "show" })
+        38 => {
+            Jobs.ask_torrent("tidy", req.param(0) ?? "")
             done()
         },
         41 => {
@@ -567,8 +575,9 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/torrents/{id}/fix", 36),
         (.Get, "/api/tidy", 37),
         (.Get, "/api/torrents/{id}/row", 69),
-        (.Post, "/api/tidy/movies", 38),
-        (.Post, "/api/tidy/shows", 39),
+        (.Post, "/api/tidy/{id}", 38),
+        (.Get, "/api/torrents/shelves", 74),
+        (.Post, "/api/torrents/try", 75),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
         (.Post, "/api/setup", SETUP_ROUTE),
