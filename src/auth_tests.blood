@@ -150,6 +150,8 @@ test "only an admin sees inside flows, and changes are recorded" {
 test "a new server is claimed once, soon, and by nobody from outside" {
     for x in ["192.168.1.10:19200", "[fd00::1]:80", "nas", "nas:19200", "nas.local", "NAS.lan:1", "truenas.home.arpa"] { assert home_name(x) }
     for x in ["", "evil.example", "evil.example:19200", "1.2.3.4.evil.example", "nas.local.evil.example", "300.a.1.1", "local", "a b", "x@nas"] { assert home_name(x) == (x == "local") }
+    for x in ["films.example.org", "https://films.example.org", "HTTPS://Films.Example.org:8443/x", " films.example.org/ "] { assert url_name(x) == "films.example.org" }
+    assert !same_name("", "") && !same_name("a", "") && same_name("films.example.org:443", "https://films.example.org")
     provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
         let _ = sql.migrate(migrations())?
         let home = "${POST_HEAD}host: 192.168.1.10:19200\r\n"
@@ -175,6 +177,12 @@ test "a new server is claimed once, soon, and by nobody from outside" {
             }
             put_setting("setup_until", "${now_s() + 100}")?
             assert http.call(.Get, "/", "host: 192.168.1.10\r\n").status == 200
+            // A domain works once the owner has named it, and no other does.
+            let said = http.call(.Get, "/", "host: Films.example.org\r\n")
+            assert said.status == 403 && body_of(said).contains("BF_URL: https://Films.example.org")
+            put_setting("own_url", "https://films.example.org/")?
+            assert http.call(.Get, "/", "host: Films.example.org\r\n").status == 200
+            for x in ["evil.example", "films.example.org.evil.example", "xfilms.example.org", ""] { assert http.call(.Get, "/", "host: $x\r\n").status == 403 }
             assert http.call(.Post, "/api/setup", home, r#"{"name":"Boss","password":"short"}"#).status == 422
             assert user_count()? == 0
             let r = http.call(.Post, "/api/setup", home, me)

@@ -8,6 +8,8 @@ services:
       - "19200:19200"
     environment:
       TZ: Etc/UTC
+      # The address you open it by, if you use a domain with a reverse proxy.
+      # BF_URL: https://bloodflow.example.org
       # Two files at a time, but one encode of each kind: while one file is checked, the next encodes.
       BF_WORKERS: "2"
       BF_GPU_JOBS: "1"

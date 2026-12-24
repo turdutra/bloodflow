@@ -436,7 +436,9 @@ fn unclaimed(req: http.Request, folders: Folders, nobody: Who) -> http.Response 
     let until = setup_until()?
     if until == 0 { return http.Response.text(403, move "Open this page as localhost, or set BF_PASSWORD.") }
     if now_s() > until { return http.Response.text(403, move "Setting up is only possible in the first hour. Restart BloodFlow, then open this page again.") }
-    if !home_name(req.header("host") ?? "") { return http.Response.text(403, move "Open this page by the server's IP address or its name on your network to set it up, such as http://192.168.1.10:19200.") }
+    let host = req.header("host") ?? ""
+    // The name in BF_URL is the owner's own. Any other could be a stranger's website that points here.
+    if !home_name(host) && !same_name(host, get_setting("own_url")?) { return http.Response.text(403, "This server does not know the address ${tail(host, 200)} yet. Add it to the compose file and start BloodFlow again:\n\n  BF_URL: https://${tail(host, 200)}\n\nOr open this page by the server's IP address.") }
     if req.route_id() == 0 { return answer(req, folders, nobody)? }
     // Another site's page cannot send this header.
     if req.route_id() != SETUP_ROUTE || req.header("x-bloodflow").is_none() { return http.Response.text(401, move "Set up first.") }

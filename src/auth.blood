@@ -262,6 +262,17 @@ pub fn local_host(host: str) -> bool {
     false
 }
 
+/// The name in an address: `films.example.org` in `https://Films.example.org:8443/x`.
+pub fn url_name(url: str) -> str {
+    let u = lower(url.trim())
+    let from = if u.contains("://") { (u.find("://") ?? 0) + 3 } else { 0 }
+    let rest = u[from..u.len()].clone().split("/").get(0) ?? ""
+    if rest.starts_with("[") { rest.split("]").get(0) ?? "" } else { rest.split(":").get(0) ?? "" }
+}
+
+/// Whether a request's Host is the name in the owner's address.
+pub fn same_name(host: str, url: str) -> bool { !url_name(url).is_empty() && url_name(host) == url_name(url) }
+
 /// Whether a name can only lead to this network: an IP address, a name without dots, or an ending no
 /// website can have. The first setup asks for this, because a website could point a name of its own at
 /// this server and claim it through the owner's browser.

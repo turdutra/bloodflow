@@ -27,7 +27,7 @@ Copy [deploy/compose.yaml](deploy/compose.yaml) and edit it: your time zone, you
 
 To build it yourself, use `docker build --pull --no-cache -t bloodflow .` Without those two options Docker may reuse an old FFmpeg.
 
-Open `http://your-server:19200` and create your admin account. Do that soon: until then, anyone on your network could. The page offers it for an hour after a start, and only when opened by IP address or by a local name; restart BloodFlow to get another hour.
+Open `http://your-server:19200` and create your admin account. Do that soon: until then, anyone on your network could. The page offers it for an hour after a start, and only by IP address, by a local name, or by the domain in `BF_URL`; restart BloodFlow to get another hour.
 
 **Mount the folder that holds both downloads and library once**, not as two mounts. Hard links cannot cross mounts, even within one dataset.
 
@@ -38,6 +38,7 @@ Open `http://your-server:19200` and create your admin account. Do that soon: unt
 | Variable | Meaning | Default |
 |---|---|---|
 | `BF_DATA` | Database, logs, trash and temporary files | `/data` |
+| `BF_URL` | The address you open it by, if that is a domain, such as `https://films.example.org` behind a reverse proxy. Without it, the first account can only be made by IP address or a local name | none |
 | `BF_HOST` | `127.0.0.1`, or `0.0.0.0` to open it to the network | `127.0.0.1`, in the image `0.0.0.0` |
 | `BF_PORT` | Port of the web page | `19200` |
 | `BF_PASSWORD` | Not needed normally: full access without an account, for example after losing your password. At least 10 characters | none |
