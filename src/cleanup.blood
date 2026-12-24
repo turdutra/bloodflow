@@ -1,0 +1,102 @@
+/// Once a day: forgets files that are long gone, and removes logs and answers nobody needs any more.
+namespace bloodflow
+
+/// A deleted file stays in the list this long, in case it was only out of reach.
+const GONE_S: i64 = 30 * DAY_S
+const LOOKUPS_S: i64 = 30 * DAY_S
+const TASK_LOG: u64 = 5_242_880
+
+@derive(sql.Row) struct Listed { id: i64, path: str, gone: i64 }
+
+/// Finished files of one library that are not there any more, page by page.
+fn kept_after(library: i64, last: i64) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, path, gone FROM files WHERE id > $last AND library_id = $library AND status IN ('done', 'failed', 'cancelled') ORDER BY id LIMIT 500".query_as<Listed>()?
+}
+
+/// Whether a library can be judged now. An unmounted disk leaves an empty folder, or none.
+fn in_reach(root: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.list(root) ?? []).is_empty() }
+
+/// Marks files that are missing, and forgets those missing for a month. When much of a library is
+/// missing at once, a disk is more likely to be away than the films, so then nothing happens.
+pub fn forget_gone(l: Library, now: i64) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !in_reach(l.path) { return 0 }
+    let (all, missing): (u64, u64) = (0, 0)
+    let marks: Vec<(i64, i64)> = []
+    let old: Vec<i64> = []
+    let last: i64 = 0
+    loop {
+        let rows = kept_after(l.id, last)?
+        if rows.is_empty() { break }
+        for x in rows {
+            all += 1
+            last = x.id
+            if exists(x.path) { if x.gone > 0 { marks.push((x.id, 0)) } } else {
+                missing += 1
+                if x.gone == 0 { marks.push((x.id, now)) } else if now - x.gone > GONE_S { old.push(x.id) }
+            }
+        }
+    }
+    if missing > 20 && missing * 3 > all { return 0 }
+    if marks.is_empty() && old.is_empty() { return 0 }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { write_gone(l.id, marks, old)? }
+    })?
+    old.len()
+}
+
+fn write_gone(library: i64, marks: Vec<(i64, i64)>, old: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    for x in marks { let _ = sql"UPDATE files SET gone = ${x.1} WHERE id = ${x.0}".exec()? }
+    if old.is_empty() { return }
+    // What was saved with them still counts in the totals.
+    let _ = sql"INSERT INTO past(library_id) VALUES($library) ON CONFLICT(library_id) DO NOTHING".exec()?
+    for id in old {
+        if sql"SELECT library_id, status = 'done' AS done, status = 'failed' AS failed, CASE WHEN status = 'done' THEN size_before ELSE 0 END AS before, CASE WHEN status = 'done' THEN size_after ELSE 0 END AS after, CASE WHEN status = 'done' THEN finished - started ELSE 0 END AS seconds FROM files WHERE id = $id".query_opt<Total>()? is .Some(x) {
+            let _ = sql"UPDATE past SET done = done + ${x.done}, failed = failed + ${x.failed}, before = before + ${x.before}, after = after + ${x.after}, seconds = seconds + ${x.seconds} WHERE library_id = $library".exec()?
+        }
+        let _ = sql"DELETE FROM files WHERE id = $id".exec()?
+    }
+}
+
+/// Totals of forgotten files, by library.
+pub fn past() -> Vec<Total> needs { sql.Db } fails { sql.Error } { sql"SELECT library_id, done, failed, before, after, seconds FROM past".query_as<Total>()? }
+
+/// The number in `123.log`, or nothing for any other name.
+pub fn log_number(name: str) -> Option<i64> {
+    if !name.ends_with(".log") || name.len() < 5 || name.len() > 23 { return .None }
+    for i in 0..name.len() - 4 { if !digit(name.byte(i)) { return .None } }
+    try { .Some(std.num.parse_i64(name[0..name.len() - 4].clone())?) } catch { _ => .None }
+}
+
+/// Removes the logs of files that are no longer in the list.
+pub fn drop_logs(f: Folders) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let n: u64 = 0
+    for e in (std.sys.Fs.list(f.logs) ?? []) {
+        if !(e.kind is .File) { continue }
+        let .Some(id) = log_number(e.name) else { continue }
+        if sql"SELECT 1 FROM files WHERE id = $id".scalar_opt<i64>()?.is_some() { continue }
+        std.sys.Fs.remove(std.path.join(f.logs, e.name)) ?? ()
+        n += 1
+    }
+    let tasks = std.path.join(f.logs, "tasks.log")
+    if (size_of(tasks) ?? 0) > TASK_LOG { std.sys.Fs.rename(tasks, "$tasks.old") ?? () }
+    n
+}
+
+/// Work folders of runs that a crash or power cut ended. Only before any run starts.
+pub fn drop_old_runs(f: Folders) needs { std.sys.Fs } {
+    for e in (std.sys.Fs.list(f.temp) ?? []) {
+        if !(e.kind is .Dir) || !e.name.starts_with("run-") { continue }
+        let rest = e.name[4..e.name.len()].clone().replace("-private", "")
+        if log_number("$rest.log").is_some() { std.sys.Fs.remove_tree(std.path.join(f.temp, e.name)) ?? () }
+    }
+}
+
+pub fn clean_up(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let now = now_s()
+    let gone: u64 = 0
+    for l in libraries()? { gone += forget_gone(l, now)? }
+    let logs = drop_logs(f)?
+    let limit = now - LOOKUPS_S
+    let _ = sql"DELETE FROM lookups WHERE saved < $limit".exec()?
+    if gone + logs > 0 { std.sys.Stdio.eprintln("clean-up: forgot $gone files that have been gone for a month, and removed $logs logs") }
+}

@@ -46,6 +46,7 @@ pub fn main() -> u8 {
                 put_setting("setup_until", if unclaimed { "${now_s() + SETUP_S}" } else { "" })?
                 if unclaimed { std.sys.Stdio.eprintln("open the page within an hour to create your admin account") }
                 Jobs.pause(get_setting("paused")? == "1")
+                drop_old_runs(f)
                 let back = requeue_interrupted()?
                 if back > 0 { std.sys.Stdio.eprintln("$back interrupted files are back in the queue") }
                 provide { WebApp(f, password) } {

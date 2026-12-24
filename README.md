@@ -57,6 +57,7 @@ Lost your password? Set `BF_PASSWORD`, restart, log in with any name, give your 
 - **Keep the image fresh.** FFmpeg gets security fixes every few weeks, and a running container keeps the version it was made with. The image is rebuilt every week, so pull it now and then. BloodFlow tells you when its image is more than five weeks old.
 - **The sandbox has limits.** Encoding on a graphics card still talks to its driver, which is part of the host. Your own scripts and "Run a program" steps run outside the sandbox, with the rights of the container; put `bf-box -r "$BF_FILE" -w "$BF_TEMP" --` before a program to use it there too.
 - **A custom filter or option that uses another file**, such as a colour table, has to name it in the step's list of files.
+- **Files you delete** stay in the list for a month, in case a disk was only away. After that BloodFlow forgets them and removes their logs; what they saved still counts in the reports.
 - **Files with a line break in their name** are left alone.
 - **Use HTTPS**, through a reverse proxy, if others share your network. Passwords are readable otherwise.
 - **Keep `/data` private.** Keys for other services are stored there unencrypted.

@@ -226,7 +226,7 @@ pub fn role_for(route: u32) -> i64 {
         // Looking: state, steps, flow names, libraries, files, logs, torrents, tidy, reports, own account.
         1 | 2 | 3 | 6 | 9 | 13 | 25 | 37 | 41 | 42 | 47 | 48 => VIEWER,
         // Running: retry, cancel, forget, scan, pause, resume, and everything about torrents and tidying but the settings.
-        10 | 11 | 12 | 14 | 15 | 16 | 26 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 38 | 39 => OPERATOR,
+        10 | 11 | 12 | 14 | 15 | 16 | 26 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 38 | 39 | 69 => OPERATOR,
         _ => ADMIN,
     }
 }

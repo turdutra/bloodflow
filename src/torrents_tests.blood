@@ -85,9 +85,12 @@ fn fake_port(t: std.r#test.TempDir) -> str needs { std.sys.Fs, std.tasks.Tasks }
 }
 
 fn row(hash: str) -> TorrentRow needs { sql.Db } fails { sql.Error, std.NotFound } {
-    for t in torrents()? { if t.hash == hash { return t.clone() } }
-    fail std.NotFound {}
+    let .Some(t) = torrent(hash)? else { fail std.NotFound {} }
+    t
 }
+
+/// Every torrent with all it has, but for the time of the check.
+fn whole_rows() -> Vec<str> needs { sql.Db } fails { sql.Error, std.NotFound } { [std.json.encode(TorrentRow { checked: 0, ..row(x.hash)? }) for x in torrents()?] }
 
 test "finished torrents are previewed, and nothing is changed" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
@@ -135,10 +138,10 @@ test "finished torrents are previewed, and nothing is changed" {
         assert row("a7")?.message.contains("moving")
         // A quiet round asks for no list of files, and comes to the same.
         let asked = std.sys.Fs.read_text(t.join("log")?)?.split("torrents/files").len()
-        let same = [std.json.encode(TorrentRow { checked: 0, ..x.clone() }) for x in torrents()?]
+        let same = whole_rows()?
         assert check_torrents(f, false)? == 9
         assert std.sys.Fs.read_text(t.join("log")?)?.split("torrents/files").len() == asked
-        assert [std.json.encode(TorrentRow { checked: 0, ..x.clone() }) for x in torrents()?] == same
+        assert whole_rows()? == same
         assert row("a8")?.status == "review"
         assert row("a9")?.status == "ready"
 

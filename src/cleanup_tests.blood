@@ -1,0 +1,125 @@
+namespace bloodflow
+
+test "a file is forgotten a month after it went, its totals stay, and an absent disk harms nothing" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/${i}.txt" for i in 0..60])?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let l = set_up(t.join("lib")?, chain([node("a", "input.file", [])]))?
+        let _ = scan(l, f)?
+        while claim()? is .Some(x) { finish(x.id, "done", "", x.path, 4, 10, 1)? }
+        let (_, before) = totals()?
+        let now = now_s()
+        let month = now + GONE_S + 10
+        std.sys.Fs.remove(t.join("lib/1.txt")?)?
+        std.sys.Fs.remove(t.join("lib/2.txt")?)?
+        assert forget_gone(l, now)? == 0
+        // Back in time: the count starts again.
+        put(t, ["lib/2.txt"])?
+        assert forget_gone(l, now + 100)? == 0
+        assert forget_gone(l, now + GONE_S - 10)? == 0
+        assert files("done")?.len() == 60
+        assert forget_gone(l, month)? == 1
+        assert files("done")?.len() == 59 && !files("done")?.any({ x => x.path == t.path() })
+        let (count, after) = totals()?
+        assert count[0].files == 59 && after.before == before.before && after.after == before.after
+        assert report()?.libraries[0].done == 60
+        // The disk is away: the folder is empty, or gone altogether.
+        std.sys.Fs.rename(t.join("lib")?, t.join("away")?)?
+        assert forget_gone(l, month * 2)? == 0
+        std.sys.Fs.make_dir_all(t.join("lib")?)?
+        assert forget_gone(l, month * 2)? == 0
+        // One file is left of many: more likely another disk than sixty deleted films.
+        put(t, ["lib/3.txt"])?
+        assert forget_gone(l, month * 2)? == 0 && forget_gone(l, month * 4)? == 0
+        assert files("done")?.len() == 59
+        assert sql"SELECT count(*) FROM files WHERE gone > 0".scalar<i64>()? == 0
+        delete_library(l.id)?
+        assert past()?.is_empty()
+    }
+}
+
+test "only logs nobody can open and folders of dead runs are removed" {
+    assert log_number("12.log") == .Some(12)
+    for x in ["tasks.log", "12.log.old", ".log", "1x.log", "-1.log", "12", "99999999999999999999999.log"] { assert log_number(x).is_none() }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let f = Folders.under(t.join("data")?)
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        let _ = offer(l, "/nowhere/a", 5, 5)?
+        let id = files("")?[0].id
+        put(t, ["data/logs/$id.log", "data/logs/777.log", "data/logs/tasks.log", "data/logs/notes.txt", "data/temp/run-5/x", "data/temp/run-5-private/x", "data/temp/run-mine/x", "data/temp/other/x"])?
+        assert drop_logs(f)? == 1
+        for x in ["$id.log", "tasks.log", "notes.txt"] { assert exists(t.join("data/logs/$x")?) }
+        assert !exists(t.join("data/logs/777.log")?)
+        drop_old_runs(f)
+        assert !exists(t.join("data/temp/run-5")?) && !exists(t.join("data/temp/run-5-private")?)
+        assert exists(t.join("data/temp/run-mine/x")?) && exists(t.join("data/temp/other/x")?)
+        std.sys.write_text(t.join("data/logs/tasks.log")?, "x".repeat(TASK_LOG + 1))?
+        let _ = drop_logs(f)?
+        assert exists(t.join("data/logs/tasks.log.old")?) && !exists(t.join("data/logs/tasks.log")?)
+    }
+}
+
+test "the torrent page shows the ones that need a person, and finds the rest" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        sql.tx_write({ mut t => provide { sql.InTx(t.id()) } { many_torrents()? } })?
+        let p = torrent_page("qb", "", "note")?
+        assert p.status == "note" && p.rows.len() == 300 && p.found == 401 && p.rows[0].status == "problem"
+        assert p.counts.any({ x => x.status == "linked" && x.files == 400 })
+        // Plans are shown, lists of files are not sent.
+        assert p.rows[1].plan == "PLAN" && p.rows[1].files == "[]"
+        let one = torrent_page("qb", "FILM 399", "")?
+        assert one.found == 1 && one.rows.len() == 1 && one.rows[0].hash == "h399"
+        assert torrent_page("qb", "100%", "")?.found == 0
+        assert torrent("h399")?.is_some() && (if torrent("h399")? is .Some(x) { x.files } else { "" }) == "FILES"
+        for x in torrents()? { assert x.plan == "" && x.files == "[]" }
+        assert torrent_page("lib", "", "")?.found == 0
+    }
+}
+
+fn many_torrents() needs { sql.Db } fails { sql.Error } {
+    let blank = TorrentRow { hash: "", name: "", labels: "", kind: "movie", status: "linked", message: "", title: "", year: 0, tmdb: "", plan: "PLAN", checked: 1, files: "FILES" }
+    for i in 0..400 { store(TorrentRow { hash: "h$i", name: "a film $i", ..blank.clone() })? }
+    store(TorrentRow { hash: "p", name: "zzz", status: "problem", ..blank.clone() })?
+}
+
+/// 1201 torrents, sent in parts. One leaves after the first part of the first try.
+const PARTS: str = r#"
+import http.server,json,os,sys,urllib.parse as u
+out=sys.argv[1]; T=[{'hash':f'{i:040x}','name':f't{i}'} for i in range(1201)]; n=[0]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def do_GET(self):
+        q=dict(u.parse_qsl(u.urlparse(self.path).query)); n[0]+=1
+        if n[0]==2: del T[3]
+        L=sorted(T,key=lambda t:t['hash']); o=int(q.get('offset',0)); b=json.dumps(L[o:o+int(q['limit'])] if 'limit' in q else L).encode()
+        open(out+'/log','a').write(self.path+'\n')
+        self.send_response(200);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
+s=http.server.HTTPServer(('127.0.0.1',0),H)
+open(out+'/port.tmp','w').write(str(s.server_port));os.rename(out+'/port.tmp',out+'/port')
+s.serve_forever()
+"#
+
+test "a long list of torrents comes in parts, and a change in between misses none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let cmd = std.sys.command("python3")
+        for a in ["-I", "-c", PARTS, t.path()] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 120 * SECOND_NS)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+        defer child.abort()
+        let s = TorrentSettings { url: "http://127.0.0.1:${fake_port(t)?}" }
+        let all = qb_list(s, "completed", t.join("w")?)?
+        assert all.len() == 1200
+        for i in 1..all.len() { assert all[i - 1].hash < all[i].hash }
+        assert !all.any({ x => x.name == "t3" }) && all.any({ x => x.name == "t500" }) && all.any({ x => x.name == "t501" })
+        // Two parts, then a fresh start of three.
+        assert std.sys.Fs.read_text(t.join("log")?)?.lines().len() == 5
+    }
+}

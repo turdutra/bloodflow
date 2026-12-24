@@ -181,7 +181,7 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     let wait = waiting_for(t.hash)?
     if !wait.is_empty() { return wait }
 
-    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(whole) { whole.plan } else { "" })?) } catch { _ => .None }
     let .Some(p) = plan else { return "stays: its plan could not be read" }
     let lost = would_lose(p)
     if !lost.is_empty() && !s.drop_extras { return "stays: ${lost.len()} files are not in the library, such as ${file_name(lost[0])}" }

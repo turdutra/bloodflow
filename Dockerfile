@@ -22,7 +22,11 @@ FROM debian:trixie-slim AS run
 LABEL org.opencontainers.image.source=https://github.com/turdutra/bloodflow org.opencontainers.image.licenses=MIT
 # ffmpeg does the work; curl talks to other services; python3 hashes passwords, handles archives
 # and runs Python scripts; libarchive, poppler and exiftool are for comics, PDFs and photos; tini passes signals on and clears up finished programs; tzdata is for schedules.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini libarchive-tools poppler-utils libimage-exiftool-perl && rm -rf /var/lib/apt/lists/* && date +%s > /etc/bloodflow-built
+# Debian's ffmpeg brings the drivers for drawing on a screen (Mesa, LLVM, Z3), 195 MB that nothing here
+# loads. They are never unpacked, and the last line fails the build if a program does miss a library.
+RUN printf 'path-exclude=/usr/lib/*/%s\n' 'libLLVM*' 'libgallium*' 'libz3*' 'dri/*_dri.so' > /etc/dpkg/dpkg.cfg.d/no-screen \
+ && apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini libarchive-tools poppler-utils libimage-exiftool-perl && rm -rf /var/lib/apt/lists/* && date +%s > /etc/bloodflow-built \
+ && for p in ffmpeg ffprobe curl python3 bsdtar pdftotext pdftoppm; do if ldd "/usr/bin/$p" | grep "not found"; then echo "$p lacks a library"; exit 1; fi; done
 COPY --from=build /bloodflow /bf-box /usr/local/bin/
 # 568 is the "apps" user on TrueNAS. Override it with `user:` to match who owns your media.
 RUN mkdir -m 700 /data && chown 568:568 /data

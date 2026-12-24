@@ -9,8 +9,7 @@ fn put(t: std.r#test.TempDir, names: Vec<str>) needs { std.sys.Fs } fails { std.
 }
 
 fn lib_row(name: str) -> TorrentRow needs { sql.Db } fails { sql.Error, std.NotFound } {
-    for r in previews("lib")? { if r.name == name { return r.clone() } }
-    fail std.NotFound {}
+    row(sql"SELECT hash FROM torrents WHERE origin = 'lib' AND name = $name".scalar_opt<str>()? ?? "")?
 }
 
 /// Every file below a folder with its content, which the tests set to its first name.

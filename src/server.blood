@@ -90,6 +90,8 @@ fn pause_s(seconds: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.se
 pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
     let last = Map.new<i64, i64>()
     let swept: i64 = 0
+    // The first clean-up waits an hour, so that disks have time to appear.
+    let cleaned = now_s() - DAY_S + 3600
     while !Jobs.stopping() {
         let now_asked = Jobs.take_scan()
         for l in (libraries() ?? []) {
@@ -115,6 +117,10 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
                 e => std.sys.Stdio.eprintln("could not copy the database: ${std.text.show(e)}"),
             }
             swept = now_s()
+        }
+        if now_s() - cleaned >= DAY_S {
+            clean_up(f) catch { e => std.sys.Stdio.eprintln("the clean-up failed: ${std.text.show(e)}") }
+            cleaned = now_s()
         }
         pause_s(1)
     }

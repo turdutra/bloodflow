@@ -93,8 +93,12 @@ fn new_token() -> str needs { std.sys.Random } fails { BadInput } {
     out.to_str() ?? ""
 }
 
-@derive(std.Json)
-struct TorrentPage { status: str, rows: Vec<TorrentRow> }
+/// What stands after `?find=` in an address.
+fn find_of(req: http.Request) -> str {
+    let pairs = try { http.parse_query_pairs(std.text.from_utf8_lossy(req.query()))? } catch { _ => return "" }
+    for x in pairs { if x.0 == "find" { return tail(x.1, 200) } }
+    ""
+}
 
 fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.Fs } fails { BadInput } {
     let s = try { std.json.decode<TorrentSettings>(body_text(req)?)? } catch {
@@ -220,7 +224,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             done()
         },
         23 => hit(Jobs.ask_task(TaskAsk { id: id_of(req)?, file: "", reason: "", body: "" })),
-        25 => http.Response.json(200, TorrentPage { status: Jobs.torrent_status(), rows: torrents()? }),
+        25 => http.Response.json(200, torrent_page("qb", find_of(req), Jobs.torrent_status())?),
         26 => {
             Jobs.ask_torrent_check()
             done()
@@ -232,6 +236,10 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             done()
         },
         29 | 30 => {
+            if req.route_id() == 29 && (req.param(0) ?? "") == "all" {
+                for t in torrents()? { if t.status == "ready" { Jobs.ask_torrent("link", t.hash) } }
+                return done()
+            }
             Jobs.ask_torrent(if req.route_id() == 29 { "link" } else { "undo" }, req.param(0) ?? "")
             done()
         },
@@ -264,7 +272,11 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let .Some(x) = torrent_fix(req.param(0) ?? "")? else { return http.Response.text(404, move "This torrent has no correction.") }
             http.Response.json(200, x)
         },
-        37 => http.Response.json(200, TorrentPage { status: Jobs.torrent_status(), rows: previews("lib")? }),
+        37 => http.Response.json(200, torrent_page("lib", find_of(req), Jobs.torrent_status())?),
+        69 => {
+            let .Some(x) = torrent(req.param(0) ?? "")? else { return http.Response.text(404, move "That torrent is gone.") }
+            http.Response.json(200, x)
+        },
         38 | 39 => {
             Jobs.ask_torrent("tidy", if req.route_id() == 38 { "movie" } else { "show" })
             done()
@@ -516,6 +528,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/torrents/{id}/unfix", 35),
         (.Get, "/api/torrents/{id}/fix", 36),
         (.Get, "/api/tidy", 37),
+        (.Get, "/api/torrents/{id}/row", 69),
         (.Post, "/api/tidy/movies", 38),
         (.Post, "/api/tidy/shows", 39),
         (.Post, "/api/login", LOGIN_ROUTE),

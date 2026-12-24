@@ -93,11 +93,29 @@ pub fn merge_settings(new: TorrentSettings, old: TorrentSettings) -> TorrentSett
     s
 }
 
-pub fn torrents() -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } { previews("qb")? }
+/// All torrents without their plans and lists of files, which are most of their size. For loops over
+/// everything; `torrent` has the rest of one.
+pub fn torrents() -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, '' AS plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = 'qb'".query_as<TorrentRow>()?
+}
+
+/// Rows one page shows. The ones needing a person come first, and the search finds the others.
+const PAGE_ROWS: i64 = 300
+
+@derive(std.Json)
+pub struct TorrentPage { status: str, rows: Vec<TorrentRow>, counts: Vec<StatusCount>, found: i64 }
+
+pub fn torrent_page(origin: str, find: str, status: str) -> TorrentPage needs { sql.Db } fails { sql.Error } {
+    TorrentPage {
+        status: status.clone(), rows: previews(origin, find)?,
+        counts: sql"SELECT status, count(*) AS files FROM torrents WHERE origin = $origin GROUP BY status".query_as<StatusCount>()?,
+        found: sql"SELECT count(*) FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0)".scalar<i64>()?,
+    }
+}
 
 /// Previews of torrents (`qb`) or of library entries (`lib`), the ones needing a person first.
-pub fn previews(origin: str) -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = $origin ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT 5000".query_as<TorrentRow>()?
+pub fn previews(origin: str, find: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
 }
 
 fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
@@ -177,7 +195,9 @@ fn qb_get(s: TorrentSettings, what: str, folder: str) -> str needs { std.sys.Fs,
     let a = send_from(WebCall { method: "GET", url: "${no_slash(s.url)}/api/v2/$what", headers: ["Referer: ${no_slash(s.url)}"], body: "" }, folder, true)?
     if a.status == 403 || a.status == 401 { fail step_error("qBittorrent wants a login: check the user name and password") }
     if a.status != 200 { fail step_error("qBittorrent answered ${a.status}") }
-    a.body.clone()
+    // Moved, not copied: the list of thousands of torrents is megabytes long.
+    let WebAnswer { body, .. } = move a
+    body
 }
 
 fn qb_login(s: TorrentSettings, folder: str) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
@@ -203,8 +223,39 @@ fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, fol
     } catch { _ => fail step_error("TMDb's answer could not be read") }
 }
 
+/// Torrents per request. Each takes about 2 KB in qBittorrent's answer, of which little is kept.
+const LIST_PART: u64 = 500
+
+/// The whole list, in parts. Each part begins with the last torrent of the one before: if it does not,
+/// a torrent came or went in between, and one could have been missed, so it starts over.
 fn qb_list(s: TorrentSettings, filter: str, folder: str) -> Vec<QbTorrent> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
-    try { std.json.decode<Vec<QbTorrent>>(qb_get(s, "torrents/info?filter=$filter", folder)?)? } catch {
+    for _ in 0..3 {
+        let all: Vec<QbTorrent> = []
+        let steady = true
+        while steady {
+            let from = if all.is_empty() { 0 } else { all.len() - 1 }
+            let part = qb_part(s, "torrents/info?filter=$filter&sort=hash&limit=$LIST_PART&offset=$from", folder)?
+            let n = part.len()
+            // Something that does not know parts sends everything at once.
+            if n > LIST_PART { return part }
+            if !all.is_empty() && (n == 0 || part[0].hash != all[all.len() - 1].hash) {
+                steady = false
+                break
+            }
+            let skip: u64 = if all.is_empty() { 0 } else { 1 }
+            let k: u64 = 0
+            for t in move part {
+                if k >= skip { all.push(t) }
+                k += 1
+            }
+            if n < LIST_PART { return all }
+        }
+    }
+    qb_part(s, "torrents/info?filter=$filter", folder)?
+}
+
+fn qb_part(s: TorrentSettings, what: str, folder: str) -> Vec<QbTorrent> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    try { std.json.decode<Vec<QbTorrent>>(qb_get(s, what, folder)?)? } catch {
         std.json.Bad { .. } => fail step_error("qBittorrent's torrent list could not be read"),
         StepError { message } => fail StepError { message },
     }
@@ -409,6 +460,10 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         // What is linked stays as it was decided, whatever the labels or settings say now.
         if !made_links(t.hash)?.is_empty() {
             linked.push(row)
+            if linked.len() >= LIST_PART {
+                refresh_linked(linked, now)?
+                linked = []
+            }
             continue
         }
         if kind == "" || kind == "skip" {

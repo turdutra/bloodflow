@@ -25,15 +25,25 @@ pub fn report() -> Report needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     }
 }
 
-@derive(sql.Row) struct Total { library_id: i64, done: i64, failed: i64, before: i64, after: i64, seconds: i64 }
+@derive(sql.Row) pub struct Total { library_id: i64, done: i64, failed: i64, before: i64, after: i64, seconds: i64 }
 
 /// Added up without joining the two tables: for a join the database keeps every file in memory.
 fn library_totals() -> Vec<LibraryTotal> needs { sql.Db } fails { sql.Error } {
     let all = sql"SELECT library_id, SUM(status = 'done') AS done, SUM(status = 'failed') AS failed, SUM(CASE WHEN status = 'done' THEN size_before ELSE 0 END) AS before, SUM(CASE WHEN status = 'done' THEN size_after ELSE 0 END) AS after, SUM(CASE WHEN status = 'done' THEN finished - started ELSE 0 END) AS seconds FROM files GROUP BY library_id".query_as<Total>()?
+    let old = past()?
     let out: Vec<LibraryTotal> = []
     for l in libraries()? {
-        let x = all.find({ x => x.library_id == l.id })
-        out.push(if x is .Some(y) { LibraryTotal { name: l.name.clone(), done: y.done, failed: y.failed, before: y.before, after: y.after, seconds: y.seconds } } else { LibraryTotal { name: l.name.clone(), done: 0, failed: 0, before: 0, after: 0, seconds: 0 } })
+        let sum = LibraryTotal { name: l.name.clone(), done: 0, failed: 0, before: 0, after: 0, seconds: 0 }
+        for rows in [all.clone(), old.clone()] {
+            for y in rows { if y.library_id == l.id {
+                sum.done += y.done
+                sum.failed += y.failed
+                sum.before += y.before
+                sum.after += y.after
+                sum.seconds += y.seconds
+            } }
+        }
+        out.push(sum)
     }
     out
 }
