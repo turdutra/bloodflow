@@ -196,3 +196,20 @@ test "a scan finds files at every depth once, and reports add up per library" {
         assert r.reasons[0].reason == "why"
     }
 }
+
+test "a folder that cannot be written in is named, with what to do" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        std.sys.Fs.create_dir_mode(t.join("media")?, 365)?
+        let f = Folders.under(t.join("data")?)
+        assert folder_trouble(f) == ""
+        // Root may write anywhere, so there is nothing to find.
+        if capture("id", ["-u"], 60)?.trim() == "0" { return }
+        f.trash = t.join("media/.bloodflow/trash")?
+        let said = folder_trouble(f)
+        assert said.contains("may not write in ${t.join("media")?}.") && said.contains("BF_TRASH") && said.contains("leave out BF_TRASH")
+        assert !exists(t.join("data")?)
+        assert folder_trouble(Folders.under(t.join("media")?)).contains("BF_DATA")
+    }
+}

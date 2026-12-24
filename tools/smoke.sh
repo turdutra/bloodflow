@@ -38,18 +38,20 @@ docker exec "$NAME" test -f /data/trash/clip.mkv || { echo "the original is not 
 time docker stop -t 30 "$NAME" >/dev/null; [ "$(docker inspect -f '{{.State.ExitCode}}' "$NAME")" = 0 ] || { echo "it did not stop cleanly"; exit 1; }
 echo "the image works"
 
-# And deploy/compose.yaml as it is, on folders nobody prepared: only the paths, image and port change.
-C="$T/compose"; mkdir -p "$C/media/films"; cp "$T/media/clip.mkv" "$C/media/films/"; sudo chown -R 568:568 "$C/media/films"; sudo chown root:root "$C/media"; sudo chmod 755 "$C/media"
-sed -e "s|/mnt/pool/apps/bloodflow|$C/new/bloodflow|; s|/mnt/pool/media|$C/media|; s|image: .*|image: $IMAGE|; s|\"19200:19200\"|\"127.0.0.1:19298:19200\"|" "$(dirname "$0")/../deploy/compose.yaml" > "$C/compose.yaml"
-down() { docker compose -f "$C/compose.yaml" down -t 20 >/dev/null 2>&1; sudo rm -rf "$C"; }
-docker compose -f "$C/compose.yaml" up -d 2>&1 | tail -3
+# And deploy/compose.yaml as it is: only the media folder, image and port change.
+C="$T/compose"; mkdir -p "$C/media"; sudo chown 0:0 "$C/media"; sudo chmod 755 "$C/media"
+sed -e "s|/mnt/pool/media|$C/media|; s|image: .*|image: $IMAGE|; s|\"19200:19200\"|\"127.0.0.1:19298:19200\"|" "$(dirname "$0")/../deploy/compose.yaml" > "$C/compose.yaml"
+dc() { docker compose -p bfsmoke -f "$C/compose.yaml" "$@"; }
+end() { dc down -v -t 20 >/dev/null 2>&1 || true; sudo rm -rf "$C"; }
+# A media folder it may not write in has to be named.
+dc up -d >/dev/null 2>&1; sleep 5; SAID=$(dc logs bloodflow 2>&1 | grep -m1 'stopped:' || true); echo "$SAID"
+case "$SAID" in *"user 568"*"may not write in /media"*) ;; *) echo "it does not say what is wrong"; end; exit 1;; esac
+sudo chown 568:568 "$C/media"; dc up -d --force-recreate >/dev/null 2>&1
 for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:19298/ && break; sleep 1; done
 R=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-bloodflow: 1' -d '{"name":"boss","password":"0123456789"}' http://127.0.0.1:19298/api/setup)
-O=$(sudo stat -c '%u:%g %a' "$C/new/bloodflow" "$C/media/.bloodflow" "$C/media/.bloodflow/trash" "$C/media" | tr '\n' ' ')
-docker compose -f "$C/compose.yaml" ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}'; docker compose -f "$C/compose.yaml" logs bloodflow | tail -3
-docker compose -f "$C/compose.yaml" restart -t 20 >/dev/null 2>&1; sleep 3; A=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19298/api/state)
-down
+O=$(sudo stat -c '%u:%g %a' "$C/media/.bloodflow/temp" "$C/media/.bloodflow/trash" | tr '\n' ' '); dc logs bloodflow 2>&1 | tail -2
+dc up -d --force-recreate >/dev/null 2>&1; sleep 4; A=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19298/api/state); end
 [ "$R" = 200 ] || [ "$R" = 204 ] || { echo "the compose file does not start: setup answered $R"; exit 1; }
-case "$O" in "568:568 "*" 568:568 700 568:568 700 0:0 755 ") ;; *) echo "the folders are not as they should be: $O"; exit 1;; esac
-[ "$A" = 401 ] || { echo "after a restart it answers $A"; exit 1; }
-echo "the compose file works on unprepared folders: $O"
+[ "$O" = "568:568 700 568:568 700 " ] || { echo "the folders are not as they should be: $O"; exit 1; }
+[ "$A" = 401 ] || { echo "the account is gone in a new container: $A"; exit 1; }
+echo "the compose file works"

@@ -30,6 +30,8 @@ pub fn main() -> u8 {
         Jobs.limit("gpu", env_number("BF_GPU_JOBS", 0, 32))
         Jobs.limit("cpu", env_number("BF_CPU_JOBS", 0, 32))
         let here = look_around() catch { StepError { message } => return stop_with(message) }
+        let trouble = folder_trouble(f)
+        if !trouble.is_empty() { return stop_with(trouble) }
         try {
             f.create()?
             provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{ busy_ms: 60_000 }) } {

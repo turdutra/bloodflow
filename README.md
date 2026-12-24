@@ -23,7 +23,7 @@ A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own an
 
 The image is `ghcr.io/turdutra/bloodflow:latest`, for 64-bit Intel and AMD processors from about 2013 on.
 
-Copy [deploy/compose.yaml](deploy/compose.yaml) and edit it: your time zone, the two folders and the user that owns your media. There is nothing to prepare on the server. Start it with `docker compose up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there.
+Copy [deploy/compose.yaml](deploy/compose.yaml) and edit it: your time zone, your media folder and the user that owns it. Start it with `docker compose up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there.
 
 To build it yourself, use `docker build --pull --no-cache -t bloodflow .` Without those two options Docker may reuse an old FFmpeg.
 

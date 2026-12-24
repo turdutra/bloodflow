@@ -32,3 +32,23 @@ pub fn About.notice(a: About, now: i64) -> str {
     if a.built > 0 && now - a.built > IMAGE_OLD_S { return "This image is ${(now - a.built) / 86_400} days old. Pull a new one to get security fixes for FFmpeg and other programs." }
     ""
 }
+
+/// Why the server cannot keep its files where it was told to, with what to do about it; or nothing.
+pub fn folder_trouble(f: Folders) -> str needs { std.sys.Fs, std.sys.Process } {
+    for x in [(f.data.clone(), "BF_DATA"), (f.temp.clone(), "BF_TEMP"), (f.trash.clone(), "BF_TRASH")] {
+        // The closest folder that is there already is the one that has to allow it.
+        let near = x.0.clone()
+        while !exists(near) && near != "/" { near = parent_dir(near) }
+        let ours = std.path.join(near, ".bloodflow-can-write")
+        let fine = try {
+            std.sys.write_text(ours, "")?
+            std.sys.Fs.remove(ours)?
+            true
+        } catch { _ => false }
+        if fine { continue }
+        let who = try { capture("id", ["-u"], 60)?.trim() } catch { _ => "?" }
+        let way = if x.1 == "BF_DATA" { "Give user $who write access to $near, or use a Docker volume for it" } else { "Give user $who write access to $near, or leave out ${x.1} to keep these files in ${f.data}" }
+        return "BloodFlow runs as user $who, which may not write in $near. It needs that for ${x.0} (${x.1}). $way"
+    }
+    ""
+}
