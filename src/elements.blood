@@ -81,7 +81,7 @@ fn core_steps() -> Vec<Element> {
         el("video.codec_is", "Video", "Video codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "hevc,av1")]),
         el("video.read", "Video", "Read video information", ["Video", "Not a video"], []),
         el("video.resolution", "Video", "Video resolution", ["4K", "1080p", "720p", "Smaller"], []),
-        el("video.short_side", "Video", "Shortest side larger than", yes_no, [f("size", "Pixels", "number", "720"), f("margin", "Pixels over that still count as small enough", "number", "40")]),
+        el("video.short_side", "Video", "Shortest side larger than", yes_no, [f("size", "Pixels", "number", "720"), f("margin", "Pixels over that still count as small enough", "number", "40"), pick("wide", "Measure wide films by their length (1920x800 counts as 1080)", "no", ["no", "yes"])]),
         el("video.portrait", "Video", "Video is portrait", yes_no, []),
     ]
 }
@@ -109,9 +109,31 @@ pub fn with_defaults(n: Node) -> Node {
     full
 }
 
+/// Puts the library's values into the settings, and every {name} into the numbers. A number that is
+/// none stops the step: taken as 0, it could shrink a film to nothing.
+fn filled_in(given: Node, r: Run) -> Node fails { StepError } {
+    let n = with_defaults(given)
+    for e in catalog() {
+        if e.kind != n.kind { continue }
+        for field in e.fields {
+            let v = n.config.get_cloned(field.key) ?? ""
+            if field.input == "text" && v.contains("{") {
+                for name in r.given { v = v.replace("{$name}", r.lookup(name) ?? "") }
+                n.config.insert(field.key.clone(), v)
+            } else if field.input == "number" {
+                let x = r.expand(v).trim()
+                let value: f64 = std.num.parse_f64(x) ?? 1e18
+                if !(value > -1e15 && value < 1e15) { fail step_error("'${field.label}' needs a number, but is '$x'${if x.contains("{") { ". Give the library a value for it" } else { "" }}") }
+                n.config.insert(field.key.clone(), x)
+            }
+        }
+    }
+    n
+}
+
 /// Does one step and says which output to leave by. 0 ends the flow.
 pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
-    let n = with_defaults(given)
+    let n = filled_in(given, r)?
     match n.kind {
         "input.file" => 1,
         "input.video" => {
@@ -202,7 +224,9 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "video.short_side" => {
             let (w, h) = shown_size(mut r)?
-            yes(std.num.min(w, h).to_f64() > number(n, "size", "720") + number(n, "margin", "40"))
+            let side = std.num.min(w, h)
+            if n.opt("wide", "no") == "yes" { side = std.num.max(side, std.num.max(w, h) * 9 / 16) }
+            yes(side.to_f64() > number(n, "size", "720") + number(n, "margin", "40"))
         },
         "video.portrait" => {
             let (w, h) = shown_size(mut r)?

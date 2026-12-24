@@ -144,7 +144,7 @@ fn meta_text(s: str) -> str { s.replace("\\", "\\\\").replace("=", "\\=").replac
 
 /// The last `crop=` cropdetect reports, or nothing if it is the whole picture.
 fn image_crop(r: Run, light: bool, w: u64, h: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
-    let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-loop", "1", "-t", "1", "-i", r.working.clone(), "-vf", "${if light { "negate," } else { "" }}cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"]
+    let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-loop", "1", "-t", "1", "-i", r.working.clone(), "-vf", "${if light { "negate," } else { "" }}cropdetect=limit=0.0942:round=2:reset=0", "-f", "null", "-"]
     let out = run_boxed("ffmpeg", args, r.place(), 120)?
     let found = ""
     for line in out.stderr.lines() { if line.contains("crop=") { found = line[(line.find("crop=") ?? 0) + 5..line.len()].clone().trim() } }

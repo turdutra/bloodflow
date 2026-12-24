@@ -17,7 +17,7 @@ pub fn builder_steps() -> Vec<Element> {
             f("gpu", "NVIDIA card number, with several cards", "text", ""),
         ]),
         el("ff.scale", g, "Scale down to height", next, [f("height", "Height", "number", "1080")]),
-        el("ff.shrink", g, "Scale down by shortest side", next, [f("short", "Shortest side at most", "number", "1080"), f("long", "Longest side at most (0 for no limit)", "number", "0")]),
+        el("ff.shrink", g, "Scale down by shortest side", next, [f("short", "Shortest side at most", "number", "1080"), f("long", "Longest side at most (0 for no limit)", "number", "0"), pick("fit", "Keep wide films within 16:9 of the shortest side", "no", ["no", "yes"])]),
         el("ff.crop", g, "Crop black bars", next, []),
         el("ff.deinterlace", g, "Deinterlace", next, []),
         el("ff.denoise", g, "Denoise", next, [f("strength", "Strength (1 to 10)", "number", "3")]),
@@ -154,6 +154,8 @@ fn add_stereo(n: Node, mut r: Run) {
 
 /// Samples five places in the film. The largest picture seen wins, so a dark scene cannot
 /// cause a crop into the image.
+/// The limit is a share of full brightness: a plain number would mean 8-bit steps, and black is 64 in a
+/// 10-bit film.
 fn detect_crop(r: Run) -> Option<str> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let (w, h): (u64, u64) = (0, 0)
     for t in r.builder.tracks { if t.kind == "video" && w == 0 {
@@ -163,7 +165,7 @@ fn detect_crop(r: Run) -> Option<str> needs { std.sys.Fs, std.sys.Process, Monit
     let (left, top, right, bottom): (u64, u64, u64, u64) = (w, h, 0, 0)
     for i in 1u64..=5 {
         let at = r.builder.seconds * i.to_f64() / 6.0
-        let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-ss", seconds_text(at), "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"]
+        let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-ss", seconds_text(at), "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=0.0942:round=2:reset=0", "-f", "null", "-"]
         let out = run_boxed("ffmpeg", args, r.place(), 120)?
         for line in out.stderr.lines() {
             let mark = line.find("crop=") ?? line.len()
@@ -225,6 +227,7 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
         "ff.shrink" => {
             let short = number(n, "short", "1080").to_u64()
             let long = number(n, "long", "0").to_u64()
+            if long == 0 && n.opt("fit", "no") == "yes" { long = short * 16 / 9 }
             if short < 16 { fail step_error("the shortest side must be at least 16 pixels") }
             for t in mut r.builder.tracks {
                 if t.kind != "video" { continue }

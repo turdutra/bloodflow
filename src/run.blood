@@ -51,6 +51,8 @@ pub struct Run {
     later: i64,
     /// The last answer of ffprobe, and the file, size and time it is about.
     seen: Option<(str, Probe)>,
+    /// Names of the values the library gave.
+    given: Vec<str>,
     /// A flow run by another one has ended both.
     finished: bool,
 }
@@ -98,7 +100,37 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         guard: Guard { folders: [], except: [] },
         reads: [],
         later: 0,
-        seen: .None, finished: false,
+        seen: .None, given: [], finished: false,
+    }
+}
+
+/// Names with a meaning of their own in steps.
+const TAKEN: str = "ext,temp,genres,lang,codec,channels"
+
+/// Reads a library's values. The text says what is wrong, if anything.
+pub fn given_values(text: str) -> (Vec<(str, str)>, str) {
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let at = line.find("=") ?? 0
+        let name = line[0..at].clone().trim()
+        let good = !name.is_empty() && !digit(name.byte(0))
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if !(digit(c) || c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { good = false }
+        }
+        if !good { return ([], "'$line' should look like: name = value, with letters, digits and _ in the name") }
+        if list_has(TAKEN, name) { return ([], "{$name} already means something else in steps, so a value needs another name") }
+        out.push((name, line[at + 1..line.len()].clone().trim()))
+    }
+    (out, "")
+}
+
+/// Hands the library's values to the run.
+pub fn Run.take(mut r: Run, text: str) {
+    for x in given_values(text).0 {
+        r.given.push(x.0.clone())
+        r.vars.insert(x.0.clone(), x.1.clone())
     }
 }
 

@@ -100,3 +100,16 @@ test "a flow run by another can end both" {
         }
     }
 }
+
+test "black bars are found in 10-bit films too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("ten.mkv")?
+        make_picture(film, "640x266", ["-vf", "pad=640:360:0:46:black", "-pix_fmt", "yuv420p10le"])?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        build([("ff.crop", []), ("ff.video", [("codec", "hevc"), ("preset", "ultrafast")])], mut r)?
+        let s = probe(r.working)?.streams[0].clone()
+        assert s.height < 280 && s.pix_fmt == "yuv420p10le"
+    }
+}

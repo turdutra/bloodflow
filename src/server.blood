@@ -188,6 +188,7 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
     load_props(file.props, mut r)
+    if lib is .Some(l) { r.take(l.given) }
     let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } { run_file(mut r, doc) }
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }

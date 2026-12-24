@@ -62,6 +62,8 @@ fn read_library(req: http.Request) -> Library needs { std.sys.Fs } fails { BadIn
     if l.settle_s < 0 || l.scan_s < 1 { fail bad("the times must be positive") }
     let wrong = check_schedule(l.schedule)
     if !wrong.is_empty() { fail BadInput { message: wrong } }
+    let (_, unclear) = given_values(l.given)
+    if !unclear.is_empty() { fail BadInput { message: unclear } }
     if !l.exclude.is_empty() {
         let _ = try { regex.Matcher.compile(l.exclude, regex.CompileOptions {})? } catch { _ => fail bad("the ignore pattern is not a valid regular expression") }
     }

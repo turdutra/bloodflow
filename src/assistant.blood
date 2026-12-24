@@ -143,6 +143,7 @@ How flows work:
 - ff.run leaves by output 1 when it made a new file and by 2 when there was nothing to do.
 - The result stays in a temporary folder until file.replace puts it in place of the original (which is kept in the trash) or file.copy / file.move puts it elsewhere. A flow without one of these changes nothing for the person.
 - When shrinking files, compare with logic.size_compare before file.replace.
+- A library can give its flow values, such as size = 720. A step uses one as {size}, also in a number setting. Use this when the same flow should differ per library, and tell the person which values to fill in on the library page.
 - Loops: each.file and each.line leave by output 1 with the next entry in the variable {item}, and by 2 when there are no more. Lead the last step of the loop back to the loop step.
 - ff.auto finds the smallest quality that still looks good; it goes after ff.video and any filters, before ff.run.
 - NVIDIA encoding is device "nvidia"; "auto" takes a graphics card if one works, and the processor otherwise. Do not assume a graphics card unless the person mentions one.

@@ -1,0 +1,48 @@
+/// Values a library gives its flow.
+namespace bloodflow
+
+test "a library's values are read, and unclear ones refused" {
+    let (all, wrong) = given_values("size = 720\n\n over=60 \nkeep = eng, por = x")
+    assert wrong.is_empty() && all.len() == 3
+    assert all[0].0 == "size" && all[0].1 == "720"
+    assert all[1].0 == "over" && all[1].1 == "60"
+    assert all[2].1 == "eng, por = x"
+    for bad in ["size", "= 3", "a b = 3", "9a = 3", "file.Name = x", "ext = mkv", "temp = /x"] { assert !given_values(bad).1.is_empty() }
+}
+
+test "numbers and lists take the library's values, and a missing one stops the step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_picture(film, "640x266", [])?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        assert refuses("video.short_side", [("size", "{size}")], mut r)
+        assert refuses("video.short_side", [("size", "many")], mut r)
+        r.take("size = 180\nlist = h264,vp9")
+        assert step("video.codec_is", [("list", "{list}")], mut r)? == 1
+        // 266 lines, but as long as a film of 360.
+        assert step("video.short_side", [("size", "300"), ("margin", "0")], mut r)? == 2
+        assert step("video.short_side", [("size", "300"), ("margin", "0"), ("wide", "yes")], mut r)? == 1
+        assert step("video.short_side", [("size", "360"), ("margin", "0"), ("wide", "yes")], mut r)? == 2
+        build([("ff.shrink", [("short", "{size}"), ("fit", "yes")]), ("ff.video", [("codec", "h264"), ("preset", "ultrafast"), ("skip_same", "no")])], mut r)?
+        assert size_text(r.working)?.starts_with("320x13")
+        // Steps may still change a value for the rest of the flow.
+        assert step("var.set", [("name", "size"), ("value", "100")], mut r)? == 1
+        assert step("video.short_side", [("size", "{size}"), ("margin", "0")], mut r)? == 1
+    }
+}
+
+test "values are kept with the library and reach its flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        provide { sql.sqlite.Open(t.join("x.db")?, .{}) } {
+            sql.migrate(migrations())?
+            let id = save_library(Library { name: "films", path: t.path(), flow_id: 1, given: "size = 720" })?
+            assert libraries()?[0].given == "size = 720"
+            let _ = save_library(Library { given: "size = 1080", ..libraries()?[0].clone() })?
+            assert libraries()?[0].id == id && libraries()?[0].given == "size = 1080"
+        }
+    }
+}
