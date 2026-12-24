@@ -1,8 +1,40 @@
 services:
+  # Runs for a second before BloodFlow, so that no commands are needed on the server: it makes the two
+  # folders below and gives them to the user BloodFlow runs as. It touches nothing else.
+  bloodflow-setup:
+    image: ghcr.io/turdutra/bloodflow:latest
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-euc"]
+    command: ["mkdir -p -m 700 /media/.bloodflow; chown 568:568 /data /media/.bloodflow"]
+    volumes: &folders
+      # The database and logs. Made if it does not exist.
+      - /mnt/pool/apps/bloodflow:/data
+      # One mount for downloads and library together: hard links cannot cross mounts. It has to exist.
+      - type: bind
+        source: /mnt/pool/media
+        target: /media
+        bind:
+          create_host_path: false
+    network_mode: none
+    read_only: true
+    healthcheck:
+      disable: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+
   bloodflow:
     image: ghcr.io/turdutra/bloodflow:latest
     restart: unless-stopped
-    # Whoever owns your media. 568 is the "apps" user on TrueNAS.
+    depends_on:
+      bloodflow-setup:
+        condition: service_completed_successfully
+    # Whoever owns your media. 568 is the "apps" user on TrueNAS. If you change it, also change it above.
     user: "568:568"
     ports:
       - "19200:19200"
@@ -12,17 +44,12 @@ services:
       BF_WORKERS: "2"
       BF_GPU_JOBS: "1"
       BF_CPU_JOBS: "1"
-      # Work folder and trash beside the library save a full copy of every film, when /data is on
-      # another dataset or disk. The user above must be able to write in /media.
-      # BF_TEMP: /media/.bloodflow/temp
-      # BF_TRASH: /media/.bloodflow/trash
+      # Work folder and trash beside the library, so that finished films are moved instead of copied.
+      BF_TEMP: /media/.bloodflow/temp
+      BF_TRASH: /media/.bloodflow/trash
       # NVIDIA: uncomment this and the lines at the end.
       # NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
-    volumes:
-      # The trash and the file being encoded live here, so give it room.
-      - /mnt/pool/apps/bloodflow:/data
-      # One mount for downloads and library together: hard links cannot cross mounts.
-      - /mnt/pool/media:/media
+    volumes: *folders
     # Only /data and /media can be written; a take-over leaves nothing behind in the container itself.
     read_only: true
     tmpfs:
