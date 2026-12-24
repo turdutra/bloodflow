@@ -10,6 +10,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 
 - **Flows** with about 160 steps for video, audio, images, comics, PDFs, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
 - **Careful replacing.** A new file is decoded from start to end and compared with the original before it takes its place. Originals go to a trash folder.
+- **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.
 - **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
@@ -41,7 +42,11 @@ Open `http://your-server:19200`. The browser asks for a login: any name, and the
 | `BF_DATA` | Database, logs, trash and temporary files | `/data` |
 | `BF_HOST` | `127.0.0.1`, or `0.0.0.0` to open it to the network | `127.0.0.1`, in the image `0.0.0.0` |
 | `BF_PORT` | Port of the web page | `19200` |
-| `BF_PASSWORD` | A password for full access without an account | none |
+| `BF_PASSWORD` | A password for full access without an account, at least 10 characters | none |
+| `BF_PASSWORD_FILE` | A file that holds it instead, so that your scripts cannot read it | none |
+| `BF_SANDBOX` | `off` runs programs without the sandbox | on |
+| `BF_PARSER_MB` | Most memory for one such program, in MB | no limit |
+| `BF_BOX_SEE` | More folders with programs the sandbox may use, separated by colons | none |
 | `BF_WORKERS` | Files processed at once | `1` |
 | `BF_GPU_JOBS`, `BF_CPU_JOBS` | Video encodes at once on the graphics card, and on the processor. Other files wait their turn | no limit |
 
@@ -50,6 +55,10 @@ Opened to the network, it refuses to start without a password or an account, bec
 ## Good to know
 
 - **The trash grows** until you set a number of days under Settings. Give `/data` enough room for it and for the file being encoded.
+- **Keep the image fresh.** FFmpeg gets security fixes every few weeks, and a running container keeps the version it was made with. BloodFlow tells you when its image is more than five weeks old.
+- **The sandbox has limits.** Encoding on a graphics card still talks to its driver, which is part of the host. Your own scripts and "Run a program" steps run outside the sandbox, with the rights of the container; put `bf-box -r "$BF_FILE" -w "$BF_TEMP" --` before a program to use it there too.
+- **A custom filter or option that uses another file**, such as a colour table, has to name it in the step's list of files.
+- **Files with a line break in their name** are left alone.
 - **Use HTTPS**, through a reverse proxy, if others share your network. Passwords are readable otherwise.
 - **Keep `/data` private.** Keys for other services are stored there unencrypted.
 - **Backups:** BloodFlow copies its database once a day to `backups` in its data folder and keeps seven. To go back to one, stop BloodFlow, remove `bloodflow.db-wal`, and put the copy in place of `bloodflow.db`. Settings can also save everything you set up to one file, to move to another server.
@@ -60,9 +69,9 @@ Opened to the network, it refuses to start without a password or an account, bec
 
 ```sh
 curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.20/tools/install/install.sh | sh   # Blood, needs clang and lld
-blood test --timeout 180
+tools/test.sh                                      # builds the sandbox, then runs all tests
 blood build bloodflow.main -o build/bloodflow
-BF_DATA=/tmp/bloodflow ./build/bloodflow
+PATH=$PWD/build:$PATH BF_DATA=/tmp/bloodflow bloodflow
 ```
 
 After changing `ui/index.html`, run `tools/embed-ui.sh`. [PROGRESS.md](PROGRESS.md) says what is done, what is missing and what was learned on the way; [tools/browser](tools/browser) walks through the pages in a real browser.

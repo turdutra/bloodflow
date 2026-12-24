@@ -85,6 +85,12 @@ pub fn without_secrets(f: Flow) -> Flow {
     out
 }
 
+/// Whether a step still talks to where it did. A key is never handed to an address the model chose.
+fn same_address(new: Node, old: Node) -> bool {
+    let to = new.config.get_cloned("url")
+    to == .Some(KEPT.clone()) || (to ?? "") == (old.config.get_cloned("url") ?? "")
+}
+
 /// Puts the real values back where the model left the placeholder, and only into the same step.
 pub fn with_secrets(draft: Flow, original: Flow) -> Flow {
     let out = draft.clone()
@@ -93,7 +99,7 @@ pub fn with_secrets(draft: Flow, original: Flow) -> Flow {
         for k in names {
             if (n.config.get_cloned(k) ?? "") != KEPT { continue }
             let back = ""
-            for o in original.nodes { if o.id == n.id && o.kind == n.kind { back = o.config.get_cloned(k) ?? "" } }
+            for o in original.nodes { if o.id == n.id && o.kind == n.kind && same_address(n, o) { back = o.config.get_cloned(k) ?? "" } }
             if back.is_empty() { let _ = n.config.remove(k) } else { n.config.insert(k.clone(), back) }
         }
     }

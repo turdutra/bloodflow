@@ -32,15 +32,13 @@ pub fn credits_start(log: str, length: f64, least: f64) -> Option<f64> {
 }
 
 /// Credits are light text on a dark picture: at least four fifths of it is dark, for a long time.
-pub fn trim_credits(n: Node, mut r: Run) needs { std.sys.Process, Monitor } fails { StepError } {
+pub fn trim_credits(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let total = r.builder.seconds
     let look = std.num.min(number(n, "minutes", "15") * 60.0, total / 2.0)
     let least = std.num.max(number(n, "seconds", "30"), 5.0)
     let from = r.builder.start + total - look
-    let cmd = std.sys.command("ffmpeg")
-    for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-ss", seconds_text(from), "-t", seconds_text(look), "-i", r.builder.input.clone(), "-map", "0:v:0", "-vf", "fps=2,scale=320:-2,blackdetect=d=5:pix_th=0.15:pic_th=0.80", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, 7200 * SECOND_NS)
-    let out = run_watched(cmd)?
+    let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-ss", seconds_text(from), "-t", seconds_text(look), "-i", r.builder.input.clone(), "-map", "0:v:0", "-vf", "fps=2,scale=320:-2,blackdetect=d=5:pix_th=0.15:pic_th=0.80", "-f", "null", "-"]
+    let out = run_boxed("ffmpeg", args, r.place(), 7200)?
     if !(out.status is .Code { code: 0 }) { fail StepError { message: "could not look for credits: ${tail(out.stderr, 400)}" } }
     let .Some(at) = credits_start(out.stderr, look, least) else {
         Monitor.log("no end credits found")
@@ -120,7 +118,7 @@ fn stills(n: Node, tile: str, name: str, mut r: Run) -> str needs { std.sys.Fs, 
     r.serial += 1
     let folder = std.path.join(r.temp, "stills-${r.serial}")
     try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
-    let _ = ffmpeg(["-protocol_whitelist", "file", "-i", r.working.clone(), "-map", "0:V:0", "-vf", "fps=1/$every,scale=$width:-2$tile", "-c:v", "mjpeg", "-q:v", "4", "-pix_fmt", "yuvj420p", "-start_number", "0", "-f", "image2", std.path.join(folder, name)], p.seconds())?
+    let _ = ffmpeg(["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", r.working.clone(), "-map", "0:V:0", "-vf", "fps=1/$every,scale=$width:-2$tile", "-c:v", "mjpeg", "-q:v", "4", "-pix_fmt", "yuvj420p", "-start_number", "0", "-f", "image2", std.path.join(folder, name)], p.seconds(), r.place())?
     folder
 }
 
@@ -130,7 +128,7 @@ fn video_name(r: Run) -> str { stem(if r.working.starts_with("${r.temp}/") { r.o
 /// Jellyfin's own layout: `Name.trickplay/320 - 10x10/0.jpg`, each file 100 pictures.
 fn trickplay(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let width = std.num.clamp(number(n, "width", "320"), 64.0, 1920.0).to_u64() / 2 * 2
-    let to = std.path.join(std.path.join(full_path(r.expand(n.opt("folder", "")))?, "${video_name(r)}.trickplay"), "$width - 10x10")
+    let to = std.path.join(std.path.join(full_path(r.expand_as("path", n.opt("folder", "")))?, "${video_name(r)}.trickplay"), "$width - 10x10")
     if exists(to) {
         Monitor.log("$to is already there, so it is kept")
         return
@@ -145,14 +143,14 @@ const MAKE_BIF: str = "import sys,os,struct\nd,out,ms=sys.argv[1],sys.argv[2],in
 fn bif(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let every = std.num.clamp(number(n, "every", "10"), 1.0, 600.0)
     let width = std.num.clamp(number(n, "width", "320"), 64.0, 1920.0).to_u64() / 2 * 2
-    let to = std.path.join(full_path(r.expand(n.opt("folder", "")))?, "${video_name(r)}-$width-${every.to_u64()}.bif")
+    let to = std.path.join(full_path(r.expand_as("path", n.opt("folder", "")))?, "${video_name(r)}-$width-${every.to_u64()}.bif")
     if exists(to) {
         Monitor.log("$to is already there, so it is kept")
         return
     }
     let folder = stills(n, "", "%d.jpg", mut r)?
     let made = r.scratch("bif")
-    let _ = tool("python3", "python3", ["-I", "-c", MAKE_BIF, folder, made.clone(), "${(every * 1000.0).to_u64()}"], 600)?
+    let _ = boxed_text("python3", "python3", ["-I", "-c", MAKE_BIF, folder, made.clone(), "${(every * 1000.0).to_u64()}"], r.place(), 600)?
     copy_checked(made, to, "", "")?
 }
 

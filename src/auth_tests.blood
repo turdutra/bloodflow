@@ -7,7 +7,21 @@ fn as_user(token: str) -> str { "${POST_HEAD}cookie: other=1; bf_session=$token\
 fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
 
 /// An address with its parameter filled in by something harmless.
-fn sample(path: str) -> str { path.replace("{id}", "999").replace("{token}", "ffffffffffffffffffffffffffffffff") }
+fn sample(path: str) -> str { path.replace("{id}", "999").replace("{ticket}", "0").replace("{token}", "ffffffffffffffffffffffffffffffff") }
+
+/// Logs in the way the page does: a ticket, the check, then the answer.
+fn log_in_as(name: str, password: str) -> http.Response needs { http.App, http.Call, sql.Db, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sessions } fails { std.json.Bad } {
+    let first = http.call(.Post, "/api/login", POST_HEAD, std.json.encode(LoginAsk { name: name.clone(), password: password.clone() }))
+    if first.status != 202 { return first }
+    let ticket = std.json.decode<Ticket>(body_of(first))?.ticket
+    let waiting = http.call(.Post, "/api/login/$ticket", POST_HEAD, "{}")
+    if waiting.status != 202 { return waiting }
+    let _ = check_next_login()
+    let end = http.call(.Post, "/api/login/$ticket", POST_HEAD, "{}")
+    // An answer is given once.
+    if http.call(.Post, "/api/login/$ticket", POST_HEAD, "{}").status != 401 { return http.Response.text(500, move "answered twice") }
+    end
+}
 
 test "every address is closed to strangers and to roles below its own" {
     provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
@@ -19,9 +33,10 @@ test "every address is closed to strangers and to roles below its own" {
         provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
             for r in route_list() {
                 let path = sample(r.1)
-                let open = r.2 == 0 || r.2 == LOGIN_ROUTE || r.2 == HOOK_ROUTE
+                let open = r.2 == 0 || r.2 == LOGIN_ROUTE || r.2 == LOGIN_END_ROUTE || r.2 == HOOK_ROUTE
                 let stranger = http.call(r.0, path, "${POST_HEAD}host: localhost\r\n", "{}").status
-                if open { assert stranger != 403 } else { assert stranger == 401 }
+                // An unknown ticket is refused like an expired one.
+                if r.2 == LOGIN_END_ROUTE { assert stranger == 401 } else if open { assert stranger != 403 } else { assert stranger == 401 }
                 if open { continue }
                 let need = role_for(r.2)
                 // Bodies are empty, so an allowed change is refused as unreadable (422), not as forbidden.
@@ -49,7 +64,7 @@ test "logging in, wrong passwords, and logging out" {
         assert save_user(UserEdit { name: "Boss", role: ADMIN, password: "corréct \"horse\" $$x" })? == ""
         assert !(sql"SELECT hash FROM users".scalar<str>()?).contains("horse")
         provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
-            let r = http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"boss","password":"corréct \"horse\" $x"}"#)
+            let r = log_in_as("Boss ", "corréct \"horse\" $$x")?
             assert r.status == 200
             let cookie = r.header("set-cookie") ?? ""
             assert cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict")
@@ -58,13 +73,17 @@ test "logging in, wrong passwords, and logging out" {
             assert http.call(.Get, "/api/users", as_user(token)).status == 200
             assert http.call(.Post, "/api/logout", as_user(token), "{}").status == 204
             assert http.call(.Get, "/api/users", as_user(token)).status == 401
-            for _ in 0..5 { assert http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"boss","password":"wrong"}"#).status == 401 }
-            // Even the right password waits now; another name is not affected.
-            assert http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"boss","password":"corréct \"horse\" $x"}"#).status == 429
-            assert http.call(.Post, "/api/login", POST_HEAD, r#"{"name":"nobody","password":"wrong"}"#).status == 401
+            // Nobody can lock another out by guessing, and guesses do not fill the log.
+            for _ in 0..7 { assert log_in_as("boss", "wrong")?.status == 401 }
+            assert log_in_as("nobody", "wrong")?.status == 401
+            assert log_in_as("boss", "corréct \"horse\" $$x")?.status == 200
+            assert activity()?.len() == 3
+            // The line is short, and being turned away costs nothing.
+            for _ in 0..8 { assert http.call(.Post, "/api/login", POST_HEAD, "{\"name\":\"x\",\"password\":\"y\"}").status == 202 }
+            assert http.call(.Post, "/api/login", POST_HEAD, "{\"name\":\"x\",\"password\":\"y\"}").status == 429
         }
         let a = activity()?
-        assert a[0].action == "failed to log in"
+        assert a.any({ x => x.action == "failed to log in" })
         assert a.any({ x => x.action == "logged in" && x.who == "boss" })
         for x in a { assert !x.detail.contains("wrong") }
     }

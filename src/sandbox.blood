@@ -1,0 +1,128 @@
+/// Programs that open other people's files run in a box (sandbox/bf-box.c): they see the files they
+/// are given and one folder to write in, and nothing else of this machine. A program that was taken
+/// over by a crafted file can then spoil its own result, and that is all.
+namespace bloodflow
+
+/// What one run of such a program may read, and the one folder it may write in (empty for none).
+pub struct Place { folder: str, reads: Vec<str> }
+
+/// Containers ffmpeg may open. Left out are those that name other files, such as DASH, HLS and SDP.
+pub const FORMATS: str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,ivf,vc1,flv,asf,rm,ogg,dv,mxf,gxf,nut,wtv,y4m,yuv4mpegpipe,wav,w64,flac,mp3,aac,loas,ac3,eac3,dts,dtshd,truehd,mlp,aiff,caf,ape,wv,tta,mpc,mpc8,amr,au,dsf,iff,tak,srt,ass,webvtt,sup,mpsub,microdvd,subviewer,ffmetadata,image2,gif,apng,jpeg_pipe,png_pipe,webp_pipe,bmp_pipe,tiff_pipe,jpegxl_pipe,jpegxl_anim,j2k_pipe,psd_pipe,ico"
+
+pub fn reading(path: str) -> Place { Place { folder: "", reads: [path.clone()] } }
+
+/// The run's own files: the work folder, the original, and whatever else a step has named.
+pub fn Run.place(r: Run) -> Place needs { std.sys.Fs } {
+    let reads: Vec<str> = []
+    for p in [r.working.clone(), r.original.clone()] { if exists(p) && !inside(p, r.temp) && !reads.any({ x => inside(p, x) }) { reads.push(p.clone()) } }
+    for p in r.reads { if exists(p) && !inside(p, r.temp) && !reads.any({ x => inside(p, x) }) { reads.push(p.clone()) } }
+    Place { folder: r.temp.clone(), reads }
+}
+
+/// A folder beside the work folder that no boxed program can write in: requests with keys in them,
+/// scripts about to run, and links to files with awkward names.
+pub fn Run.private(r: Run) -> str needs { std.sys.Fs } fails { StepError } {
+    let dir = "${r.temp}-private"
+    if !exists(dir) {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir(dir))?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        } catch { e => fail io_step(e, "could not make $dir") }
+    }
+    dir
+}
+
+/// Bytes a run may add to its folder: generous for any real conversion, and still an end.
+fn may_grow(p: Place) -> i64 needs { std.sys.Fs } {
+    let input: i64 = 0
+    for x in p.reads { input += measure(x).0 }
+    if !p.folder.is_empty() { input += measure(p.folder).0 }
+    2_147_483_648 + input * 60
+}
+
+/// The arguments for bf-box, up to and including the program's own name.
+fn box_args(program: str, p: Place, gpu: bool, grow: i64) -> Vec<str> {
+    let a: Vec<str> = []
+    for x in p.reads { for y in ["-r", x.clone()] { a.push(y.clone()) } }
+    if !p.folder.is_empty() { for y in ["-w", p.folder.clone()] { a.push(y.clone()) } }
+    if gpu { a.push("-g") }
+    if grow > 0 { for y in ["-f", "${grow / 1048576 + 1}"] { a.push(y.clone()) } }
+    a.push("--")
+    a.push(program.clone())
+    a
+}
+
+fn uses_gpu(args: Vec<str>) -> bool { args.any({ a => a.ends_with("_nvenc") || a.ends_with("_qsv") || a.ends_with("_cuvid") || a.ends_with("_vaapi") || a == "cuda" || a.starts_with("-hwaccel") || a.starts_with("-init_hw_device") || a.contains("_cuda") }) }
+
+fn box_command(program: str, args: Vec<str>, p: Place, grow: i64) -> std.sys.Command {
+    let cmd = std.sys.command("bf-box")
+    for a in box_args(program, p, uses_gpu(args), grow) { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+fn prepare_place(p: Place) needs { std.sys.Fs } fails { StepError } {
+    if !p.folder.is_empty() { try { std.sys.Fs.make_dir_all(p.folder)? } catch { e => fail io_step(e, "could not make ${p.folder}") } }
+}
+
+/// Runs a program in the box to its end. The answer says how it ended; see `boxed_text`.
+pub fn run_boxed(program: str, args: Vec<str>, p: Place, seconds: u64) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    prepare_place(p)?
+    let grow = may_grow(p)
+    let cmd = box_command(program, args, p, grow)
+    std.sys.timeout(mut cmd, seconds * SECOND_NS)
+    let before = measure(p.folder).0
+    let opts = std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail io_step(e, "could not start $program") }
+    let why = ""
+    let turns: u64 = 0
+    while why.is_empty() {
+        if Monitor.cancelled() { why = "cancelled" }
+        else if turns % 10 == 9 && !p.folder.is_empty() && measure(p.folder).0 - before > grow { why = too_much(program, grow) }
+        else {
+            turns += 1
+            let ended: bool = try { child.wait_within(500_000_000)?.is_some() } catch { e => {
+                why = "stopped waiting for $program: ${std.text.show(e)}"
+                true
+            } }
+            if ended { break }
+        }
+    }
+    if !why.is_empty() {
+        child.abort()
+        no_links(p.folder)?
+        fail StepError { message: why }
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch { e => fail io_step(e, "$program did not finish") }
+    no_links(p.folder)?
+    out
+}
+
+fn too_much(program: str, grow: i64) -> str { "$program wrote more than ${grow / 1_073_741_824} GB, far more than this file can need, so it was stopped" }
+
+/// The same, for programs that have to succeed. `package` is named when the program is missing.
+pub fn boxed_text(program: str, package: str, args: Vec<str>, p: Place, seconds: u64) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let out = run_boxed(program, args, p, seconds)?
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    if out.stderr.contains("bf-box: $program: No such file") { fail StepError { message: "this step needs the program $program ($package), which is not installed" } }
+    fail StepError { message: "$program ended with ${out.status}: ${tail(out.stderr, 500)}" }
+}
+
+/// Everything a boxed program leaves behind has to be a plain file or folder. The server itself is not
+/// in a box, and following a planted link would hand out what the link points to.
+pub fn no_links(folder: str) needs { std.sys.Fs } fails { StepError } {
+    if folder.is_empty() { return }
+    let todo: Vec<str> = [folder.clone()]
+    let found = ""
+    while !todo.is_empty() {
+        let dir = todo.pop() ?? ""
+        for e in (std.sys.Fs.list(dir) ?? []) {
+            if e.kind is .Dir { todo.push(std.path.join(dir, e.name)) }
+            else if !(e.kind is .File) {
+                found = e.name.clone()
+                std.sys.Fs.remove(std.path.join(dir, e.name)) ?? ()
+            }
+        }
+    }
+    if !found.is_empty() { fail step_error("a link or special file called $found appeared in the work folder, so this result is not used") }
+}

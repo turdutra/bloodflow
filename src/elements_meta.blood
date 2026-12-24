@@ -143,7 +143,7 @@ pub fn meta_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             1
         },
         "meta.nfo" => {
-            let path = full_path(r.expand(n.opt("path", "")))?
+            let path = full_path(r.expand_as("path", n.opt("path", "")))?
             if exists(path) { Monitor.log("$path is already there, so it is kept") } else {
                 try { std.sys.write_text(path, nfo(r)?)? } catch {
                     StepError { message } => fail StepError { message },

@@ -10,20 +10,32 @@ fn env_number(name: str, fallback: u64, max: u64) -> u64 needs { std.sys.Env } {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs, LiveSessions } {
         let f = Folders.under(std.sys.Env.var("BF_DATA") ?? "/data")
-        let password = std.sys.Env.var("BF_PASSWORD") ?? ""
+        // A file keeps the password out of the environment, where every script could read it.
+        let from_file = std.sys.Env.var("BF_PASSWORD_FILE") ?? ""
+        let password = if from_file.is_empty() { std.sys.Env.var("BF_PASSWORD") ?? "" } else {
+            let text = (std.sys.Fs.read_text(from_file) ?? "").trim()
+            if text.is_empty() { return stop_with("BF_PASSWORD_FILE names $from_file, which cannot be read or is empty") }
+            text
+        }
         let open = (std.sys.Env.var("BF_HOST") ?? "127.0.0.1") == "0.0.0.0"
         let port = env_number("BF_PORT", 19200, 65535).to_u16()
         let workers = env_number("BF_WORKERS", 1, 32)
         Jobs.limit("gpu", env_number("BF_GPU_JOBS", 0, 32))
         Jobs.limit("cpu", env_number("BF_CPU_JOBS", 0, 32))
+        let here = look_around() catch { StepError { message } => return stop_with(message) }
         try {
             f.create()?
             provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{ busy_ms: 60_000 }) } {
                 // 4 MB of database pages in memory instead of 16: with 50,000 files it was just as fast.
                 sql.sqlite.Sqlite.pragma_exec("cache_size = -4000")?
                 let _ = sql.migrate(migrations())?
+                put_setting("about", std.json.encode(here))?
+                // The database holds keys and password hashes. A folder from elsewhere keeps its own rights.
+                for end in ["", "-wal"] { let _ = capture("chmod", ["600", "${std.path.join(f.data, "bloodflow.db")}$end"], 60) ?? "" }
+                if here.sandbox == "off" { std.sys.Stdio.eprintln("the sandbox is switched off") }
+                if open && !password.is_empty() && password.len() < 10 { return stop_with("BF_PASSWORD needs at least 10 characters when the page is open to the network") }
                 if open && password.is_empty() && user_count()? == 0 {
-                    std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD or a user account: flows can run programs, so an open page would let anyone on the network do that")
+                    std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD, BF_PASSWORD_FILE or a user account: flows can run programs, so an open page would let anyone on the network do that")
                     return 2
                 }
                 Jobs.pause(get_setting("paused")? == "1")
@@ -40,10 +52,12 @@ pub fn main() -> u8 {
                         let k = fork { task_loop(f) }
                         let q = fork { torrent_loop(f) }
                         let h = fork { assistant_loop(f) }
+                        let l = fork { login_loop() }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
                             std.tasks.Task.join_ok(move w)
+                            std.tasks.Task.join_ok(move l)
                             std.tasks.Task.join_ok(move h)
                             std.tasks.Task.join_ok(move q)
                             std.tasks.Task.join_ok(move k)

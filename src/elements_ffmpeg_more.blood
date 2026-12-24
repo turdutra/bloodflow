@@ -16,7 +16,7 @@ pub fn more_builder(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Mo
             }
         },
         "ff.watermark" => {
-            let image = full_path(r.expand(n.opt("image", "")))?
+            let image = full_path(r.expand_as("path", n.opt("image", "")))?
             if !exists(image) { fail step_error("the watermark $image does not exist") }
             let link = plain_link(image, mut r)?
             let at = match n.opt("corner", "bottom right") {
@@ -119,8 +119,10 @@ pub fn more_builder(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Mo
 fn plain_link(path: str, mut r: Run) -> str needs { std.sys.Fs } fails { StepError } {
     let ext = extension(path)
     let safe_ext = if plain(ext) { ext } else { "bin" }
-    let link = r.scratch(safe_ext)
+    r.serial += 1
+    let link = std.path.join(r.private()?, "link-${r.serial}.$safe_ext")
     if !plain(link) { fail step_error("the data folder's path may only contain letters, digits, / . _ and - for this step") }
+    r.reads.push(path.clone())
     try { std.sys.Fs.symlink(path, link)? } catch { e => fail io_step(e, "could not link $path") }
     link
 }
@@ -146,6 +148,7 @@ fn add_subtitle_files(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
         if p.count("subtitle") != 1 { continue }
         let (codes, forced) = side_language(name, film)
         let language = codes.split(",").get(0) ?? ""
+        r.reads.push(path.clone())
         r.builder.extra.push(path)
         r.builder.tracks.push(Track {
             source: r.builder.extra.len(), index: 0, kind: "subtitle", codec: p.streams[0].codec_name.clone(), language, title: "",
@@ -164,6 +167,8 @@ fn add_chapters(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monito
     }
     let every = number(n, "minutes", "5") * 60.0
     if every < 1.0 { fail step_error("chapters must be at least a second long") }
+    // No player shows more, and each one costs memory.
+    every = std.num.max(every, r.builder.seconds / 999.0)
     let text = ";FFMETADATA1\n"
     let start: f64 = 0.0
     let k: u64 = 1

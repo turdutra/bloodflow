@@ -75,14 +75,14 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "logic.audio_codec" => yes(probe(r.working)?.streams.any({ s => s.codec_type == "audio" && list_has(n.opt("list", ""), s.codec_name) })),
         "file.create_folder" => {
-            try { std.sys.Fs.make_dir_all(full_path(r.expand(n.opt("path", "")))?)? } catch {
+            try { std.sys.Fs.make_dir_all(full_path(r.expand_as("path", n.opt("path", "")))?)? } catch {
                 std.sys.IoError { kind, path } => fail io_step(std.sys.io(kind, path), "could not make the folder"),
                 StepError { message } => fail StepError { message },
             }
             1
         },
         "file.rename" => {
-            rename_working(r.expand(n.opt("name", "")), mut r)?
+            rename_working(r.expand_as("path", n.opt("name", "")), mut r)?
             1
         },
         "file.rename_pattern" => {
@@ -100,7 +100,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             1
         },
         "file.set_working" => {
-            let p = full_path(r.expand(n.opt("path", "")))?
+            let p = full_path(r.expand_as("path", n.opt("path", "")))?
             if !exists(p) { fail step_error("$p does not exist") }
             r.working = p
             1
@@ -134,38 +134,36 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             1
         },
         "file.library_copy" => {
-            let to = full_path(r.expand(n.opt("to", "")))?
+            let to = full_path(r.expand_as("path", n.opt("to", "")))?
             let below = if r.original.starts_with("${r.library_root}/") { parent_dir(r.original[r.library_root.len() + 1..r.original.len()].clone()) } else { "" }
             let name = if r.working == r.original { file_name(r.original) } else { "${stem(r.original)}.${extension(r.working)}" }
             let dir = if below.is_empty() || below == "/" || below == "." { to } else { std.path.join(to, below) }
             let target = std.path.join(dir, name)
             r.may_change(target)?
-            copy_checked(r.working, target, "", "")?
+            put_in_place(target, r)?
             1
         },
         "file.zip" => {
             if n.opt("format", "zip") == "7z" {
                 let packed = r.scratch("7z")
-                let _ = tool("bsdtar", "libarchive-tools", ["-c", "--format", "7zip", "-f", packed.clone(), "-C", parent_dir(r.working), "--", "./${file_name(r.working)}"], 86400)?
+                let _ = boxed_text("bsdtar", "libarchive-tools", ["-c", "--format", "7zip", "-f", packed.clone(), "-C", parent_dir(r.working), "--", "./${file_name(r.working)}"], r.place(), 86400)?
                 r.working = packed
                 return .Some(1)
             }
             let made = r.scratch("zip")
-            let _ = capture("python3", ["-I", "-c", ZIP_ONE, r.working.clone(), made.clone()], 86400)?
+            let _ = boxed_text("python3", "python3", ["-I", "-c", ZIP_ONE, r.working.clone(), made.clone()], r.place(), 86400)?
             r.working = made
             1
         },
         "file.unpack" => {
-            let to = full_path(r.expand(n.opt("to", "")))?
-            if list_has("7z,rar,cbr,cb7,iso", extension(r.working)) {
-                let folder = unpack_scratch(r.working, mut r)?
-                // Everything counts here, hidden files too.
-                let found = entry_files(parent_dir(folder), file_name(folder))?
-                for x in found { if exists(std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone())) { fail step_error("${x.name} already exists in $to") } }
-                for x in found { copy_checked(std.path.join(parent_dir(folder), x.name), std.path.join(to, x.name[file_name(folder).len() + 1..x.name.len()].clone()), "", "")? }
-                return .Some(1)
-            }
-            let _ = capture("python3", ["-I", "-c", UNPACK, r.working.clone(), to], 86400)?
+            let to = full_path(r.expand_as("path", n.opt("to", "")))?
+            // First into the work folder, so nothing in the library is touched before all of it is known.
+            let folder = unpack_scratch(r.working, mut r)?
+            // Everything counts here, hidden files too.
+            let found = entry_files(parent_dir(folder), file_name(folder))?
+            let skip = file_name(folder).len() + 1
+            for x in found { if exists(std.path.join(to, x.name[skip..x.name.len()].clone())) { fail step_error("${x.name[skip..x.name.len()].clone()} already exists in $to, so nothing was unpacked") } }
+            for x in found { copy_checked(std.path.join(parent_dir(folder), x.name), std.path.join(to, x.name[skip..x.name.len()].clone()), "", "")? }
             1
         },
         "tool.checksum" => {
@@ -190,11 +188,9 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
 }
 
 const ZIP_ONE: str = "import sys,zipfile,os\nz=zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED)\nz.write(sys.argv[1],os.path.basename(sys.argv[1]))\nz.close()"
-/// The `data` filter and the check below keep an archive from writing outside the folder.
-const UNPACK: str = "import sys,tarfile,zipfile,os\ns,d=sys.argv[1:]\nos.makedirs(d,exist_ok=True)\nr=os.path.realpath(d)\nif zipfile.is_zipfile(s):\n  z=zipfile.ZipFile(s)\n  for n in z.namelist():\n    if not os.path.realpath(os.path.join(r,n)).startswith(r+os.sep): sys.exit('unsafe name in archive: '+n)\n  z.extractall(r)\nelif tarfile.is_tarfile(s): tarfile.open(s).extractall(r,filter='data')\nelse: sys.exit('not a zip or tar archive')"
-
 pub fn full_path(p: str) -> str fails { StepError } {
     if !p.starts_with("/") || p == "/" { fail step_error("'$p' must be a full path") }
+    if p.split("/").any({ x => x == ".." }) { fail step_error("'$p' leads out of its folder with ..") }
     p.clone()
 }
 
@@ -229,7 +225,9 @@ fn own_copy(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } 
 fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     own_copy(n, mut r)?
     let language = n.opt("language", "sh")
-    let path = r.scratch("script")
+    // Not in the work folder: python also looks for modules beside the script.
+    r.serial += 1
+    let path = std.path.join(r.private()?, "script-${r.serial}")
     let env: Vec<str> = ["BF_FILE=${r.working}", "BF_ORIGINAL=${r.original}", "BF_LIBRARY=${r.library_root}", "BF_TEMP=${r.temp}"]
     for v in script_values(n.opt("values", ""), r)? { env.push(v.clone()) }
     let out = run_script(language, n.opt("code", ""), path, r.temp, env, number(n, "timeout", "3600").to_u64())?
@@ -240,6 +238,9 @@ fn script_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
         } else if line.starts_with("file:") {
             let p = line[5..line.len()].clone()
             if !exists(p) { fail step_error("the script chose $p, which does not exist") }
+            // The line may hold text from a file's name or tags, so it cannot point just anywhere.
+            let real = std.sys.Fs.resolve(p) ?? ""
+            if ![r.temp.clone(), r.library_root.clone()].any({ x => inside(real, std.sys.Fs.resolve(x) ?? x.clone()) }) { fail step_error("the script chose $p, which is neither in the library nor in BF_TEMP") }
             r.working = p
         } else { Monitor.log(line) }
     }

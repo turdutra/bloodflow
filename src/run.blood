@@ -45,6 +45,8 @@ pub struct Run {
     /// Numbers the scratch files, so no two steps share a name.
     serial: u64,
     guard: Guard,
+    /// Files outside the work folder that steps have named, for the box.
+    reads: Vec<str>,
     /// Minutes to wait before trying again; 0 means done.
     later: i64,
 }
@@ -80,6 +82,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         builder: Builder.empty(),
         serial: 0,
         guard: Guard { folders: [], except: [] },
+        reads: [],
         later: 0,
     }
 }
@@ -119,7 +122,25 @@ pub fn Run.scratch(mut r: Run, ext: str) -> str {
 }
 
 /// Replaces `{name}` with a file property or a variable; an unknown name stays as written.
-pub fn Run.expand(r: Run, text: str) -> str {
+pub fn Run.expand(r: Run, text: str) -> str { r.expand_as("text", text) }
+
+/// Values that come from a file's tags or from the internet, not from the person who drew the flow.
+const FROM_OUTSIDE: str = "audio,movie,show,episode,music,photo,web"
+
+/// A value the way it may stand in a `path` or a video `filter`. An artist called `../../data` must not
+/// lead out of a folder, and a file name must not add a filter of its own.
+fn fit(how: str, name: str, value: str) -> str {
+    if how == "path" && (name == "genres" || list_has(FROM_OUTSIDE, name.split(".").get(0) ?? "")) {
+        let v = clean_name(value.replace("\n", " ").replace("\r", " "))
+        return if v == "." || v == ".." { "_" } else { v }
+    }
+    if how != "filter" { return value.clone() }
+    let v = value.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:").replace("\\", "\\\\").replace("'", "\\'")
+    for c in ["[", "]", ",", ";"] { v = v.replace(c, "\\$c") }
+    v
+}
+
+pub fn Run.expand_as(r: Run, how: str, text: str) -> str {
     let out = ""
     let at: u64 = 0
     while at < text.len() {
@@ -132,7 +153,7 @@ pub fn Run.expand(r: Run, text: str) -> str {
             break
         }
         let name = text[open + 1..close].clone()
-        if r.lookup(name) is .Some(v) { out.push(v) } else { out.push(text[open..close + 1]) }
+        if r.lookup(name) is .Some(v) { out.push(fit(how, name, v)) } else { out.push(text[open..close + 1]) }
         at = close + 1
     }
     out

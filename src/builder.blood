@@ -104,8 +104,8 @@ pub fn Builder.kept(b: Builder) -> u64 {
 /// The arguments after ffmpeg's global ones. Unencoded tracks are copied untouched.
 pub fn Builder.arguments(b: Builder, output: str) -> Vec<str> {
     let a: Vec<str> = b.before.clone()
-    for x in ["-protocol_whitelist", "file", "-i", b.input.clone()] { a.push(x.clone()) }
-    for e in b.extra { for x in ["-protocol_whitelist", "file", "-i", e.clone()] { a.push(x.clone()) } }
+    for x in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", b.input.clone()] { a.push(x.clone()) }
+    for e in b.extra { for x in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", e.clone()] { a.push(x.clone()) } }
     for t in b.tracks {
         if !t.removed {
             a.push("-map")
@@ -211,7 +211,7 @@ pub fn late_ends(path: str) -> Map<u64, f64> needs { std.sys.Process } fails { S
     let p = probe(path)?
     let start = std.num.parse_f64(p.format.start_time) ?? 0.0
     let from = start + std.num.max(p.seconds() - 30.0, 0.0)
-    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-read_intervals", "${seconds_text(from)}%", "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0", path.clone()], 300)?
+    let text = capture("bf-box", ["-r", path.clone(), "-m", "4096", "--", "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-read_intervals", "${seconds_text(from)}%", "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0", path.clone()], 300)?
     let ends = Map.new<u64, f64>()
     for line in text.lines() {
         let parts = line.split(",")
@@ -238,7 +238,7 @@ pub fn Builder.track_ends(b: Builder) -> Vec<f64> needs { std.sys.Process } fail
 /// Decodes every sound and picture track and returns where each one stopped, by track number.
 /// ffmpeg's own progress cannot tell: it follows the shortest track.
 fn decode_ends(path: str, p: Probe, seconds: f64) -> Map<u64, f64> needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } {
-    let a: Vec<str> = ["-xerror", "-protocol_whitelist", "file", "-i", path.clone()]
+    let a: Vec<str> = ["-xerror", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", path.clone()]
     let k: u64 = 0
     let which: Vec<u64> = []
     for s in p.streams {
@@ -252,7 +252,7 @@ fn decode_ends(path: str, p: Probe, seconds: f64) -> Map<u64, f64> needs { std.s
     let ends = Map.new<u64, f64>()
     if which.is_empty() { return ends }
     for x in ["-f", "null", "-"] { a.push(x.clone()) }
-    let seen = ffmpeg(a, seconds)?
+    let seen = ffmpeg(a, seconds, Place { folder: parent_dir(path), reads: [] })?
     if !seen.messages.is_empty() { fail step_error("the output has errors: ${seen.messages}") }
     for i in 0..which.len() {
         let file = "$path.end$i"

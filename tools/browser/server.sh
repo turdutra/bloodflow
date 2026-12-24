@@ -15,4 +15,4 @@ t=open(sys.argv[1]).read();i=t.index('const FAKE: str = r#"')+len('const FAKE: s
 P
 python3 -I "$S/fake.py" "$S" "$S" &
 sleep 1; echo "fake qBittorrent and TMDb on port $(cat "$S/port")"
-BF_DATA=$S/data BF_PORT=$P exec "$R/build/bloodflow"
+PATH=$R/build:$PATH BF_DATA=$S/data BF_PORT=$P exec "$R/build/bloodflow"

@@ -48,14 +48,16 @@ fn cue(time: str, body: Vec<str>) -> Cue {
     let place = ""
     let keep = std.bytes.Bytes.new()
     let i: u64 = 0
+    // Once no closing mark follows, none will: looking again for each opening one would take for ever.
+    let (no_angle, no_brace) = (false, false)
     while i < text.len() {
         let c = text.byte(i)
         let end = i
-        if c == '<' || (c == '{' && i + 1 < text.len() && text.byte(i + 1) == '\\') {
+        if (c == '<' && !no_angle) || (c == '{' && !no_brace && i + 1 < text.len() && text.byte(i + 1) == '\\') {
             let close = if c == '<' { '>' } else { '}' }
             let j = i
             while j < text.len() && text.byte(j) != close { j += 1 }
-            if j < text.len() { end = j + 1 }
+            if j < text.len() { end = j + 1 } else if c == '<' { no_angle = true } else { no_brace = true }
         }
         if end > i {
             let code = text[i..end].clone()
@@ -248,10 +250,11 @@ fn as_srt(s: Source, mut r: Run) -> str needs { std.sys.Fs, std.sys.Process, Mon
         "rus" | "ukr" | "bul" => "CP1251", "gre" => "CP1253", "tur" => "CP1254", "heb" => "CP1255", "ara" => "CP1256",
         "pol" | "cze" | "hun" | "rum" => "CP1250", "jpn" => "CP932", "kor" => "CP949", "chi" => "GB18030", _ => "CP1252",
     }
+    r.reads.push(s.path.clone())
     let out = r.scratch("srt")
-    let first: Vec<str> = ["-protocol_whitelist", "file", "-i", s.path.clone(), "-map", "0:${s.track}", "-c:s", "srt", "-f", "srt", out.clone()]
+    let first: Vec<str> = ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", s.path.clone(), "-map", "0:${s.track}", "-c:s", "srt", "-f", "srt", out.clone()]
     let worked = try {
-        let _ = ffmpeg(first, 0.0)?
+        let _ = ffmpeg(first, 0.0, r.place())?
         true
     } catch { StepError { message } => {
         if Monitor.cancelled() || !message.contains("UTF-8") { fail StepError { message } }
@@ -261,7 +264,7 @@ fn as_srt(s: Source, mut r: Run) -> str needs { std.sys.Fs, std.sys.Process, Mon
         Monitor.log("not in UTF-8, so it is read as $old")
         let again: Vec<str> = ["-sub_charenc", old]
         for x in first { again.push(x.clone()) }
-        let _ = ffmpeg(again, 0.0)?
+        let _ = ffmpeg(again, 0.0, r.place())?
     }
     try { std.sys.Fs.read_text(out)? } catch { _ => fail step_error("could not read the subtitle") }
 }
@@ -299,7 +302,7 @@ pub struct Talk { s: AssistantSettings, brief: bool, asked: u64, read: i64, wrot
 
 /// Asks once, waiting out a busy service. Trouble that waiting cannot cure ends the step.
 fn ask_model(mut k: Talk, system: str, text: str, mut r: Run) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Monitor } fails { StepError, Unusable } {
-    let folder = std.path.join(r.temp, "web")
+    let folder = r.private()?
     let wait: i64 = 5
     loop {
         k.asked += 1

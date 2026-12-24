@@ -44,8 +44,7 @@ pub fn curl_quote(s: str) -> str {
 }
 
 pub fn send(c: WebCall, mut r: Run) -> WebAnswer needs { std.sys.Fs, std.sys.Process } fails { StepError } {
-    try { std.sys.Fs.make_dir_all(r.temp)? } catch { e => fail io_step(e, "could not prepare the request") }
-    send_from(c, std.path.join(r.temp, "web"), false)?
+    send_from(c, r.private()?, false)?
 }
 
 /// Sends one request, working in `folder`. With `session`, cookies are kept there between calls. The address and headers may hold secrets, so they go in a private file in the

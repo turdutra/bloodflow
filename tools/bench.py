@@ -14,7 +14,7 @@ TICK = os.sysconf('SC_CLK_TCK')
 class Server:
     def __init__(s, folder, port, **env):
         s.url = f'http://127.0.0.1:{port}'; s.log = open(folder / 'server.log', 'a'); t = time.time()
-        s.p = subprocess.Popen([ROOT / 'build/bloodflow'], stdout=s.log, stderr=s.log, env={**os.environ, 'BF_DATA': str(folder / 'data'), 'BF_PORT': str(port), **env})
+        s.p = subprocess.Popen([ROOT / 'build/bloodflow'], stdout=s.log, stderr=s.log, env={**os.environ, 'PATH': f'{ROOT}/build:' + os.environ['PATH'], 'BF_DATA': str(folder / 'data'), 'BF_PORT': str(port), **env})
         atexit.register(s.p.terminate)
         while True:
             try: s.get('state'); break

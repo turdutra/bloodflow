@@ -95,7 +95,7 @@ pub fn loop_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "each.file" => {
             let begun = r.vars.contains("loop.${n.id}.left")
-            next_entry(n, mut r, if begun { [] } else { files_in(full_path(r.expand(n.opt("folder", "{folder.Orig.FullName}")))?, n.opt("extensions", ""), n.opt("deep", "no") == "yes")? })
+            next_entry(n, mut r, if begun { [] } else { files_in(full_path(r.expand_as("path", n.opt("folder", "{folder.Orig.FullName}")))?, n.opt("extensions", ""), n.opt("deep", "no") == "yes")? })
         },
         "each.line" => {
             let text = r.expand(n.opt("list", ""))
@@ -112,7 +112,7 @@ pub fn loop_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             yes(all)
         },
         "logic.folder_age" => {
-            let folder = full_path(r.expand(n.opt("folder", "")))?
+            let folder = full_path(r.expand_as("path", n.opt("folder", "")))?
             let (_, newest) = measure(folder)
             if newest == 0 { fail step_error("$folder has no files") }
             yes((now_s() - newest).to_f64() / 86400.0 >= number(n, "days", "30"))
@@ -149,7 +149,7 @@ pub fn loop_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
 fn move_folder(n: Node, mut r: Run) needs { std.sys.Fs, Monitor } fails { StepError } {
     let from = if is_folder(r.original) { r.original.clone() } else { parent_dir(r.original) }
     if from == no_slash(r.library_root) { fail step_error("this would move the library's own folder") }
-    let parent = full_path(r.expand(n.opt("to", "")))?
+    let parent = full_path(r.expand_as("path", n.opt("to", "")))?
     let to = std.path.join(parent, file_name(from))
     if inside(parent, from) { fail step_error("a folder cannot move into itself") }
     r.may_change(from)?
@@ -183,20 +183,16 @@ pub fn read_ssim(text: str) -> Option<f64> {
 
 /// Encodes one short sample and returns how close it came, and its size.
 fn try_sample(r: Run, encode: Vec<str>, filters: str, at: f64, seconds: f64, out: str) -> (f64, u64) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
-    let input: Vec<str> = ["-hide_banner", "-nostdin", "-y", "-protocol_whitelist", "file", "-ss", seconds_text(at), "-t", seconds_text(seconds), "-i", r.builder.input.clone()]
-    let one = std.sys.command("ffmpeg")
-    for a in input { std.sys.arg(mut one, a) }
-    for a in ["-v", "error", "-map", "0:v:0", "-c:v"] { std.sys.arg(mut one, a) }
-    for a in encode { std.sys.arg(mut one, a) }
-    for a in ["-vf", if filters.is_empty() { "null" } else { filters.clone() }, out.clone()] { std.sys.arg(mut one, a) }
-    std.sys.timeout(mut one, 1800 * SECOND_NS)
-    let made = run_watched(one)?
+    let input: Vec<str> = ["-hide_banner", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-ss", seconds_text(at), "-t", seconds_text(seconds), "-i", r.builder.input.clone()]
+    let one = input.clone()
+    for a in ["-v", "error", "-map", "0:v:0", "-c:v"] { one.push(a.clone()) }
+    for a in encode { one.push(a.clone()) }
+    for a in ["-vf", if filters.is_empty() { "null" } else { filters.clone() }, out.clone()] { one.push(a.clone()) }
+    let made = run_boxed("ffmpeg", one, r.place(), 1800)?
     if !(made.status is .Code { code: 0 }) { fail StepError { message: "a sample could not be encoded: ${tail(made.stderr, 500)}" } }
-    let two = std.sys.command("ffmpeg")
-    for a in input { std.sys.arg(mut two, a) }
-    for a in ["-protocol_whitelist", "file", "-i", out.clone(), "-lavfi", "[0:v:0]${if filters.is_empty() { "null" } else { filters.clone() }},setpts=PTS-STARTPTS[a];[1:v:0]setpts=PTS-STARTPTS[b];[a][b]ssim", "-f", "null", "-"] { std.sys.arg(mut two, a) }
-    std.sys.timeout(mut two, 1800 * SECOND_NS)
-    let seen = run_watched(two)?
+    let two = input.clone()
+    for a in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", out.clone(), "-lavfi", "[0:v:0]${if filters.is_empty() { "null" } else { filters.clone() }},setpts=PTS-STARTPTS[a];[1:v:0]setpts=PTS-STARTPTS[b];[a][b]ssim", "-f", "null", "-"] { two.push(a.clone()) }
+    let seen = run_boxed("ffmpeg", two, r.place(), 1800)?
     let .Some(value) = read_ssim(seen.stderr) else { fail StepError { message: "a sample could not be compared: ${tail(seen.stderr, 500)}" } }
     (value, size_of(out)?)
 }
@@ -282,11 +278,9 @@ fn after(line: str, mark: str) -> Option<f64> {
     try { .Some(std.num.parse_f64(rest[0..end].clone())?) } catch { _ => .None }
 }
 
-pub fn trim_silence(n: Node, mut r: Run) needs { std.sys.Process, Monitor } fails { StepError } {
-    let cmd = std.sys.command("ffmpeg")
-    for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-i", r.builder.input.clone(), "-map", "0:a:0", "-af", "silencedetect=noise=${number(n, "db", "-50")}dB:d=${number(n, "seconds", "1")}", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, 7200 * SECOND_NS)
-    let out = run_watched(cmd)?
+pub fn trim_silence(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", r.builder.input.clone(), "-map", "0:a:0", "-af", "silencedetect=noise=${number(n, "db", "-50")}dB:d=${number(n, "seconds", "1")}", "-f", "null", "-"]
+    let out = run_boxed("ffmpeg", args, r.place(), 7200)?
     if !(out.status is .Code { code: 0 }) { fail StepError { message: "could not listen for silence: ${tail(out.stderr, 400)}" } }
     let .Some(part) = loud_part(out.stderr, r.builder.seconds) else {
         Monitor.log("no silence at either end")

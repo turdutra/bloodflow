@@ -1,0 +1,131 @@
+/// Files made to cause harm. Everything here is generated, and lives in temporary folders.
+namespace bloodflow
+
+test "a boxed program reaches its own folder and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["secret/key.txt", "in/film.txt", "run/x"])?
+        let r = Run.new(t.join("in/film.txt")?, t.join("in")?, t.join("run")?, t.join("trash")?)
+        let key = t.join("secret/key.txt")?
+        let p = r.place()
+        assert boxed_text("cat", "", [r.working.clone()], p, 20)? == std.sys.Fs.read_text(r.working)?
+        let tries: Vec<Vec<str>> = [["cat", key.clone()], ["cp", r.working.clone(), t.join("in/new.txt")?], ["rm", r.working.clone()], ["truncate", "-s", "0", r.working.clone()], ["cp", r.working.clone(), t.join("run-private/x")?]]
+        for x in tries {
+            let _ = r.private()?
+            assert !(run_boxed(x[0], [x[i].clone() for i in 1..x.len()], p, 20)?.status is .Code { code: 0 })
+        }
+        assert !exists(t.join("in/new.txt")?) && !exists(t.join("run-private/x")?) && exists(r.working)
+        // A link it plants is refused and removed, so the server never follows it.
+        let link = t.join("run/film.mkv")?
+        let planted = try {
+            let _ = run_boxed("ln", ["-s", key, link], p, 20)?
+            false
+        } catch { StepError { message } => message.contains("film.mkv") }
+        assert planted
+        for e in std.sys.Fs.list(t.join("run")?)? { assert e.kind is .File }
+        // Named files are readable even below a folder that is not.
+        r.reads.push(t.join("secret/key.txt")?)
+        assert boxed_text("cat", "", [t.join("secret/key.txt")?], r.place(), 20)?.len() > 0
+    }
+}
+
+/// A one-second clip, as Matroska, whose header claims to last nine billion seconds.
+const LONG: str = "import sys,struct\nb=bytearray(open(sys.argv[1],'rb').read())\ni=b.index(b'\\x44\\x89\\x88')\nb[i+3:i+11]=struct.pack('>d',9e12)\nopen(sys.argv[1],'wb').write(b)"
+/// A list of pieces of another video, dressed up as a film.
+const DASH: str = "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT2S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"><Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1\"><BaseURL>OTHER</BaseURL></Representation></AdaptationSet></Period></MPD>"
+
+test "a film with an absurd length or a list instead of a film is not opened" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/x", "private/x"])?
+        let film = t.join("lib/a.mkv")?
+        make_clip(film, 1)?
+        let _ = capture("python3", ["-I", "-c", LONG, film.clone()], 60)?
+        let r = Run.new(film, t.join("lib")?, t.join("run")?, t.join("trash")?)
+        assert refuses("input.video", [], mut r) && refuses("ff.start", [], mut r)
+        let other = t.join("private/other.mp4")?
+        make_clip(other, 2)?
+        std.sys.write_text(t.join("lib/b.mkv")?, DASH.replace("OTHER", other))?
+        let list = Run.new(t.join("lib/b.mkv")?, t.join("lib")?, t.join("run")?, t.join("trash")?)
+        assert refuses("input.video", [], mut list)
+    }
+}
+
+test "a file that takes the server down is given up after three times" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        let _ = offer(l, "/nowhere/bad", 5, 5)?
+        for _ in 0..2 {
+            assert claim()?.is_some()
+            assert requeue_interrupted()? == 1
+        }
+        assert claim()?.is_some()
+        assert requeue_interrupted()? == 0 && claim()?.is_none()
+        let row = files("failed")?[0]
+        assert row.reason.contains("three times")
+        // Asked for by hand, it gets a fresh start.
+        assert set_queued(row.id)? == 1 && claim()?.is_some()
+        assert requeue_interrupted()? == 1
+        // Finishing forgets earlier trouble.
+        let .Some(x) = claim()? else { return }
+        finish(x.id, "done", "", x.path, 1, 5, 5)?
+        let _ = set_queued(x.id)?
+        assert claim()?.is_some() && requeue_interrupted()? == 1
+    }
+}
+
+test "nothing in the library is overwritten without a copy in the trash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/Film.txt", "lib/Other.txt", "in/new/Film.txt", "in/new/Extra.txt", "in/Film.txt"])?
+        std.sys.write_text(t.join("lib/Film.txt")?, "the good one")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(t.join("lib/Film.txt")?), std.path.OsPath.from_str(t.join("seeding.txt")?))?
+        let r = Run.new(t.join("in/Film.txt")?, t.join("in")?, t.join("run")?, t.join("trash")?)
+        for kind in ["zip", "tar"] {
+            let packed = t.join("in/pack.$kind")?
+            let _ = capture("bsdtar", ["-c", "--format", if kind == "zip" { "zip" } else { "ustar" }, "-f", packed.clone(), "-C", t.join("in/new")?, "Extra.txt", "Film.txt"], 60)?
+            r.working = packed
+            assert refuses("file.unpack", [("to", t.join("lib")?)], mut r)
+            assert std.sys.Fs.read_text(t.join("lib/Film.txt")?)? == "the good one" && std.sys.Fs.read_text(t.join("seeding.txt")?)? == "the good one"
+            assert !exists(t.join("lib/Extra.txt")?)
+            assert step("file.unpack", [("to", t.join("out-$kind")?)], mut r)? == 1 && exists(t.join("out-$kind/Extra.txt")?)
+        }
+        r.working = t.join("in/Film.txt")?
+        assert step("file.copy", [("to", t.join("lib")?)], mut r)? == 1
+        assert std.sys.Fs.read_text(t.join("trash/Film.txt")?)? == "the good one" && std.sys.Fs.read_text(t.join("seeding.txt")?)? == "the good one"
+        assert step("file.move", [("to", t.join("lib")?), ("name", "Other.txt")], mut r)? == 1
+        assert exists(t.join("trash/Other.txt")?) && !exists(t.join("in/Film.txt")?)
+        assert refuses("file.copy", [("to", t.join("lib")?), ("name", "Other.txt")], mut r)
+    }
+}
+
+test "tags and names cannot lead out of a folder or steer a step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["in/song.txt", "secret/key.txt", "music/x", "run/x"])?
+        let r = Run.new(t.join("in/song.txt")?, t.join("in")?, t.join("run")?, t.join("trash")?)
+        for x in [("../../secret", "....secret"), ("AC/DC", "ACDC"), ("..", "_")] {
+            r.vars.insert("audio.artist", x.0.clone())
+            assert step("file.copy", [("to", "${t.join("music")?}/{audio.artist}")], mut r)? == 1
+            assert exists(t.join("music/${x.1}/song.txt")?)
+        }
+        assert std.sys.Fs.list(t.join("secret")?)?.len() == 1
+        // In a message the name stays as it is, and a variable of the flow's own may be a path.
+        r.vars.insert("audio.artist", "AC/DC")
+        assert r.expand("{audio.artist}") == "AC/DC"
+        r.vars.insert("place", t.join("music")?)
+        assert r.expand_as("path", "{place}/{audio.artist}") == "${t.join("music")?}/ACDC"
+        assert refuses("file.copy", [("to", "${t.join("music")?}/../secret")], mut r)
+        r.vars.insert("audio.title", "a,drawbox=x:'[in]")
+        assert r.expand_as("filter", "drawtext=text={audio.title}") == "drawtext=text=a\\,drawbox=x\\\\:\\\\\\'\\[in\\]"
+        // A script's answer cannot hand over a file from elsewhere.
+        assert refuses("tool.script", [("code", "echo file:${t.join("secret/key.txt")?}")], mut r)
+        assert step("tool.script", [("code", "echo hi > $$BF_TEMP/made.txt; echo file:$$BF_TEMP/made.txt")], mut r)? == 1
+        assert file_name(r.working) == "made.txt"
+        assert odd_name("a\nfile:/x") && odd_name(".x") && !odd_name("Film (2020).mkv")
+    }
+}

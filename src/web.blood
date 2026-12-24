@@ -4,7 +4,9 @@ namespace bloodflow
 @derive(std.Json)
 struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paused: bool,
     /// When the server's working hours begin again; 0 while it is within them.
-    opens: i64 }
+    opens: i64,
+    /// Something about this installation that needs the owner's attention.
+    notice: str }
 
 @derive(std.Json)
 struct Saved { id: i64 }
@@ -138,8 +140,10 @@ fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Respo
 fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
     match req.route_id() {
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
-            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'"),
-        1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused(), opens: server_opens()? }),
+            .with_header("x-content-type-options", "nosniff").with_header("referrer-policy", "no-referrer")
+            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-$UI_SCRIPT_SHA256'; connect-src 'self'; img-src data:; frame-ancestors 'none'"),
+        1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused(), opens: server_opens()?, notice: about()?.notice(now_s()) }),
+        67 => http.Response.json(200, about()?),
         2 => http.Response.json(200, catalog()),
         // A flow can hold keys and scripts, so only an admin gets more than its name.
         3 => http.Response.json(200, if who.role >= ADMIN { flows()? } else { [FlowRow { id: x.id, name: x.name.clone(), doc: "{\"nodes\":[],\"edges\":[]}" } for x in flows()?] }),
@@ -293,10 +297,10 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
                 std.json.Bad { .. } => fail bad("the passwords could not be read"),
                 BadInput { message } => fail BadInput { message },
             }
-            if !Sessions.may_try(who.name, now_s()) { return http.Response.text(429, move "Too many wrong passwords. Wait a minute.") }
+            if Sessions.wrong_lately(now_s(), false) >= 5 { return http.Response.text(429, move "Too many wrong passwords. Wait a minute.") }
             let why = try {
                 if check_password(who.name, p.old)?.is_none() {
-                    Sessions.missed(who.name, now_s())
+                    let _ = Sessions.wrong_lately(now_s(), true)
                     "the old password is wrong"
                 } else { save_user(UserEdit { id: who.id, name: who.name.clone(), role: who.role, password: if p.new.is_empty() { "-" } else { p.new.clone() } })? }
             } catch {
@@ -379,6 +383,7 @@ fn allowed(req: http.Request, password: str) -> bool {
 
 const HOOK_ROUTE: u32 = 24
 const LOGIN_ROUTE: u32 = 40
+const LOGIN_END_ROUTE: u32 = 66
 const RESTORE_ROUTE: u32 = 63
 const COOKIE: str = "bf_session"
 
@@ -386,36 +391,42 @@ const COOKIE: str = "bf_session"
 @derive(std.Json) struct PasswordChange { old: str, new: str }
 @derive(std.Json) struct Named2 { name: str = "" }
 
-fn log_in(req: http.Request) -> http.Response needs { sql.Db, Sessions, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
+fn log_in(req: http.Request) -> http.Response needs { Sessions, std.sys.Random } fails { BadInput } {
     let ask = try { std.json.decode<LoginAsk>(body_text(req)?)? } catch {
         std.json.Bad { .. } => fail bad("the login could not be read"),
         BadInput { message } => fail BadInput { message },
     }
     let name = lower(ask.name.trim())
     if name.len() > 64 || ask.password.len() > 1000 { fail bad("wrong name or password") }
-    if !Sessions.may_try(name, now_s()) { return http.Response.text(429, move "Too many wrong passwords. Wait a minute.") }
-    let who = try { check_password(name, ask.password)? } catch {
-        StepError { message } => fail BadInput { message: message.clone() },
-        _ => ?,
+    let ticket = new_token()?
+    if !Sessions.ask(LoginTry { ticket: ticket.clone(), name, password: ask.password.clone() }) { return http.Response.text(429, move "Too many logins at once. Try again in a moment.") }
+    http.Response.json(202, Ticket { ticket })
+}
+
+@derive(std.Json) struct Ticket { ticket: str }
+
+/// Whether a login has been checked yet: 202 while it waits, then the session or a refusal, once.
+fn log_in_end(req: http.Request) -> http.Response needs { Sessions, std.sys.Clock, std.sys.Random } fails { BadInput } {
+    let ticket = req.param(0) ?? ""
+    if Sessions.result(ticket) is .Some(end) {
+        let .Some(w) = end.who else { return http.Response.text(401, move "Wrong name or password.") }
+        // Two tokens' worth of randomness.
+        let token = "${new_token()?}${new_token()?}"
+        Sessions.open(token, w, now_s())
+        return http.Response.json(200, w).with_header("set-cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_S")
     }
-    let .Some(w) = who else {
-        Sessions.missed(name, now_s())
-        note(if name.is_empty() { "?" } else { name.clone() }, "failed to log in", "")?
-        return http.Response.text(401, move "Wrong name or password.")
-    }
-    Sessions.hit(name)
-    // Two tokens' worth of randomness.
-    let token = "${new_token()?}${new_token()?}"
-    Sessions.open(token, w, now_s())
-    note(w.name, "logged in", "")?
-    http.Response.json(200, w).with_header("set-cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_S")
+    if Sessions.waits(ticket) { http.Response.text(202, move "") } else { http.Response.text(401, move "This login has expired. Try again.") }
 }
 
 /// A session first, then BF_PASSWORD, then this machine's own user while nobody has an account.
 fn who_is(req: http.Request, password: str) -> Option<Who> needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {
     let token = cookie_value(req.header("cookie") ?? "", COOKIE)
     if !token.is_empty() { if Sessions.find(token, now_s()) is .Some(w) { return .Some(w) } }
-    if !password.is_empty() { return if allowed(req, password) { .Some(Who { id: 0, name: "BF_PASSWORD", role: ADMIN }) } else { .None } }
+    if !password.is_empty() {
+        if allowed(req, password) { return .Some(Who { id: 0, name: "BF_PASSWORD", role: ADMIN }) }
+        if req.header("authorization").is_some() { note_failed() }
+        return .None
+    }
     if user_count()? == 0 && local_host(req.header("host") ?? "") { return .Some(Who { id: 0, name: "local", role: ADMIN }) }
     .None
 }
@@ -472,6 +483,8 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/tidy/movies", 38),
         (.Post, "/api/tidy/shows", 39),
         (.Post, "/api/login", LOGIN_ROUTE),
+        (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
+        (.Get, "/api/about", 67),
         (.Post, "/api/logout", 41),
         (.Get, "/api/me", 42),
         (.Get, "/api/users", 43),
@@ -517,6 +530,7 @@ fn guarded(req: http.Request, folders: Folders, password: str, hook: bool) -> ht
     // The page itself holds no secrets, and shows the login form.
     if accounts && req.route_id() == 0 { return answer(req, folders, nobody)? }
     if accounts && req.route_id() == LOGIN_ROUTE && !bare { return log_in(req)? }
+    if accounts && req.route_id() == LOGIN_END_ROUTE && !bare { return log_in_end(req)? }
     let .Some(w) = who else {
         if !accounts && password.is_empty() { return http.Response.text(403, move "Open this page as localhost, or set BF_PASSWORD.") }
         let r = http.Response.text(401, move "Log in first.")

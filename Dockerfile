@@ -14,15 +14,17 @@ RUN blood pkg fetch
 COPY src ./src
 # For a processor without AVX2 (before about 2013): --build-arg BLOOD_CPU=generic
 ARG BLOOD_CPU=
+COPY sandbox/bf-box.c ./
+RUN clang -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -o /bf-box bf-box.c
 RUN if [ -n "$BLOOD_CPU" ]; then export BLOOD_CPU; else unset BLOOD_CPU; fi; blood build bloodflow.main -o /bloodflow
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim AS run
 # ffmpeg does the work; curl talks to other services; python3 hashes passwords, handles archives
 # and runs Python scripts; libarchive, poppler and exiftool are for comics, PDFs and photos; tini passes signals on and clears up finished programs; tzdata is for schedules.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini libarchive-tools poppler-utils libimage-exiftool-perl && rm -rf /var/lib/apt/lists/*
-COPY --from=build /bloodflow /usr/local/bin/bloodflow
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini libarchive-tools poppler-utils libimage-exiftool-perl && rm -rf /var/lib/apt/lists/* && date +%s > /etc/bloodflow-built
+COPY --from=build /bloodflow /bf-box /usr/local/bin/
 # 568 is the "apps" user on TrueNAS. Override it with `user:` to match who owns your media.
-RUN mkdir /data && chown 568:568 /data
+RUN mkdir -m 700 /data && chown 568:568 /data
 USER 568:568
 ENV BF_DATA=/data BF_HOST=0.0.0.0 BF_PORT=19200
 EXPOSE 19200

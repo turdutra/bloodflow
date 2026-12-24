@@ -34,7 +34,7 @@ pub fn docs_steps() -> Vec<Element> {
     ]
 }
 
-/// Runs a program that may not be installed.
+/// Runs a trusted program that may not be installed. Whatever opens other people's files goes through `boxed_text`.
 fn tool(program: str, package: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process, Monitor } fails { StepError } {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
@@ -50,7 +50,7 @@ pub fn unpack_scratch(archive: str, mut r: Run) -> str needs { std.sys.Fs, std.s
     r.serial += 1
     let folder = std.path.join(r.temp, "open-${r.serial}")
     try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
-    let _ = tool("bsdtar", "libarchive-tools", ["-x", "--no-same-owner", "--no-same-permissions", "-f", archive.clone(), "-C", folder.clone()], 86400)?
+    let _ = boxed_text("bsdtar", "libarchive-tools", ["-x", "--no-same-owner", "--no-same-permissions", "-f", archive.clone(), "-C", folder.clone()], r.place(), 86400)?
     let _ = entry_files(r.temp, "open-${r.serial}")?
     folder
 }
@@ -66,7 +66,7 @@ fn make_cbz(root: str, files: Vec<str>, mut r: Run) -> str needs { std.sys.Fs, s
     let list = r.scratch("txt")
     try { std.sys.write_text(list, std.text.join(files, "\n"))? } catch { e => fail io_step(e, "could not list the pages") }
     let out = r.scratch("cbz")
-    let count = tool("python3", "python3", ["-I", "-c", MAKE_CBZ, out.clone(), root.clone(), list], 86400)?.trim()
+    let count = boxed_text("python3", "python3", ["-I", "-c", MAKE_CBZ, out.clone(), root.clone(), list], r.place(), 86400)?.trim()
     if count != "${files.len()}" { fail step_error("the new comic holds $count of ${files.len()} files") }
     out
 }
@@ -80,7 +80,7 @@ fn comic_to_cbz(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
             r.serial += 1
             folder = std.path.join(r.temp, "open-${r.serial}")
             try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
-            let _ = tool("pdftoppm", "poppler-utils", ["-jpeg", "-jpegopt", "quality=92", "-r", "${std.num.clamp(number(n, "dpi", "200"), 50.0, 600.0).to_u64()}", r.working.clone(), std.path.join(folder, "page")], 86400)?
+            let _ = boxed_text("pdftoppm", "poppler-utils", ["-jpeg", "-jpegopt", "quality=92", "-r", "${std.num.clamp(number(n, "dpi", "200"), 50.0, 600.0).to_u64()}", r.working.clone(), std.path.join(folder, "page")], r.place(), 86400)?
         } else { folder = unpack_scratch(r.working, mut r)? }
     }
     let pages = pages_in(folder)?
@@ -113,6 +113,7 @@ fn audiobook(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
     let folder = if is_folder(r.working) { r.working.clone() } else { parent_dir(r.working) }
     let parts = files_in(folder, "mp3,m4a,m4b,flac,ogg,opus,wav,aac", true)?
     if parts.is_empty() { fail step_error("there are no audio files in $folder") }
+    r.reads.push(folder.clone())
     let list = ""
     let marks = ";FFMETADATA1\ntitle=${meta_text(r.expand(n.opt("title", "{file.Name}")))}\nartist=${meta_text(r.expand(n.opt("author", "")))}\ngenre=Audiobook\n"
     let at: f64 = 0.0
@@ -132,7 +133,7 @@ fn audiobook(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
     write_fresh(marks_path, marks)?
     let out = r.scratch("m4b")
     let kbps = std.num.clamp(number(n, "bitrate", "96"), 24.0, 320.0).to_u64()
-    let _ = ffmpeg(["-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", list_path, "-protocol_whitelist", "file", "-i", marks_path, "-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1", "-c:a", "aac", "-b:a", "${kbps}k", "-f", "mp4", out.clone()], at)?
+    let _ = ffmpeg(["-protocol_whitelist", "file", "-format_whitelist", "$FORMATS,concat", "-f", "concat", "-safe", "0", "-i", list_path, "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", marks_path, "-map", "0:a:0", "-map_metadata", "1", "-map_chapters", "1", "-c:a", "aac", "-b:a", "${kbps}k", "-f", "mp4", out.clone()], at, r.place())?
     verify_output(out, at, 1, true, [])?
     Monitor.log("joined ${parts.len()} files")
     r.working = out
@@ -142,11 +143,9 @@ fn audiobook(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor }
 fn meta_text(s: str) -> str { s.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;").replace("#", "\\#").replace("\n", " ") }
 
 /// The last `crop=` cropdetect reports, or nothing if it is the whole picture.
-fn image_crop(path: str, light: bool, w: u64, h: u64) -> Option<str> needs { std.sys.Process } fails { StepError } {
-    let cmd = std.sys.command("ffmpeg")
-    for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-loop", "1", "-t", "1", "-i", path.clone(), "-vf", "${if light { "negate," } else { "" }}cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, 120 * SECOND_NS)
-    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not look for borders") }
+fn image_crop(r: Run, light: bool, w: u64, h: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-loop", "1", "-t", "1", "-i", r.working.clone(), "-vf", "${if light { "negate," } else { "" }}cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"]
+    let out = run_boxed("ffmpeg", args, r.place(), 120)?
     let found = ""
     for line in out.stderr.lines() { if line.contains("crop=") { found = line[(line.find("crop=") ?? 0) + 5..line.len()].clone().trim() } }
     let parts = found.split(":")
@@ -198,20 +197,14 @@ fn address(s: str) -> str fails { StepError } {
 
 /// Runs curl with everything private in a file only this user can read.
 fn curl_with(conf: str, extra: Vec<str>, seconds: u64, mut r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
-    let folder = std.path.join(r.temp, "web")
-    let path = std.path.join(folder, "request")
-    try {
-        std.sys.Fs.make_dir_all(r.temp)?
-        if !exists(folder) { std.sys.Fs.create_dir_mode(folder, 448)? }
-        std.sys.write_text(path, conf)?
-    } catch { e => fail io_step(e, "could not prepare the request") }
+    let path = std.path.join(r.private()?, "request")
+    try { std.sys.write_text(path, conf)? } catch { e => fail io_step(e, "could not prepare the request") }
     let args: Vec<str> = ["-q", "-sS", "-g", "--connect-timeout", "15", "--max-time", "$seconds", "-w", "\n%{http_code} %{size_download} %{content_type}"]
     for x in extra { args.push(x.clone()) }
     args.push("-K")
     args.push(path.clone())
-    let out = tool("curl", "curl", args, seconds + 10)?
-    std.sys.Fs.remove(path) ?? ()
-    out
+    defer { std.sys.Fs.remove(path) ?? () }
+    tool("curl", "curl", args, seconds + 10)?
 }
 
 fn send_mail(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Monitor } fails { StepError } {
@@ -291,7 +284,7 @@ fn page_links(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, M
     if status != 200 { fail step_error("the server answered $status") }
     let pattern = n.opt("pattern", "")
     let found: Vec<str> = []
-    for x in tool("python3", "python3", ["-I", "-c", LINKS, url, n.opt("what", "links"), page], 60)?.lines() { if !x.is_empty() && (pattern.is_empty() || matches_text(pattern, x)?) { found.push(x.clone()) } }
+    for x in boxed_text("python3", "python3", ["-I", "-c", LINKS, url, n.opt("what", "links"), page], r.place(), 60)?.lines() { if !x.is_empty() && (pattern.is_empty() || matches_text(pattern, x)?) { found.push(x.clone()) } }
     Monitor.log("${found.len()} found")
     r.vars.insert(n.opt("name", "links"), std.text.join(found, "\n"))
     yes(!found.is_empty())
@@ -364,7 +357,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
     let out: i64 = match n.kind {
         "comic.to_cbz" => comic_to_cbz(n, mut r)?,
         "comic.extract" => {
-            let to = full_path(r.expand(n.opt("to", "")))?
+            let to = full_path(r.expand_as("path", n.opt("to", "")))?
             let folder = if is_folder(r.working) { r.working.clone() } else { unpack_scratch(r.working, mut r)? }
             for p in pages_in(folder)? {
                 let target = std.path.join(to, p[folder.len() + 1..p.len()].clone())
@@ -379,7 +372,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "book.convert" => {
             let out = r.scratch(n.opt("format", "epub"))
-            let _ = tool("ebook-convert", "Calibre", [r.working.clone(), out.clone()], 7200)?
+            let _ = boxed_text("ebook-convert", "Calibre", [r.working.clone(), out.clone()], r.place(), 7200)?
             if size_of(out)? == 0 { fail step_error("the new book is empty") }
             r.working = out
             1
@@ -390,20 +383,20 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "pdf.to_text" => {
             let out = r.scratch("txt")
-            let _ = tool("pdftotext", "poppler-utils", ["-enc", "UTF-8", r.working.clone(), out.clone()], 3600)?
+            let _ = boxed_text("pdftotext", "poppler-utils", ["-enc", "UTF-8", r.working.clone(), out.clone()], r.place(), 3600)?
             r.working = out
             1
         },
-        "pdf.contains" => yes(matches_text(n.opt("pattern", ""), tool("pdftotext", "poppler-utils", ["-enc", "UTF-8", r.working.clone(), "-"], 3600)?)?),
+        "pdf.contains" => yes(matches_text(n.opt("pattern", ""), boxed_text("pdftotext", "poppler-utils", ["-enc", "UTF-8", r.working.clone(), "-"], r.place(), 3600)?)?),
         "image.autocrop" => {
             let s = picture(probe(r.working)?)?
-            if image_crop(r.working, n.opt("border", "light") == "light", s.width, s.height)? is .Some(c) {
+            if image_crop(r, n.opt("border", "light") == "light", s.width, s.height)? is .Some(c) {
                 same_image(["-vf", "crop=$c"], mut r)?
                 1
             } else { 2 }
         },
         "image.read_date" => {
-            let t = tool("exiftool", "libimage-exiftool-perl", ["-s3", "-d", "%Y-%m-%d %H:%M:%S", "-DateTimeOriginal", "-CreateDate", r.working.clone()], 60)?.lines().get(0) ?? ""
+            let t = boxed_text("exiftool", "libimage-exiftool-perl", ["-s3", "-d", "%Y-%m-%d %H:%M:%S", "-DateTimeOriginal", "-CreateDate", r.working.clone()], r.place(), 60)?.lines().get(0) ?? ""
             if t.len() < 19 || t.starts_with("0000") { 2 } else {
                 for x in [("photo.Date", t.clone()), ("photo.Year", t[0..4].clone()), ("photo.Month", t[5..7].clone()), ("photo.Day", t[8..10].clone())] { r.vars.insert(x.0.clone(), x.1.clone()) }
                 1
@@ -415,7 +408,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             // Always on a copy; the original's data may be shared.
             let out = r.scratch(extension(r.working))
             copy_safely(r.working, out)?
-            let _ = tool("exiftool", "libimage-exiftool-perl", ["-q", "-overwrite_original", "-AllDates=${date.replace("-", ":")}${if date.len() == 10 { " 12:00:00" } else if date.len() == 16 { ":00" } else { "" }}", out.clone()], 120)?
+            let _ = boxed_text("exiftool", "libimage-exiftool-perl", ["-q", "-overwrite_original", "-AllDates=${date.replace("-", ":")}${if date.len() == 10 { " 12:00:00" } else if date.len() == 16 { ":00" } else { "" }}", out.clone()], r.place(), 120)?
             r.working = out
             1
         },
@@ -434,7 +427,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "arr.radarr_import" | "arr.sonarr_import" => {
             let command = if n.kind == "arr.radarr_import" { "DownloadedMoviesScan" } else { "DownloadedEpisodesScan" }
-            must_work(send(WebCall { method: "POST", url: "${base(n)}/api/v3/command", headers: [JSON, "X-Api-Key: ${n.opt("token", "")}"], body: "{\"name\":\"$command\",\"path\":${q(full_path(r.expand(n.opt("path", "")))?)}}" }, mut r)?, n.kind)?
+            must_work(send(WebCall { method: "POST", url: "${base(n)}/api/v3/command", headers: [JSON, "X-Api-Key: ${n.opt("token", "")}"], body: "{\"name\":\"$command\",\"path\":${q(full_path(r.expand_as("path", n.opt("path", "")))?)}}" }, mut r)?, n.kind)?
             1
         },
         "meta.keyword" => {

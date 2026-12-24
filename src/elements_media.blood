@@ -34,10 +34,10 @@ pub fn media_steps() -> Vec<Element> {
 fn make(mut r: Run, ext: str, before: Vec<str>, args: Vec<str>, seconds: f64) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let out = r.scratch(ext)
     let a: Vec<str> = before.clone()
-    for x in ["-protocol_whitelist", "file", "-i", r.working.clone()] { a.push(x.clone()) }
+    for x in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", r.working.clone()] { a.push(x.clone()) }
     for x in args { a.push(x.clone()) }
     a.push(out.clone())
-    let _ = ffmpeg(a, seconds)?
+    let _ = ffmpeg(a, seconds, r.place())?
     verify_output(out, seconds, probe(out)?.media(), true, [])?
     r.working = out
 }
@@ -133,7 +133,8 @@ pub fn media_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sy
             let image = r.expand(n.opt("image", ""))
             if !exists(image) || p.streams.any({ s => s.flag("attached_pic") }) { 2 } else {
                 if !list_has("mp3,m4a,flac", extension(r.working)) { fail step_error("${extension(r.working)} files cannot hold album art") }
-                make(mut r, extension(r.working), [], ["-protocol_whitelist", "file", "-i", image, "-map", "0:a", "-map", "1:v:0", "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic", "-map_metadata", "0"], p.seconds())?
+                r.reads.push(image.clone())
+                make(mut r, extension(r.working), [], ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", image, "-map", "0:a", "-map", "1:v:0", "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic", "-map_metadata", "0"], p.seconds())?
                 1
             }
         },
@@ -145,7 +146,7 @@ pub fn media_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sy
         },
         "video.extract_subs" => extract_subtitles(n, mut r)?,
         "video.thumbnail" => {
-            let to = full_path(r.expand(n.opt("path", "")))?
+            let to = full_path(r.expand_as("path", n.opt("path", "")))?
             if exists(to) { r.may_change(to)? }
             let at = probe(r.working)?.seconds() * std.num.clamp(number(n, "percent", "20"), 0.0, 99.0) / 100.0
             let film = r.working.clone()
@@ -228,7 +229,7 @@ fn image_to(ext: str, filter: Vec<str>, quality: f64, mut r: Run) needs { std.sy
 
 /// Writes each text subtitle beside the film. A file that is already there is left alone.
 fn extract_subtitles(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
-    let dir = full_path(r.expand(n.opt("to", "{folder.Orig.FullName}")))?
+    let dir = full_path(r.expand_as("path", n.opt("to", "{folder.Orig.FullName}")))?
     let want = n.opt("language", "")
     let made: u64 = 0
     for s in probe(r.working)?.streams {
@@ -237,7 +238,7 @@ fn extract_subtitles(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Pro
         if !want.is_empty() && lang != want { continue }
         let ext = if s.codec_name == "ass" { "ass" } else { "srt" }
         let tmp = r.scratch(ext)
-        let _ = ffmpeg(["-protocol_whitelist", "file", "-i", r.working.clone(), "-map", "0:${s.index}", tmp.clone()], 0.0)?
+        let _ = ffmpeg(["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", r.working.clone(), "-map", "0:${s.index}", tmp.clone()], 0.0, r.place())?
         let mark = if lang.is_empty() || !plain(lang) { "" } else { ".$lang" }
         let to = free_name(dir, "${stem(r.original)}$mark${if s.flag("forced") { ".forced" } else { "" }}.$ext")
         copy_safely(tmp, to)?

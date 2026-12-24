@@ -20,10 +20,14 @@ pub struct Activity { at: i64, who: str, action: str, detail: str }
 
 struct Session { token: str, who: Who, until: i64 }
 
-/// Failed logins for one name.
-struct Misses { name: str, count: u64, last: i64 }
+/// A login waiting for its password to be checked, and what came of it.
+pub struct LoginTry { ticket: str, name: str, password: str }
+pub struct LoginEnd { ticket: str, who: Option<Who>, at: i64 }
 
-struct Doors { sessions: Vec<Session>, misses: Vec<Misses> }
+/// Logins waiting at once. One is checked at a time, so guessing stays slow however many ask.
+const MAX_WAITING: u64 = 8
+
+struct Doors { sessions: Vec<Session>, waiting: Vec<LoginTry>, ends: Vec<LoginEnd>, wrong: Vec<i64>, noted: i64 }
 
 const SESSION_S: i64 = 14 * 86_400
 const MAX_SESSIONS: u64 = 1000
@@ -35,14 +39,21 @@ pub shareable service Sessions {
     fn close(token: str)
     /// Ends every session of a user, after their role or password changed.
     fn close_user(id: i64)
-    /// Whether another password may be tried for this name.
-    fn may_try(name: str, now: i64) -> bool
-    fn missed(name: str, now: i64)
-    fn hit(name: str)
+    /// Puts a login in line. False when the line is full.
+    fn ask(x: LoginTry) -> bool
+    fn take() -> Option<LoginTry>
+    fn done(x: LoginEnd)
+    /// How a login ended; asked once. Nothing while it waits.
+    fn result(ticket: str) -> Option<LoginEnd>
+    fn waits(ticket: str) -> bool
+    /// Wrong old passwords in the last minute; `add` counts one more.
+    fn wrong_lately(now: i64, add: bool) -> u64
+    /// Whether a failed login may be written down now. Once a minute is enough.
+    fn note_now(now: i64) -> bool
 }
 
 pub layer LiveSessions: Sessions {
-    let doors: std.sync.Shared<std.sync.Mutex<Doors>> = std.sync.Shared.new_mutex<Doors>(Doors { sessions: [], misses: [] })
+    let doors: std.sync.Shared<std.sync.Mutex<Doors>> = std.sync.Shared.new_mutex<Doors>(Doors { sessions: [], waiting: [], ends: [], wrong: [], noted: 0 })
 
     fn open(token: str, who: Who, now: i64) {
         std.sync.Shared.with_mutex(doors, { mut d =>
@@ -60,26 +71,74 @@ pub layer LiveSessions: Sessions {
     }
     fn close(token: str) { std.sync.Shared.with_mutex(doors, { mut d => d.sessions.retain({ s => s.token != token }) }) }
     fn close_user(id: i64) { std.sync.Shared.with_mutex(doors, { mut d => d.sessions.retain({ s => s.who.id != id }) }) }
-    fn may_try(name: str, now: i64) -> bool {
-        std.sync.Shared.with_mutex(doors, { d => !d.misses.any({ m => m.name == name && m.count >= 5 && now - m.last < 60 }) })
-    }
-    fn missed(name: str, now: i64) {
+    fn ask(x: LoginTry) -> bool {
         std.sync.Shared.with_mutex(doors, { mut d =>
-            // Old entries go first, so made-up names cannot fill the memory.
-            d.misses.retain({ m => now - m.last < 900 })
-            let known = false
-            for m in mut d.misses {
-                if m.name == name {
-                    m.count += 1
-                    m.last = now
-                    known = true
-                }
-            }
-            if !known && d.misses.len() < 1000 { d.misses.push(Misses { name: name.clone(), count: 1, last: now }) }
+            let room = d.waiting.len() < MAX_WAITING
+            if room { d.waiting.push(LoginTry { ticket: x.ticket.clone(), name: x.name.clone(), password: x.password.clone() }) }
+            room
         })
     }
-    fn hit(name: str) { std.sync.Shared.with_mutex(doors, { mut d => d.misses.retain({ m => m.name != name }) }) }
+    /// The entry stays in line until `done`, so that `waits` can tell a slow answer from none.
+    fn take() -> Option<LoginTry> {
+        std.sync.Shared.with_mutex(doors, { d => if d.waiting.is_empty() { .None } else { .Some(LoginTry { ticket: d.waiting[0].ticket.clone(), name: d.waiting[0].name.clone(), password: d.waiting[0].password.clone() }) } })
+    }
+    fn done(x: LoginEnd) {
+        std.sync.Shared.with_mutex(doors, { mut d =>
+            d.waiting.retain({ w => w.ticket != x.ticket })
+            // Answers nobody came for are dropped after a minute.
+            d.ends.retain({ e => x.at - e.at < 60 })
+            d.ends.push(LoginEnd { ticket: x.ticket.clone(), who: x.who.clone(), at: x.at })
+        })
+    }
+    fn result(ticket: str) -> Option<LoginEnd> {
+        std.sync.Shared.with_mutex(doors, { mut d =>
+            let out: Option<LoginEnd> = .None
+            for e in d.ends { if std.crypto.ct_eq(std.bytes.of_str(e.ticket), std.bytes.of_str(ticket)) { out = .Some(LoginEnd { ticket: e.ticket.clone(), who: e.who.clone(), at: e.at }) } }
+            d.ends.retain({ e => e.ticket != ticket })
+            out
+        })
+    }
+    fn waits(ticket: str) -> bool { std.sync.Shared.with_mutex(doors, { d => d.waiting.any({ w => w.ticket == ticket }) }) }
+    fn wrong_lately(now: i64, add: bool) -> u64 {
+        std.sync.Shared.with_mutex(doors, { mut d =>
+            d.wrong.retain({ t => now - t < 60 })
+            if add { d.wrong.push(now) }
+            d.wrong.len()
+        })
+    }
+    fn note_now(now: i64) -> bool {
+        std.sync.Shared.with_mutex(doors, { mut d =>
+            let yes = now - d.noted >= 60
+            if yes { d.noted = now }
+            yes
+        })
+    }
 }
+
+/// Checks waiting logins one by one, away from the web page. Hashing a password takes a fifth of a
+/// second on purpose, and done inside a request it would hold up everybody else.
+pub fn login_loop() needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs, Sessions } {
+    while !Jobs.stopping() {
+        if !check_next_login() { std.tasks.sleep(std.time.millis(300)) ?? () }
+    }
+}
+
+fn check_next_login() -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Stdio, Sessions } {
+    let .Some(x) = Sessions.take() else { return false }
+    let who = try { check_password(x.name, x.password)? } catch {
+        StepError { message } => {
+            std.sys.Stdio.eprintln(message)
+            .None
+        },
+        _ => .None,
+    }
+    Sessions.done(LoginEnd { ticket: x.ticket, who: who.clone(), at: now_s() })
+    if who is .Some(w) { note(w.name, "logged in", "") ?? () } else { note_failed() }
+    true
+}
+
+/// Guesses are written down once a minute, so they cannot push everything else out of the log.
+fn note_failed() needs { sql.Db, std.sys.Clock, Sessions } { if Sessions.note_now(now_s()) { note("?", "failed to log in", "") ?? () } }
 
 pub fn users() -> Vec<UserRow> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, role FROM users ORDER BY name".query_as<UserRow>()? }
 

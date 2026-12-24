@@ -143,6 +143,9 @@ ALTER TABLE files DROP COLUMN arrived;
 DROP INDEX files_by_status;
 CREATE INDEX files_next ON files(status, priority DESC, id);
 "# },
+        sql.Migration { version: 16, name: "crash count", up: r#"
+ALTER TABLE files ADD COLUMN crashes INTEGER NOT NULL DEFAULT 0;
+"# },
     ]
 }
 
@@ -234,7 +237,7 @@ pub fn offer(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql.D
     let now = now_s()
     if sql"SELECT id, status, size_seen, mtime_seen FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
         if s.status == "processing" || (s.size_seen == size && s.mtime_seen == mtime) { return false }
-        let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', hold = 0, added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
+        let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', hold = 0, crashes = 0, added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
         return s.status != "queued"
     }
     let _ = sql"INSERT INTO files(library_id, path, status, priority, size_seen, mtime_seen, size_before, added) VALUES(${l.id}, $path, 'queued', ${l.priority}, $size, $mtime, $size, $now)".exec()?
@@ -272,16 +275,19 @@ pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64
     let now = now_s()
     // Looked up first, because a DELETE with both conditions reads the whole table.
     if sql"SELECT id FROM files WHERE path = $path".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
-    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, finished = $now WHERE id = $id".exec()?
+    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, finished = $now, crashes = 0 WHERE id = $id".exec()?
 }
 
-/// After a crash or restart, whatever was being processed goes back in the queue.
+/// After a crash or power cut, whatever was being processed goes back in the queue. A file that was
+/// there three times in a row may well be the reason, and would take the server down for ever.
 pub fn requeue_interrupted() -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE files SET crashes = crashes + 1 WHERE status = 'processing'".exec()?
+    let _ = sql"UPDATE files SET status = 'failed', reason = 'the server went down three times while working on this file, so it is left alone' WHERE status = 'processing' AND crashes >= 3".exec()?
     sql"UPDATE files SET status = 'queued' WHERE status = 'processing'".exec()?
 }
 
 pub fn set_queued(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE files SET status = 'queued', reason = '', hold = 0 WHERE id = $id AND status <> 'processing'".exec()?
+    sql"UPDATE files SET status = 'queued', reason = '', hold = 0, crashes = 0 WHERE id = $id AND status <> 'processing'".exec()?
 }
 
 pub fn forget_file(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {

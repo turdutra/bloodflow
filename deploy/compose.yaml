@@ -20,6 +20,13 @@ services:
       - /mnt/pool/apps/bloodflow:/data
       # One mount for downloads and library together: hard links cannot cross mounts.
       - /mnt/pool/media:/media
+    # Only /data and /media can be written; a take-over leaves nothing behind in the container itself.
+    read_only: true
+    tmpfs:
+      - /tmp
+    # A crafted file must not take the whole server's memory. 4K encodes on the processor may need more.
+    mem_limit: 8g
+    pids_limit: 2000
     # An encode may finish its current step before the container stops.
     stop_grace_period: 30s
     security_opt:

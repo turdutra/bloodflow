@@ -72,8 +72,11 @@ pub fn tail(s: str, max: u64) -> str {
 
 /// Only local files may be opened, whatever a crafted playlist asks for.
 pub fn probe(path: str) -> Probe needs { std.sys.Process } fails { StepError } {
-    let text = capture("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path.clone()], 120)?
-    try { std.json.decode<Probe>(text)? } catch { _ => fail step_error("ffprobe gave an answer that could not be read for $path") }
+    let text = capture("bf-box", ["-r", path.clone(), "-m", "4096", "--", "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path.clone()], 120)?
+    let p = try { std.json.decode<Probe>(text)? } catch { _ => fail step_error("ffprobe gave an answer that could not be read for $path") }
+    // Steps make chapters, samples and pictures by the length, and a header can claim any.
+    if !(p.seconds() >= 0.0 && p.seconds() < 1_000_000.0) { fail step_error("$path claims to last ${p.format.duration} seconds, which cannot be right") }
+    p
 }
 
 /// What a finished ffmpeg run says about itself.
@@ -84,7 +87,6 @@ pub struct Encoded {
     messages: str,
 }
 
-/// Runs ffmpeg. `duration` in seconds turns its clock into a percentage. Cancelling kills it.
 /// Which limit a command falls under: gpu, cpu, or none if it encodes no video.
 pub fn encoder_kind(args: Vec<str>) -> str {
     let out = ""
@@ -95,10 +97,28 @@ pub fn encoder_kind(args: Vec<str>) -> str {
     out
 }
 
-pub fn ffmpeg(args: Vec<str>, duration: f64) -> Encoded needs { std.sys.Process, Monitor } fails { StepError } {
-    let cmd = std.sys.command("ffmpeg")
-    for a in ["-hide_banner", "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1"] { std.sys.arg(mut cmd, a) }
-    for a in args { std.sys.arg(mut cmd, a) }
+/// Runs ffmpeg in the box. `duration` in seconds turns its clock into a percentage. It is stopped when
+/// the run is cancelled, when it stands still or crawls, and when it writes without end.
+pub fn ffmpeg(args: Vec<str>, duration: f64, p: Place) -> Encoded needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let out = try { ffmpeg_run(args, duration, p)? } catch { StepError { message } => {
+        no_links(p.folder)?
+        fail StepError { message }
+    } }
+    no_links(p.folder)?
+    out
+}
+
+/// ffmpeg reports twice a second, so these are 15 minutes and an hour.
+const STANDSTILL: u64 = 1800
+const FIRST_HOUR: u64 = 7200
+
+fn ffmpeg_run(args: Vec<str>, duration: f64, p: Place) -> Encoded needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    prepare_place(p)?
+    let grow = may_grow(p)
+    let before = measure(p.folder).0
+    let all: Vec<str> = ["-hide_banner", "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1"]
+    for a in args { all.push(a.clone()) }
+    let cmd = box_command("ffmpeg", all, p, grow)
     let kind = encoder_kind(args)
     if !kind.is_empty() {
         let said = false
@@ -116,7 +136,15 @@ pub fn ffmpeg(args: Vec<str>, duration: f64) -> Encoded needs { std.sys.Process,
     let stopped = false
     let broken = ""
     let reached: f64 = 0.0
+    let (turns, still): (u64, u64) = (0, 0)
     loop {
+        turns += 1
+        still += 1
+        if turns % 20 == 0 && !p.folder.is_empty() && measure(p.folder).0 - before > grow { broken = too_much("ffmpeg", grow) }
+        if still > STANDSTILL { broken = "it stood still for a quarter of an hour" }
+        // At this pace it would take more than two weeks.
+        if turns == FIRST_HOUR && duration > 0.0 && reached < duration / 340.0 { broken = "it is so slow that this file would take weeks" }
+        if !broken.is_empty() { break }
         if Monitor.cancelled() {
             stopped = true
             break
@@ -131,6 +159,7 @@ pub fn ffmpeg(args: Vec<str>, duration: f64) -> Encoded needs { std.sys.Process,
         if got is .Some(n) {
             if n == 0 { break }
             if last_out_time(buf.view_of()) is .Some(us) {
+                if us.to_f64() / 1000000.0 > reached { still = 0 }
                 reached = us.to_f64() / 1000000.0
                 if duration > 0.0 {
                     Monitor.progress(std.num.clamp(us.to_f64() / 10000.0 / duration, 0.0, 100.0))
@@ -142,7 +171,7 @@ pub fn ffmpeg(args: Vec<str>, duration: f64) -> Encoded needs { std.sys.Process,
     }
     if stopped || !broken.is_empty() {
         child.abort()
-        fail StepError { message: if stopped { "cancelled" } else { "lost contact with ffmpeg: $broken" } }
+        fail StepError { message: if stopped { "cancelled" } else { "ffmpeg was stopped: $broken" } }
     }
     let out = try { std.sys.IoChild.close(move child)? } catch { e => fail io_step(e, "ffmpeg did not finish") }
     if out.status is .Code { code: 0 } {

@@ -22,7 +22,7 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.denoise", g, "Denoise", next, [f("strength", "Strength (1 to 10)", "number", "3")]),
         el("ff.fps", g, "Set frame rate", next, [f("fps", "Frames per second", "number", "24")]),
         el("ff.sdr", g, "Convert HDR to SDR", next, []),
-        el("ff.filter", g, "Custom video filter", next, [f("filter", "ffmpeg filter", "text", "")]),
+        el("ff.filter", g, "Custom video filter", next, [f("filter", "ffmpeg filter", "text", ""), used_files()]),
         el("ff.audio", g, "Convert audio", next, [
             pick("codec", "Codec", "aac", ["aac", "ac3", "eac3", "opus", "mp3", "flac"]), f("bitrate", "Bitrate per channel (kbit/s)", "number", "64"),
         ]),
@@ -50,9 +50,16 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.strip_dovi", g, "Remove Dolby Vision layer", next, []),
         el("ff.strip_meta", g, "Remove metadata", next, []),
         el("ff.container", g, "Container", next, [pick("ext", "Container", "mkv", ["mkv", "mp4", "mov", "webm", "ts"])]),
-        el("ff.custom", g, "Custom output options", next, [f("args", "Options, one per line", "area", "")]),
+        el("ff.custom", g, "Custom output options", next, [f("args", "Options, one per line", "area", ""), used_files()]),
         el("ff.run", g, "FFmpeg: run", ["Changed", "Not changed"], [pick("decode", "Check by decoding the result", "yes", ["yes", "no"])]),
     ]
+}
+
+/// ffmpeg sees no file it was not told about, so a filter with a file of its own has to name it.
+fn used_files() -> Field { f("files", "Files these options use, one full path per line", "area", "") }
+
+fn use_files(n: Node, mut r: Run) fails { StepError } {
+    for line in n.opt("files", "").lines() { if !line.trim().is_empty() { r.reads.push(full_path(r.expand_as("path", line.trim()))?) } }
 }
 
 pub fn is_hdr(transfer: str) -> bool { transfer == "smpte2084" || transfer == "arib-std-b67" }
@@ -145,7 +152,7 @@ fn add_stereo(n: Node, mut r: Run) {
 
 /// Samples five places in the film. The largest picture seen wins, so a dark scene cannot
 /// cause a crop into the image.
-fn detect_crop(r: Run) -> Option<str> needs { std.sys.Process, Monitor } fails { StepError } {
+fn detect_crop(r: Run) -> Option<str> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     let (w, h): (u64, u64) = (0, 0)
     for t in r.builder.tracks { if t.kind == "video" && w == 0 {
         w = t.width
@@ -154,10 +161,8 @@ fn detect_crop(r: Run) -> Option<str> needs { std.sys.Process, Monitor } fails {
     let (left, top, right, bottom): (u64, u64, u64, u64) = (w, h, 0, 0)
     for i in 1u64..=5 {
         let at = r.builder.seconds * i.to_f64() / 6.0
-        let cmd = std.sys.command("ffmpeg")
-        for a in ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-ss", seconds_text(at), "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"] { std.sys.arg(mut cmd, a) }
-        std.sys.timeout(mut cmd, 120_000_000_000)
-        let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_step(e, "could not look for black bars") }
+        let args: Vec<str> = ["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-ss", seconds_text(at), "-i", r.builder.input.clone(), "-map", "0:v:0", "-frames:v", "24", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"]
+        let out = run_boxed("ffmpeg", args, r.place(), 120)?
         for line in out.stderr.lines() {
             let mark = line.find("crop=") ?? line.len()
             if mark == line.len() { continue }
@@ -239,10 +244,14 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
             }
         },
         "ff.custom" => {
+            use_files(n, mut r)?
             for line in n.opt("args", "").lines() { if !line.is_empty() { r.builder.custom.push(r.expand(line)) } }
             r.builder.changed = true
         },
-        "ff.filter" => video_filter(mut r, r.expand(n.opt("filter", ""))),
+        "ff.filter" => {
+            use_files(n, mut r)?
+            video_filter(mut r, r.expand_as("filter", n.opt("filter", "")))
+        },
         "ff.deinterlace" => video_filter(mut r, "bwdif=mode=send_frame:deint=interlaced"),
         "ff.denoise" => video_filter(mut r, "hqdn3d=${number(n, "strength", "3")}"),
         "ff.fps" => video_filter(mut r, "fps=${number(n, "fps", "24")}"),
@@ -387,7 +396,7 @@ fn first_pass(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails {
     first.custom.push("-f")
     first.custom.push("null")
     Monitor.log("first pass")
-    let _ = ffmpeg(first.arguments("-"), first.seconds)?
+    let _ = ffmpeg(first.arguments("-"), first.seconds, r.place())?
     r.builder.set_pass(2, notes)
 }
 
@@ -402,7 +411,7 @@ fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
     let ends = r.builder.track_ends()?
     let out = r.scratch(r.builder.container.clone())
     if r.builder.two_pass { first_pass(mut r)? }
-    let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds)?
+    let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds, r.place())?
     verify_output(out, r.builder.seconds, r.builder.kept_media(), n.opt("decode", "yes") == "yes", ends)?
     Monitor.log("made ${size_of(out)?} bytes from ${size_of(r.working)?}")
     r.working = out

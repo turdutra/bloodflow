@@ -151,19 +151,19 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "tool.command" => command_step(n, mut r)?,
         "file.copy" => {
-            copy_checked(r.working, destination(n, r)?, "", "")?
+            put_in_place(destination(n, r)?, r)?
             1
         },
         "file.move" => {
             let to = destination(n, r)?
             r.may_change(r.working)?
-            copy_checked(r.working, to, "", "")?
+            put_in_place(to, r)?
             try { std.sys.Fs.remove(r.working)? } catch { e => fail io_step(e, "copied, but could not remove the source") }
             r.working = to
             1
         },
         "file.write_text" => {
-            let path = full_path(r.expand(n.opt("path", "")))?
+            let path = full_path(r.expand_as("path", n.opt("path", "")))?
             if exists(path) { r.may_change(path)? }
             write_fresh(path, r.expand(n.opt("text", "")))?
             1
@@ -201,10 +201,15 @@ fn size_of(p: str) -> u64 needs { std.sys.Fs } fails { StepError } {
     try { std.sys.Fs.stat(p)?.len } catch { e => fail io_step(e, "could not read the size of $p") }
 }
 
+/// Copies the working file to `to`. A file that is already there goes to the trash first.
+fn put_in_place(to: str, r: Run) needs { std.sys.Fs, Monitor } fails { StepError } {
+    if to == r.working { fail step_error("$to is the file itself") }
+    copy_checked(r.working, to, if exists(to) { to } else { "" }, r.trash)?
+}
+
 fn destination(n: Node, r: Run) -> str fails { StepError } {
-    let dir = r.expand(n.opt("to", ""))
-    if !dir.starts_with("/") { fail step_error("the destination must be a full path") }
-    let name = r.expand(n.opt("name", "{file.Name}"))
+    let dir = full_path(r.expand_as("path", n.opt("to", "")))?
+    let name = r.expand_as("path", n.opt("name", "{file.Name}"))
     if name.contains("/") || name.is_empty() || name == ".." { fail step_error("'$name' is not a file name") }
     let to = std.path.join(dir, name)
     r.may_change(to)?

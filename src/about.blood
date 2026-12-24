@@ -1,0 +1,34 @@
+/// What this installation consists of, and whether it needs its owner's attention.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct About {
+    /// "on (Landlock 6)", or "off".
+    sandbox: str = "",
+    ffmpeg: str = "",
+    /// When the image fetched its packages; 0 outside a container.
+    built: i64 = 0,
+}
+
+const IMAGE_OLD_S: i64 = 35 * 86_400
+
+/// Asks once, at the start. Without a working sandbox the server does not run, unless told to.
+pub fn look_around() -> About needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let sandbox = try { capture("bf-box", ["--check"], 60)?.trim() } catch { StepError { message } => fail StepError {
+        message: "the sandbox for ffmpeg and other programs does not work here: $message. It needs Linux 5.13 or newer with Landlock, and the program bf-box beside bloodflow. BF_SANDBOX=off goes without, which lets a crafted file reach everything BloodFlow can reach",
+    } }
+    let version = try { capture("ffmpeg", ["-version"], 60)?.lines().get(0) ?? "" } catch { _ => "" }
+    let words = version.split(" ")
+    About { sandbox, ffmpeg: if words.len() > 2 { words[2].clone() } else { "" }, built: std.num.parse_i64((std.sys.Fs.read_text("/etc/bloodflow-built") ?? "0").trim()) ?? 0 }
+}
+
+pub fn about() -> About needs { sql.Db } fails { sql.Error } {
+    let text = get_setting("about")?
+    try { std.json.decode<About>(text)? } catch { _ => About {} }
+}
+
+pub fn About.notice(a: About, now: i64) -> str {
+    if a.sandbox == "off" { return "The sandbox is switched off: a crafted file could reach everything BloodFlow can reach." }
+    if a.built > 0 && now - a.built > IMAGE_OLD_S { return "This image is ${(now - a.built) / 86_400} days old. Pull a new one to get security fixes for FFmpeg and other programs." }
+    ""
+}
