@@ -146,3 +146,40 @@ test "only an admin sees inside flows, and changes are recorded" {
         assert a[1].who == "op" && a[1].action == "asked for a scan"
     }
 }
+
+test "a new server is claimed once, soon, and by nobody from outside" {
+    for x in ["192.168.1.10:19200", "[fd00::1]:80", "nas", "nas:19200", "nas.local", "NAS.lan:1", "truenas.home.arpa"] { assert home_name(x) }
+    for x in ["", "evil.example", "evil.example:19200", "1.2.3.4.evil.example", "nas.local.evil.example", "300.a.1.1", "local", "a b", "x@nas"] { assert home_name(x) == (x == "local") }
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let _ = sql.migrate(migrations())?
+        let home = "${POST_HEAD}host: 192.168.1.10:19200\r\n"
+        let me = r#"{"name":"Boss","password":"0123456789"}"#
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            // Only a server that opened itself for this offers it.
+            assert http.call(.Post, "/api/setup", home, me).status == 403
+            put_setting("setup_until", "${now_s() - 1}")?
+            assert http.call(.Post, "/api/setup", home, me).status == 403
+            put_setting("setup_until", "${now_s() + 100}")?
+            assert http.call(.Post, "/api/setup", "${POST_HEAD}host: evil.example\r\n", me).status == 403
+            assert http.call(.Post, "/api/setup", "host: 192.168.1.10\r\n", me).status == 401
+            // Nothing else answers, however the request is made.
+            for r in route_list() {
+                if r.2 == 0 || r.2 == SETUP_ROUTE || r.2 == HOOK_ROUTE { continue }
+                assert http.call(r.0, sample(r.1), home, "{}").status == 401
+            }
+            assert http.call(.Get, "/", "host: 192.168.1.10\r\n").status == 200
+            assert http.call(.Post, "/api/setup", home, r#"{"name":"Boss","password":"short"}"#).status == 422
+            assert user_count()? == 0
+            let r = http.call(.Post, "/api/setup", home, me)
+            assert r.status == 200
+            let token = cookie_value(r.header("set-cookie") ?? "", "bf_session")
+            assert http.call(.Get, "/api/users", as_user(token)).status == 200
+            assert users()?[0].name == "boss" && users()?[0].role == ADMIN
+            // Taken: a second one gets nowhere, even while the hour lasts.
+            put_setting("setup_until", "${now_s() + 100}")?
+            assert http.call(.Post, "/api/setup", home, r#"{"name":"other","password":"0123456789"}"#).status == 401
+            assert users()?.len() == 1
+        }
+        provide { WebApp(Folders.under("/nowhere"), "a long password"), http.Call.Loopback } { assert http.call(.Post, "/api/setup", home, me).status == 401 }
+    }
+}

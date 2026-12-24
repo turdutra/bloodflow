@@ -7,8 +7,6 @@ services:
     ports:
       - "19200:19200"
     environment:
-      # Choose your own, at least 10 characters. Once you have added an account under Users, remove this line.
-      BF_PASSWORD: ""
       TZ: Etc/UTC
       BF_WORKERS: "1"
       # With more workers, how many may encode on the graphics card at once.

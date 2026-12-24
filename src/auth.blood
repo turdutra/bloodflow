@@ -262,6 +262,31 @@ pub fn local_host(host: str) -> bool {
     false
 }
 
+/// Whether a name can only lead to this network: an IP address, a name without dots, or an ending no
+/// website can have. The first setup asks for this, because a website could point a name of its own at
+/// this server and claim it through the owner's browser.
+pub fn home_name(host: str) -> bool {
+    let h = lower(host.trim())
+    if h.starts_with("[") { return h.contains("]") && h.contains(":") }
+    let name = h.split(":").get(0) ?? ""
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    let parts = name.split(".")
+    if parts.len() == 1 { return true }
+    if parts.len() == 4 && parts.all({ p => (std.num.parse_u64(p) ?? 999) <= 255 }) { return true }
+    for end in [".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain"] { if name.ends_with(end) { return true } }
+    false
+}
+
+/// Until when the first account may be made; 0 when that is not possible.
+pub fn setup_until() -> i64 needs { sql.Db } fails { sql.Error } { std.num.parse_i64(get_setting("setup_until")?) ?? 0 }
+
+/// How long a new server waits to be claimed. A restart opens it again.
+pub const SETUP_S: i64 = 3600
+
 /// One cookie's value from a Cookie header.
 pub fn cookie_value(header: str, name: str) -> str {
     for part in header.split(";") {

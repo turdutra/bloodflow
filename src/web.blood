@@ -385,6 +385,7 @@ const HOOK_ROUTE: u32 = 24
 const LOGIN_ROUTE: u32 = 40
 const LOGIN_END_ROUTE: u32 = 66
 const RESTORE_ROUTE: u32 = 63
+const SETUP_ROUTE: u32 = 68
 const COOKIE: str = "bf_session"
 
 @derive(std.Json) struct LoginAsk { name: str, password: str }
@@ -410,12 +411,42 @@ fn log_in_end(req: http.Request) -> http.Response needs { Sessions, std.sys.Cloc
     let ticket = req.param(0) ?? ""
     if Sessions.result(ticket) is .Some(end) {
         let .Some(w) = end.who else { return http.Response.text(401, move "Wrong name or password.") }
-        // Two tokens' worth of randomness.
-        let token = "${new_token()?}${new_token()?}"
-        Sessions.open(token, w, now_s())
-        return http.Response.json(200, w).with_header("set-cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_S")
+        return new_session(w)?
     }
     if Sessions.waits(ticket) { http.Response.text(202, move "") } else { http.Response.text(401, move "This login has expired. Try again.") }
+}
+
+/// Answers while there is no account and no password: only the page, and the making of the first account.
+fn unclaimed(req: http.Request, folders: Folders, nobody: Who) -> http.Response needs { sql.Db, Jobs, Sessions, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, BadInput } {
+    let until = setup_until()?
+    if until == 0 { return http.Response.text(403, move "Open this page as localhost, or set BF_PASSWORD.") }
+    if now_s() > until { return http.Response.text(403, move "Setting up is only possible in the first hour. Restart BloodFlow, then open this page again.") }
+    if !home_name(req.header("host") ?? "") { return http.Response.text(403, move "Open this page by the server's IP address or its name on your network to set it up, such as http://192.168.1.10:19200.") }
+    if req.route_id() == 0 { return answer(req, folders, nobody)? }
+    // Another site's page cannot send this header.
+    if req.route_id() != SETUP_ROUTE || req.header("x-bloodflow").is_none() { return http.Response.text(401, move "Set up first.") }
+    let ask = try { std.json.decode<LoginAsk>(body_text(req)?)? } catch {
+        std.json.Bad { .. } => fail bad("the account could not be read"),
+        BadInput { message } => fail BadInput { message },
+    }
+    let why = try { save_user(UserEdit { name: ask.name.clone(), role: ADMIN, password: ask.password.clone() })? } catch {
+        StepError { message } => message.clone(),
+        _ => ?,
+    }
+    if !why.is_empty() { fail BadInput { message: why } }
+    put_setting("setup_until", "")?
+    let made = users()?[0]
+    let w = Who { id: made.id, name: made.name.clone(), role: made.role }
+    note(w.name, "created the first account", "")?
+    new_session(w)?
+}
+
+/// Logs someone in: the token goes to the browser as a cookie that scripts cannot read.
+fn new_session(w: Who) -> http.Response needs { Sessions, std.sys.Clock, std.sys.Random } fails { BadInput } {
+    // Two tokens' worth of randomness.
+    let token = "${new_token()?}${new_token()?}"
+    Sessions.open(token, w, now_s())
+    http.Response.json(200, w).with_header("set-cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_S")
 }
 
 /// A session first, then BF_PASSWORD, then this machine's own user while nobody has an account.
@@ -484,6 +515,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/tidy/shows", 39),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
+        (.Post, "/api/setup", SETUP_ROUTE),
         (.Get, "/api/about", 67),
         (.Post, "/api/logout", 41),
         (.Get, "/api/me", 42),
@@ -532,7 +564,7 @@ fn guarded(req: http.Request, folders: Folders, password: str, hook: bool) -> ht
     if accounts && req.route_id() == LOGIN_ROUTE && !bare { return log_in(req)? }
     if accounts && req.route_id() == LOGIN_END_ROUTE && !bare { return log_in_end(req)? }
     let .Some(w) = who else {
-        if !accounts && password.is_empty() { return http.Response.text(403, move "Open this page as localhost, or set BF_PASSWORD.") }
+        if !accounts && password.is_empty() { return unclaimed(req, folders, nobody)? }
         let r = http.Response.text(401, move "Log in first.")
         // The browser's own password box is only for BF_PASSWORD.
         return if accounts { r } else { r.with_header("www-authenticate", "Basic realm=\"bloodflow\"") }

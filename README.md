@@ -23,11 +23,11 @@ A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own an
 
 The image is `ghcr.io/turdutra/bloodflow:latest`, for 64-bit Intel and AMD processors from about 2013 on.
 
-Copy [deploy/compose.yaml](deploy/compose.yaml) and edit it: the password, your time zone, the media folder and the user that owns it. Start it with `docker compose up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there.
+Copy [deploy/compose.yaml](deploy/compose.yaml) and edit it: your time zone, the two folders and the user that owns your media. Start it with `docker compose up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there.
 
 To build it yourself, use `docker build --pull --no-cache -t bloodflow .` Without those two options Docker may reuse an old FFmpeg.
 
-Open `http://your-server:19200`. The browser asks for a login: any name, and the password from the file. Add an account under **Users**, then take `BF_PASSWORD` out of the file and restart.
+Open `http://your-server:19200` and create your admin account. Do that soon: until then, anyone on your network could. The page offers it for an hour after a start, and only when opened by IP address or by a local name; restart BloodFlow to get another hour.
 
 **Mount the folder that holds both downloads and library once**, not as two mounts. Hard links cannot cross mounts, even within one dataset.
 
@@ -40,7 +40,7 @@ Open `http://your-server:19200`. The browser asks for a login: any name, and the
 | `BF_DATA` | Database, logs, trash and temporary files | `/data` |
 | `BF_HOST` | `127.0.0.1`, or `0.0.0.0` to open it to the network | `127.0.0.1`, in the image `0.0.0.0` |
 | `BF_PORT` | Port of the web page | `19200` |
-| `BF_PASSWORD` | A password for full access without an account, at least 10 characters | none |
+| `BF_PASSWORD` | Not needed normally: full access without an account, for example after losing your password. At least 10 characters | none |
 | `BF_PASSWORD_FILE` | A file that holds it instead, so that your scripts cannot read it | none |
 | `BF_SANDBOX` | `off` runs programs without the sandbox | on |
 | `BF_PARSER_MB` | Most memory for one such program, in MB | no limit |
@@ -48,7 +48,7 @@ Open `http://your-server:19200`. The browser asks for a login: any name, and the
 | `BF_WORKERS` | Files processed at once | `1` |
 | `BF_GPU_JOBS`, `BF_CPU_JOBS` | Video encodes at once on the graphics card, and on the processor. Other files wait their turn | no limit |
 
-Opened to the network, it refuses to start without a password or an account, because flows can run programs.
+Lost your password? Set `BF_PASSWORD`, restart, log in with any name, give your account a new password under **Users**, and take it out again.
 
 ## Good to know
 
