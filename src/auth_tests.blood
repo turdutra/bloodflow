@@ -162,11 +162,18 @@ test "a new server is claimed once, soon, and by nobody from outside" {
             put_setting("setup_until", "${now_s() + 100}")?
             assert http.call(.Post, "/api/setup", "${POST_HEAD}host: evil.example\r\n", me).status == 403
             assert http.call(.Post, "/api/setup", "host: 192.168.1.10\r\n", me).status == 401
-            // Nothing else answers, however the request is made.
-            for r in route_list() {
-                if r.2 == 0 || r.2 == SETUP_ROUTE || r.2 == HOOK_ROUTE { continue }
-                assert http.call(r.0, sample(r.1), home, "{}").status == 401
+            // Nothing else answers, not even to someone who claims to be on this machine, during the hour or after.
+            for until in [now_s() + 100, now_s() - 1] {
+                put_setting("setup_until", "$until")?
+                for r in route_list() {
+                    if r.2 == 0 || r.2 == SETUP_ROUTE || r.2 == HOOK_ROUTE { continue }
+                    for name in ["192.168.1.10:19200", "localhost", "127.0.0.1:19200", "[::1]"] {
+                        let s = http.call(r.0, sample(r.1), "${POST_HEAD}host: $name\r\n", "{}").status
+                        assert s == 401 || s == 403
+                    }
+                }
             }
+            put_setting("setup_until", "${now_s() + 100}")?
             assert http.call(.Get, "/", "host: 192.168.1.10\r\n").status == 200
             assert http.call(.Post, "/api/setup", home, r#"{"name":"Boss","password":"short"}"#).status == 422
             assert user_count()? == 0

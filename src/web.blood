@@ -458,7 +458,9 @@ fn who_is(req: http.Request, password: str) -> Option<Who> needs { sql.Db, Sessi
         if req.header("authorization").is_some() { note_failed() }
         return .None
     }
-    if user_count()? == 0 && local_host(req.header("host") ?? "") { return .Some(Who { id: 0, name: "local", role: ADMIN }) }
+    // Only when the server listens to this machine alone. Open to the network, anybody can write
+    // "localhost" in a request, so there the first account has to be made instead.
+    if user_count()? == 0 && setup_until()? == 0 && local_host(req.header("host") ?? "") { return .Some(Who { id: 0, name: "local", role: ADMIN }) }
     .None
 }
 
