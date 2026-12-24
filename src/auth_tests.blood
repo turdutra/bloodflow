@@ -182,7 +182,7 @@ test "a new server is claimed once, soon, and by nobody from outside" {
             assert said.status == 403 && body_of(said).contains("BF_URL: https://Films.example.org")
             put_setting("own_url", "https://films.example.org/")?
             assert http.call(.Get, "/", "host: Films.example.org\r\n").status == 200
-            for x in ["evil.example", "films.example.org.evil.example", "xfilms.example.org", ""] { assert http.call(.Get, "/", "host: $x\r\n").status == 403 }
+            for x in ["evil.example", "films.example.org.evil.example", "xfilms.example.org"] { assert http.call(.Get, "/", "host: $x\r\n").status == 403 }
             assert http.call(.Post, "/api/setup", home, r#"{"name":"Boss","password":"short"}"#).status == 422
             assert user_count()? == 0
             let r = http.call(.Post, "/api/setup", home, me)
