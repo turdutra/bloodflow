@@ -19,8 +19,21 @@ pub fn report() -> Report needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let shift = std.sys.Clock.zone_offset(wall) ?? 0
     let first = (wall.ns / 1_000_000_000 + shift) / 86_400 - 29
     Report {
-        libraries: sql"SELECT l.name AS name, COALESCE(SUM(f.status = 'done'), 0) AS done, COALESCE(SUM(f.status = 'failed'), 0) AS failed, COALESCE(SUM(CASE WHEN f.status = 'done' THEN f.size_before ELSE 0 END), 0) AS before, COALESCE(SUM(CASE WHEN f.status = 'done' THEN f.size_after ELSE 0 END), 0) AS after, COALESCE(SUM(CASE WHEN f.status = 'done' THEN f.finished - f.started ELSE 0 END), 0) AS seconds FROM libraries l LEFT JOIN files f ON f.library_id = l.id GROUP BY l.id, l.name ORDER BY l.name".query_as<LibraryTotal>()?,
+        libraries: library_totals()?,
         days: sql"SELECT (finished + $shift) / 86400 AS day, SUM(status = 'done') AS done, SUM(status = 'failed') AS failed, SUM(CASE WHEN status = 'done' THEN size_before - size_after ELSE 0 END) AS saved FROM files WHERE status IN ('done', 'failed') AND (finished + $shift) / 86400 >= $first GROUP BY day ORDER BY day".query_as<DayTotal>()?,
         reasons: sql"SELECT reason, count(*) AS files FROM files WHERE status = 'failed' GROUP BY reason ORDER BY files DESC, reason LIMIT 20".query_as<Reason>()?,
     }
+}
+
+@derive(sql.Row) struct Total { library_id: i64, done: i64, failed: i64, before: i64, after: i64, seconds: i64 }
+
+/// Added up without joining the two tables: for a join the database keeps every file in memory.
+fn library_totals() -> Vec<LibraryTotal> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT library_id, SUM(status = 'done') AS done, SUM(status = 'failed') AS failed, SUM(CASE WHEN status = 'done' THEN size_before ELSE 0 END) AS before, SUM(CASE WHEN status = 'done' THEN size_after ELSE 0 END) AS after, SUM(CASE WHEN status = 'done' THEN finished - started ELSE 0 END) AS seconds FROM files GROUP BY library_id".query_as<Total>()?
+    let out: Vec<LibraryTotal> = []
+    for l in libraries()? {
+        let x = all.find({ x => x.library_id == l.id })
+        out.push(if x is .Some(y) { LibraryTotal { name: l.name.clone(), done: y.done, failed: y.failed, before: y.before, after: y.after, seconds: y.seconds } } else { LibraryTotal { name: l.name.clone(), done: 0, failed: 0, before: 0, after: 0, seconds: 0 } })
+    }
+    out
 }

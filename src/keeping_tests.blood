@@ -175,3 +175,24 @@ test "the next file goes by priority, then by age, and skips what may not run" {
         assert claim()?.is_none()
     }
 }
+
+test "a scan finds files at every depth once, and reports add up per library" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/a.txt", "lib/x/b.txt", "lib/x/y/z/c.txt", "lib/.hidden/d.txt", "lib/x/.e.txt", "lib/f.jpg", "out/g.txt"])?
+        std.sys.Fs.symlink(t.join("out")?, t.join("lib/link")?)?
+        std.sys.Fs.symlink(t.join("lib")?, t.join("lib/x/loop")?)?
+        let f = Folders.under(t.join("data")?)
+        let l = set_up(t.join("lib")?, chain([node("a", "input.file", [])]))?
+        assert scan(l, f)? == 3
+        let _ = save_library(Library { id: 0, name: "another", ..l.clone() })?
+        let ids = [x.id for x in files("")?]
+        finish(ids[0], "done", "", t.join("lib/a.txt")?, 1, 1, 1)?
+        finish(ids[1], "failed", "why", t.join("lib/x/b.txt")?, 1, 1, 1)?
+        let r = report()?
+        assert r.libraries.len() == 2 && r.libraries[0].name == "another" && r.libraries[0].done == 0
+        assert r.libraries[1].done == 1 && r.libraries[1].failed == 1 && r.libraries[1].before > 0 && r.libraries[1].after == 1
+        assert r.reasons[0].reason == "why"
+    }
+}

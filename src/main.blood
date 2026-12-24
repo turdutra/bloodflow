@@ -19,6 +19,8 @@ pub fn main() -> u8 {
         try {
             f.create()?
             provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{ busy_ms: 60_000 }) } {
+                // 4 MB of database pages in memory instead of 16: with 50,000 files it was just as fast.
+                sql.sqlite.Sqlite.pragma_exec("cache_size = -4000")?
                 let _ = sql.migrate(migrations())?
                 if open && password.is_empty() && user_count()? == 0 {
                     std.sys.Stdio.eprintln("BF_HOST=0.0.0.0 needs BF_PASSWORD or a user account: flows can run programs, so an open page would let anyone on the network do that")

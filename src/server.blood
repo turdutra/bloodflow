@@ -16,21 +16,6 @@ pub fn Folders.create(f: Folders) needs { std.sys.Fs } fails { std.sys.IoError }
 
 pub fn log_path(f: Folders, id: i64) -> str { std.path.join(f.logs, "$id.log") }
 
-/// Every regular file under `root`. Links and hidden names are skipped, so a loop cannot happen.
-pub fn walk(root: str) -> Vec<str> needs { std.sys.Fs, Jobs } {
-    let found: Vec<str> = []
-    let dirs: Vec<str> = [root.clone()]
-    while dirs.len() > 0 && !Jobs.stopping() {
-        let dir = dirs.pop() ?? ""
-        for e in (std.sys.Fs.list(dir) ?? []) {
-            if e.name.starts_with(".") { continue }
-            if e.kind is .Dir { dirs.push(std.path.join(dir, e.name)) }
-            if e.kind is .File { found.push(std.path.join(dir, e.name)) }
-        }
-    }
-    found
-}
-
 /// The folders directly inside `root`, for libraries whose items are folders.
 fn folders_in(root: str) -> Vec<str> needs { std.sys.Fs } {
     [std.path.join(root, e.name) for e in (std.sys.Fs.list(root) ?? []) if e.kind is .Dir && !e.name.starts_with(".")]
@@ -41,22 +26,40 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
     let queued: u64 = 0
     let found: Vec<Found> = []
     let shared = linked_targets()?
-    for path in (if l.folders { folders_in(l.path) } else { walk(l.path) }) {
-        // Still seeding: a flow would only make a second copy.
-        if shared.contains(path) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
-        // The app's own folders may sit inside a library.
-        if path.starts_with("${f.data}/") { continue }
-        if !l.folders && !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
-        if skip is .Some(m) { if regex.is_match(m, path) { continue } }
-        let (size, mtime) = measure(path)
-        if size == 0 || now_s() - mtime < l.settle_s { continue }
-        found.push(Found { path: path.clone(), size, mtime })
-        if found.len() >= 200 {
-            queued += offer_all(l, found)?
-            found = []
+    // One folder at a time, so a large library is never in memory as a whole. Links and hidden names
+    // are skipped, so a loop cannot happen.
+    let dirs: Vec<str> = [l.path.clone()]
+    while !dirs.is_empty() && !Jobs.stopping() {
+        let dir = dirs.pop() ?? ""
+        let items = if l.folders { folders_in(dir) } else { files_and_folders(dir, mut dirs) }
+        for path in items {
+            // Still seeding: a flow would only make a second copy.
+            if shared.contains(path) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
+            // The app's own folders may sit inside a library.
+            if path.starts_with("${f.data}/") { continue }
+            if !l.folders && !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
+            if skip is .Some(m) { if regex.is_match(m, path) { continue } }
+            let (size, mtime) = measure(path)
+            if size == 0 || now_s() - mtime < l.settle_s { continue }
+            found.push(Found { path: path.clone(), size, mtime })
+            if found.len() >= 200 {
+                queued += offer_all(l, found)?
+                found = []
+            }
         }
     }
     queued + offer_all(l, found)?
+}
+
+/// The files directly inside `dir`; its folders go on the list of those still to visit.
+fn files_and_folders(dir: str, mut dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (std.sys.Fs.list(dir) ?? []) {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { dirs.push(std.path.join(dir, e.name)) }
+        if e.kind is .File { out.push(std.path.join(dir, e.name)) }
+    }
+    out
 }
 
 struct Found { path: str, size: i64, mtime: i64 }
