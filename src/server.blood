@@ -55,7 +55,10 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
             }
         }
     }
-    queued + offer_all(l, found)?
+    queued += offer_all(l, found)?
+    // An unreadable folder has shown nothing yet.
+    if l.first_look && !Jobs.stopping() && (try { std.sys.Fs.list(l.path)?; true } catch { _ => false }) { looked(l)? }
+    queued
 }
 
 /// The files directly inside `dir`; its folders go on the list of those still to visit.
@@ -72,16 +75,23 @@ fn files_and_folders(dir: str, mut dirs: Vec<str>) -> Vec<str> needs { std.sys.F
 struct Found { path: str, size: i64, mtime: i64 }
 
 /// Many files in one write: on a busy disk each write may have to wait.
-fn offer_all(l: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn offer_all(l: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if all.is_empty() { return 0 }
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } { offer_each(l, all)? }
     })?
 }
 
-fn offer_each(l: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn offer_each(given: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let n: u64 = 0
-    for x in all { if offer(l, x.path, x.size, x.mtime)? { n += 1 } }
+    // As it is now: a long scan must not go by a setting that was changed since it began.
+    let .Some(l) = libraries()?.find({ x => x.id == given.id }) else { return 0 }
+    let first = l.only_new && l.first_look
+    let torrents = if first { torrent_targets()? } else { Set.new<str>() }
+    for x in all {
+        if l.only_new && !first && renamed(l, x.path, x.size, x.mtime)? { continue }
+        if offer(l, x.path, x.size, x.mtime, first && !torrents.contains(x.path))? { n += 1 }
+    }
     n
 }
 
@@ -96,7 +106,8 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
         let now_asked = Jobs.take_scan()
         for l in (libraries() ?? []) {
             let due = now_s() - (last.get_cloned(l.id) ?? 0) >= l.scan_s
-            if !l.enabled || !(due || now_asked) { continue }
+            // A library that is off still notes what is there, so that this means the day it was added.
+            if !(l.enabled || l.first_look) || !(due || now_asked) { continue }
             let n = try { scan(l, f)? } catch { e => {
                 std.sys.Stdio.eprintln("scan of ${l.name} failed: ${std.text.show(e)}")
                 0

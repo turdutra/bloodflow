@@ -198,7 +198,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         6 => http.Response.json(200, libraries()?),
         7 => {
-            let id = save_library(read_library(req)?)?
+            let id = store_library(read_library(req)?)?
             Jobs.ask_scan()
             http.Response.json(200, Saved { id })
         },

@@ -26,9 +26,13 @@ pub struct Library {
     folders: bool = false,
     /// Values for the flow, one per line: `size = 1080` stands for {size} in its steps.
     given: str = "",
+    /// Files that are there already are left alone: they get the status `left`, and only what comes later runs.
+    only_new: bool = false,
+    /// The next scan still has to note what is there already. Set by `save_library`, whatever is passed in.
+    first_look: bool = false,
 }
 
-/// `status` is queued, processing, done, failed or cancelled.
+/// `status` is queued, processing, done, failed, cancelled, or left: there before its library began.
 @derive(sql.Row, std.Json)
 pub struct FileRow {
     id: i64,
@@ -156,6 +160,11 @@ CREATE TABLE past(library_id INTEGER PRIMARY KEY, done INTEGER NOT NULL DEFAULT 
         sql.Migration { version: 18, name: "values a library gives its flow", up: r#"
 ALTER TABLE libraries ADD COLUMN given TEXT NOT NULL DEFAULT '';
 "# },
+        sql.Migration { version: 19, name: "libraries that only take new files", up: r#"
+ALTER TABLE libraries ADD COLUMN only_new INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE libraries ADD COLUMN first_look INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX files_by_looks ON files(mtime_seen, size_seen);
+"# },
     ]
 }
 
@@ -225,14 +234,30 @@ pub fn delete_flow(id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn libraries() -> Vec<Library> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given FROM libraries ORDER BY name".query_as<Library>()?
+    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look FROM libraries ORDER BY name".query_as<Library>()?
+}
+
+/// Saves a library in one go with what its setting for older files means for those it knows.
+pub fn store_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { save_library(l)? }
+    })?
 }
 
 pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
     if l.id == 0 {
-        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}) RETURNING id".returning_one<IdRow>()?.id
+        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}, ${l.only_new}, ${l.only_new}) RETURNING id".returning_one<IdRow>()?.id
     }
-    let _ = sql"UPDATE libraries SET name = ${l.name}, path = ${l.path}, flow_id = ${l.flow_id}, enabled = ${l.enabled}, extensions = ${l.extensions}, exclude = ${l.exclude}, settle_s = ${l.settle_s}, scan_s = ${l.scan_s}, priority = ${l.priority}, schedule = ${l.schedule}, folders = ${l.folders}, given = ${l.given} WHERE id = ${l.id}".exec()?
+    let look = false
+    if libraries()?.find({ x => x.id == l.id }) is .Some(old) {
+        // Another folder or other extensions bring older files into view, which must not pass for new ones.
+        let wider = old.path != l.path || old.extensions != l.extensions || old.exclude != l.exclude || old.folders != l.folders
+        look = l.only_new && (old.first_look || !old.only_new || wider)
+        // What waits and has never run is left alone from now on, except a film whose torrent waits for it.
+        if l.only_new && !old.only_new { let _ = sql"UPDATE files SET status = 'left' WHERE library_id = ${l.id} AND status = 'queued' AND started = 0 AND path NOT IN (SELECT target FROM torrent_links)".exec()? }
+        if !l.only_new && old.only_new { let _ = sql"UPDATE files SET status = 'queued', hold = 0, priority = ${l.priority} WHERE library_id = ${l.id} AND status = 'left'".exec()? }
+    }
+    let _ = sql"UPDATE libraries SET name = ${l.name}, path = ${l.path}, flow_id = ${l.flow_id}, enabled = ${l.enabled}, extensions = ${l.extensions}, exclude = ${l.exclude}, settle_s = ${l.settle_s}, scan_s = ${l.scan_s}, priority = ${l.priority}, schedule = ${l.schedule}, folders = ${l.folders}, given = ${l.given}, only_new = ${l.only_new}, first_look = $look WHERE id = ${l.id}".exec()?
     l.id
 }
 
@@ -243,16 +268,45 @@ pub fn delete_library(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM libraries WHERE id = $id".exec()?
 }
 
-/// Queues a file the first time it is seen, and again when it has changed since it was handled.
-pub fn offer(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// The first scan is over: what turns up from now on is new. Not if the library was changed meanwhile.
+pub fn looked(l: Library) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE libraries SET first_look = 0 WHERE id = ${l.id} AND path = ${l.path} AND extensions = ${l.extensions} AND exclude = ${l.exclude} AND folders = ${l.folders}".exec()?
+}
+
+@derive(sql.Row) struct Target { target: str }
+
+/// Every library file made from a torrent. Their torrents wait until they have been through a flow.
+pub fn torrent_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out = Set.new<str>()
+    for x in sql"SELECT target FROM torrent_links".query_as<Target>()? { let _ = out.insert(x.target.clone()) }
+    out
+}
+
+@derive(sql.Row) struct LeftRow { id: i64, path: str }
+
+/// A file left alone that merely got another name or folder keeps its place, instead of passing for new.
+pub fn renamed(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if sql"SELECT 1 FROM files WHERE path = $path".scalar_opt<i64>()?.is_some() { return false }
+    for x in sql"SELECT id, path FROM files INDEXED BY files_by_looks WHERE mtime_seen = $mtime AND size_seen = $size AND status = 'left' AND library_id = ${l.id} LIMIT 50".query_as<LeftRow>()? {
+        if exists(x.path) { continue }
+        let _ = sql"UPDATE files SET path = $path, gone = 0 WHERE id = ${x.id}".exec()?
+        return true
+    }
+    false
+}
+
+/// Queues a file the first time it is seen, and again when it has changed since it was handled. With
+/// `leave`, a file seen for the first time is only noted.
+pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
     if sql"SELECT id, status, size_seen, mtime_seen FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
         if s.status == "processing" || (s.size_seen == size && s.mtime_seen == mtime) { return false }
         let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', hold = 0, crashes = 0, added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
         return s.status != "queued"
     }
-    let _ = sql"INSERT INTO files(library_id, path, status, priority, size_seen, mtime_seen, size_before, added) VALUES(${l.id}, $path, 'queued', ${l.priority}, $size, $mtime, $size, $now)".exec()?
-    true
+    let status = if leave { "left" } else { "queued" }
+    let _ = sql"INSERT INTO files(library_id, path, status, priority, size_seen, mtime_seen, size_before, added) VALUES(${l.id}, $path, $status, ${l.priority}, $size, $mtime, $size, $now)".exec()?
+    !leave
 }
 
 /// Takes the next file. Two workers may look at the same one, but only one of them gets it.

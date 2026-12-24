@@ -1,0 +1,87 @@
+/// Libraries that leave alone what was there before them.
+namespace bloodflow
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { StepError } {
+    try {
+        std.sys.Fs.make_dir_all(parent_dir(path))?
+        std.sys.write_text(path, text)?
+    } catch { e => fail io_step(e, "could not write $path") }
+}
+
+fn state_of(path: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT status FROM files WHERE path = $path".scalar_opt<str>()? ?? "" }
+fn how_many(status: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM files WHERE status = $status".scalar<i64>()? }
+fn as_saved(id: i64) -> Library needs { sql.Db } fails { sql.Error } { libraries()?.find({ x => x.id == id }) ?? Library { name: "", path: "", flow_id: 0 } }
+
+test "only files that come later run, however the older ones are renamed" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let flow = save_flow(FlowRow { id: 0, name: "f", doc: "{}" })?
+        for x in ["one", "two", "sub/three"] { write_file(t.join("lib/$x.mkv")?, "film $x")? }
+        write_file(t.join("lib/clip.avi")?, "clip")?
+        // Off at first, which must not make them new later.
+        let id = store_library(Library { name: "films", path: t.join("lib")?, flow_id: flow, settle_s: 0, extensions: "mkv", only_new: true, enabled: false })?
+        assert as_saved(id)?.first_look
+        assert scan(as_saved(id)?, f)? == 0
+        assert how_many("left")? == 3 && how_many("queued")? == 0 && !as_saved(id)?.first_look
+        let _ = store_library(Library { enabled: true, ..as_saved(id)? })?
+        assert !as_saved(id)?.first_look && scan(as_saved(id)?, f)? == 0
+        // Something new, an old one with another name, and an old one replaced by a better version.
+        write_file(t.join("lib/new.mkv")?, "a new film")?
+        std.sys.Fs.make_dir_all(t.join("lib/Three")?)?
+        std.sys.Fs.rename(t.join("lib/sub/three.mkv")?, t.join("lib/Three/Three (2003).mkv")?)?
+        write_file(t.join("lib/two.mkv")?, "a much better version of two")?
+        assert scan(as_saved(id)?, f)? == 2
+        assert state_of(t.join("lib/new.mkv")?)? == "queued" && state_of(t.join("lib/two.mkv")?)? == "queued"
+        assert state_of(t.join("lib/Three/Three (2003).mkv")?)? == "left" && state_of(t.join("lib/one.mkv")?)? == "left"
+        // Another kind of file comes into view: the ones there are old as well.
+        let _ = store_library(Library { extensions: "mkv,avi", ..as_saved(id)? })?
+        assert as_saved(id)?.first_look && scan(as_saved(id)?, f)? == 0 && state_of(t.join("lib/clip.avi")?)? == "left"
+        write_file(t.join("lib/later.avi")?, "a later clip")?
+        assert scan(as_saved(id)?, f)? == 1
+        // A single old one can still be sent through by hand.
+        let one = sql"SELECT id FROM files WHERE path = ${t.join("lib/one.mkv")?}".scalar<i64>()?
+        assert set_queued(one)? == 1 && scan(as_saved(id)?, f)? == 0 && state_of(t.join("lib/one.mkv")?)? == "queued"
+    }
+}
+
+test "changing one's mind works in both directions, and spares what torrents wait for" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let flow = save_flow(FlowRow { id: 0, name: "f", doc: "{}" })?
+        for x in ["a", "b", "c", "linked"] { write_file(t.join("lib/$x.mkv")?, "film $x")? }
+        let id = store_library(Library { name: "films", path: t.join("lib")?, flow_id: flow, settle_s: 0 })?
+        assert scan(as_saved(id)?, f)? == 4
+        let ran = claim()?.is_some()
+        assert ran && requeue_interrupted()? == 1
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('h', '/dl/linked.mkv', ${t.join("lib/linked.mkv")?}, 1, 1, 1)".exec()?
+        // One has begun before, and one belongs to a torrent: both go on.
+        let _ = store_library(Library { only_new: true, ..as_saved(id)? })?
+        assert how_many("left")? == 2 && how_many("queued")? == 2 && state_of(t.join("lib/linked.mkv")?)? == "queued"
+        assert scan(as_saved(id)?, f)? == 0
+        let _ = store_library(Library { only_new: false, ..as_saved(id)? })?
+        assert how_many("left")? == 0 && how_many("queued")? == 4 && !as_saved(id)?.first_look
+        // Saving again without a change must not touch anything.
+        let _ = store_library(as_saved(id)?)?
+        assert how_many("queued")? == 4
+    }
+}
+
+test "an unreadable folder does not end the first look" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let flow = save_flow(FlowRow { id: 0, name: "f", doc: "{}" })?
+        let id = store_library(Library { name: "films", path: t.join("away")?, flow_id: flow, settle_s: 0, only_new: true })?
+        assert scan(as_saved(id)?, f)? == 0 && as_saved(id)?.first_look
+        write_file(t.join("away/old.mkv")?, "old")?
+        assert scan(as_saved(id)?, f)? == 0 && !as_saved(id)?.first_look && how_many("left")? == 1
+    }
+}
