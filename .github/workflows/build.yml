@@ -1,0 +1,52 @@
+# Tests every change, and rebuilds the image each week so that it carries the latest FFmpeg fixes.
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run all tests in Debian, as in the image
+        run: |
+          docker run --rm -v "$PWD:/src:ro" debian:trixie bash -euc '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends ca-certificates curl git clang lld ffmpeg python3 tzdata libarchive-tools poppler-utils libimage-exiftool-perl >/dev/null
+            useradd -m tester && cp -r /src /home/tester/src && chown -R tester /home/tester/src
+            su tester -c "cd ~/src && sh tools/install-blood.sh && tools/test.sh"'
+  image:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --pull --no-cache -t "$IMAGE:latest" .
+      - run: tools/smoke.sh "$IMAGE:latest"
+      - name: Publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "$IMAGE:latest" "$IMAGE:$(date -u +%Y.%m.%d)"
+          docker push --all-tags "$IMAGE"
