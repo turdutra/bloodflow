@@ -76,7 +76,7 @@ If something breaks, please open an issue with the file's log, which you can rea
 ## Work on it
 
 ```sh
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.20/tools/install/install.sh | sh   # Blood, needs clang and lld
+tools/install-blood.sh                             # Blood itself; needs curl, clang and lld
 tools/test.sh                                      # builds the sandbox, then runs all tests
 blood build bloodflow.main -o build/bloodflow
 PATH=$PWD/build:$PATH BF_DATA=/tmp/bloodflow bloodflow
