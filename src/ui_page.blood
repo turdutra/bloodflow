@@ -42,7 +42,8 @@ p{margin:0 0 12px}
 #nav a[aria-current]{background:var(--on);color:var(--ink)}
 #nav a.brand{padding:0 8px 14px;color:var(--ink);font-size:17px;font-weight:650;letter-spacing:-.01em;background:none}
 .brand svg{width:38px;height:31px;flex:none;transition:filter .6s}
-.live .brand svg{filter:drop-shadow(0 0 7px #e01530)}
+.head .mark{display:none}
+.live .mark{filter:drop-shadow(0 0 7px #e01530)}
 .icon{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .badge{margin-left:auto;min-width:20px;padding:0 6px;border-radius:10px;background:var(--bad);color:#251500;font-size:12px;font-weight:600;text-align:center}
 #foot{margin-top:auto;padding:10px 11px 0;border-top:1px solid var(--line);color:var(--dim);font-size:12.5px}
@@ -176,7 +177,7 @@ input[type=checkbox]{min-height:0;width:20px;height:20px;vertical-align:-4px}
 #nav .icon{width:23px;height:23px}
 #nav .badge{position:absolute;top:0;left:calc(50% + 5px);min-width:17px;padding:0 4px;font-size:10.5px;line-height:16px}
 .up{width:42px;height:42px}
-.head{min-height:42px}.head h1{font-size:21px}
+.head{min-height:42px}.head .mark{display:block;width:40px;height:33px;flex:none}.head h1{font-size:21px}
 .row>.go{padding:12px 2px}
 .find{max-width:none}
 .switch{min-height:0;width:46px;height:27px;border-radius:14px}.switch::after{width:21px;height:21px}.switch[aria-checked=true]::after{transform:translateX(19px)}
@@ -274,6 +275,14 @@ const footText=()=>{const c=countsOf();return state.counts?`${state.paused?'Paus
 const countsOf=()=>Object.fromEntries((state.counts||[]).map(x=>[x.status,x.files]));
 function svgOf(box,html,cls){const t=document.createElement('template');t.innerHTML=`<svg class="${cls}" viewBox="${box}" aria-hidden="true">${html}</svg>`;return t.content.firstChild}
 const icon=id=>svgOf('0 0 24 24',`<path d="${ICONS[id]}"/>`,'icon'),mark=()=>svgOf('384 203 766 624',$('#logo').innerHTML,'mark');
+// The logo's liquid sloshes while a file runs, and settles into its drawn shape when nothing does.
+const REST=[[524,606],[586,606],[682,592],[784,635],[920,593],[1011,601]];let swell=0,sloshing=false;
+function slosh(){if(sloshing||matchMedia('(prefers-reduced-motion:reduce)').matches)return;sloshing=true;let before=performance.now();const drawn=$('#logo path[d^="M524 606"]').getAttribute('d');
+const rest=x=>{let i=1;while(i<REST.length-1&&x>REST[i][0])i++;const[a,b]=[REST[i-1],REST[i]],k=(1-Math.cos(Math.PI*Math.min(1,(x-a[0])/(b[0]-a[0]))))/2;return a[1]+(b[1]-a[1])*k};
+const frame=now=>{const t=now/1000,on=document.body.classList.contains('live');swell+=((on?1:0)-swell)*Math.min(1,(now-before)/(on?700:1100));before=now;const over=!on&&swell<.01;if(over)swell=0;
+const y=x=>{const m=Math.sin((x-524)/487*Math.PI);return rest(x)*(1-swell)+swell*(604+(9+19*m)*Math.sin(x/78-t*2.6)+(4+9*m)*Math.sin(x/41+t*3.7)+16*m*Math.sin(t*1.5))};let d='M524 '+y(524).toFixed(1);for(let x=544;x<1011;x+=20)d+=`L${x} ${y(x).toFixed(1)}`;d=over?drawn:d+`L1011 ${y(1011).toFixed(1)}V656h-58c-62 0-76 81-185 81s-123-81-185-81h-59z`;
+for(const s of document.querySelectorAll('.mark')){const g=s.querySelector('g:last-child');g.querySelector('path').setAttribute('d',d);[...g.querySelectorAll('circle')].forEach((c,i)=>{const x0=i?835:780,y0=i?544:577,k=i?1.3:1;c.setAttribute('cx',x0+swell*7*Math.sin(t*1.3*k));c.setAttribute('cy',over?y0:y0*(1-swell)+swell*Math.max(530,y(x0)-(i?72:46)+9*Math.sin(t*2.1*k)))})}
+if(over)sloshing=false;else requestAnimationFrame(frame)};requestAnimationFrame(frame)}
 
 // Shows the page the address names. It is built out of sight, so the old one stays until the new one is ready.
 async function show(scroll=0,quiet=false){if(!me)return;const mine=++turn,path=here().split('/').filter(Boolean),[place='home',part='',id='',more='']=path;const p=PLACES.find(x=>x[0]===place&&me.role>=x[2]);if(!p){history.replaceState(null,'','#/home');last='home';return show()}
@@ -285,7 +294,7 @@ const refresh=()=>{const a=document.activeElement;if(a&&$('#main').contains(a)&&
 const later=(ms=1500)=>{const at=here();setTimeout(()=>here()===at&&refresh(),ms)};
 
 let beat=0;
-async function poll(){if(me&&!document.hidden)try{const before=JSON.stringify(state.counts);state=await api('state');document.body.classList.toggle('live',state.running.length>0);const f=$('#foot');if(f)f.textContent=footText();const changed=before!==undefined&&before!==JSON.stringify(state.counts);
+async function poll(){if(me&&!document.hidden)try{const before=JSON.stringify(state.counts);state=await api('state');document.body.classList.toggle('live',state.running.length>0);if(state.running.length)slosh();const f=$('#foot');if(f)f.textContent=footText();const changed=before!==undefined&&before!==JSON.stringify(state.counts);
 if(changed||beat++%30===0){await attention();drawNav()}if(live)await live(changed)}catch(e){if(me&&e.message!=='Log in first.')say('The server is not answering.')}setTimeout(poll,2000)}
 const seenFailures=()=>Number(localStorage.getItem('seenFailures')||0);
 const attention=async()=>{home=await api('home?since='+seenFailures())};
@@ -302,7 +311,7 @@ if(waitingTorrents())asks.push(row({to:'torrents/downloads/review',title:many(wa
 if(admin)for(const l of libs.filter(l=>l.enabled))for(const n of asksFor(l.flow_id,fl).filter(n=>!readGiven(l.given).has(n)))asks.push(row({to:'automation/libraries/'+l.id,title:`${l.name} needs a value for ${n}`,sub:'Until then its files fail',warn:true}));
 const first=admin&&!libs.length?[h('h2',{},'Getting started'),rows([row({to:'automation/flows/new',title:fl.length?'1. A flow is ready':'1. Make a flow',sub:fl.length?many(fl.length,'flow'):'Start from a template, or import from FileFlows'}),row({to:'automation/libraries/new',title:'2. Add a library',sub:'A folder whose files go through a flow'})])]:null;
 const sum=k=>r.days.reduce((n,d)=>n+d[k],0),all=state.saved||{before:0,after:0};
-fill(box,head('Home',{},me.role>1?[pause,button('Scan',async()=>{await api('scan',{});say('Looking for new files.')})]:null),now,asks.length?[h('h2',{},'Needs you'),rows(asks)]:null,first,
+fill(box,head([mark(),h('h1',{},'Home')],{},me.role>1?[pause,button('Scan',async()=>{await api('scan',{});say('Looking for new files.')})]:null),now,asks.length?[h('h2',{},'Needs you'),rows(asks)]:null,first,
 r.days.length?[h('h2',{},'Last 30 days'),h('div',{className:'sums'},h('div',{},h('b',{},size(sum('saved'))),h('span',{className:'dim small'},'saved')),h('div',{},h('b',{},String(sum('done'))),h('span',{className:'dim small'},'files done')),all.before>all.after?h('div',{},h('b',{},Math.round(100-all.after/all.before*100)+'%'),h('span',{className:'dim small'},'smaller, over all time')):null),bars(r.days),h('p',{},link('home/numbers','All numbers'))]:null,
 home.recent.length?[h('h2',{},'Just finished'),rows(home.recent.map(f=>fileRow(f,libs,'done')))]:null);
 live=changed=>{drawNow();if(changed)return refresh()}}
@@ -639,4 +648,4 @@ async function start(){me=await api('me');elements=await api('elements');documen
 "####
 
 /// Of the script in the page. The browser runs this one and no other.
-pub const UI_SCRIPT_SHA256: str = "fVkDSlsNegpmBFEQt7Gj97R6YXMuWuQAlp1EPT691Mg="
+pub const UI_SCRIPT_SHA256: str = "arGPJHBVxx3v5icFx0Shs2lGLI/y43lTRnl1VNCG1qk="
