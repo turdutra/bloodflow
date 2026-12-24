@@ -257,13 +257,14 @@ pub fn claim() -> Option<FileRow> needs { sql.Db, std.sys.Clock } fails { sql.Er
     .None
 }
 
-/// The first file of the highest priority. Asked in this order, both questions are answered from the
+/// The first file of the highest priority. The index named here is in the order of the ids; asking for
+/// that order in words makes the database walk past every finished file. Asked in this order, both questions are answered from the
 /// index; sorting the whole queue for each file took 90 ms with 10,000 of them.
 fn next_queued(ids: Vec<i64>) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
     let priority = sql"SELECT priority FROM files WHERE status = 'queued' ORDER BY priority DESC LIMIT 1".scalar_opt<i64>()?
     while priority is .Some(p) {
-        let first = sql"SELECT id FROM files WHERE status = 'queued' AND priority = $p AND hold <= $now AND library_id IN ${sql.list(ids)} ORDER BY id LIMIT 1".scalar_opt<i64>()?
+        let first = sql"SELECT id FROM files INDEXED BY files_next WHERE status = 'queued' AND priority = $p AND hold <= $now AND library_id IN ${sql.list(ids)} LIMIT 1".scalar_opt<i64>()?
         if first.is_some() { return first }
         priority = sql"SELECT priority FROM files WHERE status = 'queued' AND priority < $p ORDER BY priority DESC LIMIT 1".scalar_opt<i64>()?
     }
@@ -302,6 +303,16 @@ pub fn files(status: str) -> Vec<FileRow> needs { sql.Db } fails { sql.Error } {
 
 pub fn counts() -> Vec<StatusCount> needs { sql.Db } fails { sql.Error } {
     sql"SELECT status, count(*) AS files FROM files GROUP BY status".query_as<StatusCount>()?
+}
+
+@derive(sql.Row) struct StatusTotal { status: str, files: i64, before: i64, after: i64 }
+
+/// Both questions of the dashboard in one pass over the table.
+pub fn totals() -> (Vec<StatusCount>, Savings) needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT status, count(*) AS files, SUM(size_before) AS before, SUM(size_after) AS after FROM files GROUP BY status".query_as<StatusTotal>()?
+    let saved = Savings { before: 0, after: 0 }
+    for x in rows { if x.status == "done" { saved = Savings { before: x.before, after: x.after } } }
+    ([StatusCount { status: x.status.clone(), files: x.files } for x in rows], saved)
 }
 
 pub fn savings() -> Savings needs { sql.Db } fails { sql.Error } {

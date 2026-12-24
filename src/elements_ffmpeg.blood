@@ -185,7 +185,8 @@ fn detect_crop(r: Run) -> Option<str> needs { std.sys.Fs, std.sys.Process, Monit
 
 fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Monitor } fails { StepError } {
     if n.kind == "ff.start" {
-        r.builder = Builder.start(r.working, probe(r.working)?)
+        let p = r.known_probe()?
+        r.builder = Builder.start(r.working, p)
         return 1
     }
     if !r.builder.open { fail step_error("add an FFmpeg Builder Start step before ${n.kind}") }
@@ -375,6 +376,11 @@ fn video_encoder(codec: str, device: str, quality: str, preset: str, ten_bit: bo
     if ten_bit {
         a.push("-pix_fmt")
         a.push(if device == "cpu" { "yuv420p10le" } else { "p010le" })
+    } else if codec == "h264" {
+        // From a 10-bit film the encoder would make 10-bit H.264, which few players and no older
+        // graphics card can handle.
+        a.push("-pix_fmt")
+        a.push(if device == "intel" { "nv12" } else { "yuv420p" })
     }
     a
 }
@@ -400,6 +406,32 @@ fn first_pass(mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails {
     r.builder.set_pass(2, notes)
 }
 
+/// Checksums of the packets of some tracks, one line each; empty when they cannot be had.
+fn packet_sums(path: str, tracks: Vec<u64>, r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let a: Vec<str> = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", path.clone()]
+    for i in tracks { for x in ["-map", "0:$i"] { a.push(x.clone()) } }
+    for x in ["-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"] { a.push(x.clone()) }
+    let out = run_boxed("ffmpeg", a, r.place(), 86400)?
+    if out.status is .Code { code: 0 } { out.stdout.clone() } else { "" }
+}
+
+/// Whether the output holds exactly the source's packets. Says no when anything was encoded, added or
+/// cut, and when a container stores packets in another form; then the output is decoded instead.
+fn same_packets(b: Builder, out: str, r: Run) -> bool needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if !b.before.is_empty() || b.tracks.any({ t => !t.removed && (!t.encode.is_empty() || t.source != 0) }) { return false }
+    let from = [t.index for t in b.tracks if !t.removed && t.kind != "attachment" && t.kind != "data"]
+    let to: Vec<u64> = []
+    let k: u64 = 0
+    for t in b.tracks { if !t.removed {
+        if t.kind != "attachment" && t.kind != "data" { to.push(k) }
+        k += 1
+    } }
+    if to.is_empty() { return false }
+    Monitor.log("comparing the output with the source, packet by packet")
+    let a = packet_sums(b.input, from, r)?
+    !a.is_empty() && a == packet_sums(out, to, r)?
+}
+
 fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
     if !r.builder.changed {
         Monitor.log("nothing to change")
@@ -411,8 +443,21 @@ fn run_builder(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, 
     let ends = r.builder.track_ends()?
     let out = r.scratch(r.builder.container.clone())
     if r.builder.two_pass { first_pass(mut r)? }
-    let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds, r.place())?
-    verify_output(out, r.builder.seconds, r.builder.kept_media(), n.opt("decode", "yes") == "yes", ends)?
+    try { let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds, r.place())? } catch { StepError { message } => {
+        if Monitor.cancelled() || r.builder.card_decoding().is_empty() { fail StepError { message } }
+        // Some films, cards and drivers can only encode.
+        Monitor.log("failed with decoding on the graphics card, so the processor decodes: $message")
+        r.builder.card = false
+        let _ = ffmpeg(r.builder.arguments(out), r.builder.seconds, r.place())?
+    } }
+    let full = n.opt("decode", "yes") == "yes"
+    // Nothing was encoded: every packet has to be the source's own, which says more than decoding them.
+    let same = full && same_packets(r.builder, out, r)?
+    verify_output(out, r.builder.seconds, r.builder.kept_media(), full && !same, ends)?
+    if same {
+        let got = late_ends(out)?
+        for i in 0..ends.len() { if ends[i] > 0.0 && (got.get_cloned(i) ?? 0.0) < ends[i] - 1.0 { fail step_error("track $i stops at ${got.get_cloned(i) ?? 0.0}s, but should reach ${ends[i]}s") } }
+    }
     Monitor.log("made ${size_of(out)?} bytes from ${size_of(r.working)?}")
     r.working = out
     r.builder = Builder.empty()

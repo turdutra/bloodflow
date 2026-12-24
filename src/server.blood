@@ -11,9 +11,11 @@ pub fn Folders.under(data: str) -> Folders {
 }
 
 pub fn Folders.create(f: Folders) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(parent_dir(f.data))?
     // Only for the owner. Folders that are there already keep the rights they have.
-    for p in [f.data.clone(), f.temp.clone(), f.trash.clone(), f.logs.clone()] { if !exists(p) { std.sys.Fs.create_dir_mode(p, 448)? } }
+    for p in [f.data.clone(), f.temp.clone(), f.trash.clone(), f.logs.clone()] { if !exists(p) {
+        std.sys.Fs.make_dir_all(parent_dir(p))?
+        std.sys.Fs.create_dir_mode(p, 448)?
+    } }
 }
 
 pub fn log_path(f: Folders, id: i64) -> str { std.path.join(f.logs, "$id.log") }
@@ -41,7 +43,7 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
             // Still seeding: a flow would only make a second copy.
             if shared.contains(path) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
             // The app's own folders may sit inside a library.
-            if path.starts_with("${f.data}/") { continue }
+            if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(path, x) }) { continue }
             if !l.folders && !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
             if skip is .Some(m) { if regex.is_match(m, path) { continue } }
             let (size, mtime) = measure(path)

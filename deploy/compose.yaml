@@ -8,9 +8,14 @@ services:
       - "19200:19200"
     environment:
       TZ: Etc/UTC
-      BF_WORKERS: "1"
-      # With more workers, how many may encode on the graphics card at once.
-      # BF_GPU_JOBS: "2"
+      # Two files at a time, but one encode of each kind: while one file is checked, the next encodes.
+      BF_WORKERS: "2"
+      BF_GPU_JOBS: "1"
+      BF_CPU_JOBS: "1"
+      # Work folder and trash beside the library save a full copy of every film, when /data is on
+      # another dataset or disk. The user above must be able to write in /media.
+      # BF_TEMP: /media/.bloodflow/temp
+      # BF_TRASH: /media/.bloodflow/trash
       # NVIDIA: uncomment this and the lines at the end.
       # NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
     volumes:

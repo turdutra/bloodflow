@@ -1,0 +1,131 @@
+/// Shortcuts that save time must not change what comes out.
+namespace bloodflow
+
+test "the queue keeps its order with many finished files, and totals agree" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        let _ = offer_all(l, [Found { path: "/nowhere/$i", size: 10, mtime: 1 } for i in 0u64..600])?
+        let _ = sql"UPDATE files SET priority = 7 WHERE id % 5 = 0".exec()?
+        let _ = sql"UPDATE files SET hold = 9999999999 WHERE id % 7 = 0".exec()?
+        let last: (i64, i64) = (7, 0)
+        let n: u64 = 0
+        while claim()? is .Some(x) {
+            let priority: i64 = if x.id % 5 == 0 { 7 } else { 0 }
+            assert x.id % 7 != 0
+            assert priority < last.0 || (priority == last.0 && x.id > last.1)
+            last = (priority, x.id)
+            finish(x.id, if x.id % 2 == 0 { "done" } else { "failed" }, "", x.path, 3, 10, 1)?
+            n += 1
+        }
+        assert n == 600 - 600 / 7
+        let (count, saved) = totals()?
+        let old = savings()?
+        assert saved.before == old.before && saved.after == old.after && saved.after > 0
+        for x in counts()? { assert count.any({ y => y.status == x.status && y.files == x.files }) }
+    }
+}
+
+fn picture_sum(path: str) -> str needs { std.sys.Process } fails { StepError } { capture("ffmpeg", ["-v", "error", "-i", path.clone(), "-map", "0:v:0", "-f", "md5", "-"], 120)? }
+
+test "decoding on the graphics card gives the same picture, and trouble falls back" {
+    let clip = Builder.start("/x/a.mkv", Probe { streams: [ProbeStream { index: 0, codec_type: "video", codec_name: "h264" }], format: ProbeFormat {} })
+    clip.tracks[0].encode = ["hevc_nvenc", "-cq", "28"]
+    assert clip.card_decoding() == ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    clip.tracks[0].filters = ["fps=24"]
+    assert clip.card_decoding() == ["-hwaccel", "cuda"]
+    clip.tracks[0].filters = []
+    for x in [("h264_nvenc", "hevc", 2u64), ("hevc_nvenc", "av1", 0), ("hevc_nvenc", "mpeg2video", 0), ("libx265", "h264", 0)] {
+        clip.tracks[0].encode = [x.0.clone(), "-cq", "28"]
+        clip.tracks[0].codec = x.1.clone()
+        assert clip.card_decoding().len() == x.2
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        // Only where there is a card.
+        let has = try {
+            let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=size=256x256:duration=0.1", "-c:v", "hevc_nvenc", "-f", "null", "-"], 60)?
+            true
+        } catch { _ => false }
+        if !has { return }
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 3)?
+        let sums: Vec<str> = []
+        for card in [true, false] {
+            let r = Run.new(film, t.path(), t.join("run")?, t.join("trash")?)
+            let _ = step("ff.start", [], mut r)?
+            let _ = step("ff.video", [("codec", "hevc"), ("device", "nvidia"), ("quality", "28")], mut r)?
+            r.builder.card = card
+            assert step("ff.run", [], mut r)? == 1
+            sums.push(picture_sum(r.working)?)
+        }
+        assert sums[0] == sums[1]
+        // Ten bits do not fit in this card's H.264.
+        let deep = t.join("deep.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=2", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", deep.clone()], 120)?
+        for codec in ["h264", "hevc"] {
+            let r = Run.new(deep, t.path(), t.join("run")?, t.join("trash")?)
+            build([("ff.video", [("codec", codec.clone()), ("device", "nvidia"), ("skip_same", "no")])], mut r)?
+            assert probe(r.working)?.streams[0].codec_name == codec
+            assert probe(r.working)?.streams[0].pix_fmt == if codec == "h264" { "yuv420p" } else { "yuv420p10le" }
+        }
+    }
+}
+
+test "a copied film is compared packet by packet, and a changed one is not taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 3)?
+        let r = Run.new(film.clone(), t.path(), t.join("run")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(r.temp)?
+        let b = Builder.start(film.clone(), probe(film)?)
+        let copy = t.join("run/copy.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-i", film.clone(), "-map", "0", "-c", "copy", copy.clone()], 60)?
+        assert same_packets(b, copy, r)?
+        // One byte of picture data.
+        let bytes = std.sys.Fs.read(copy)?
+        let at = bytes.len() / 2
+        bytes[at] = bytes[at] ^ 1
+        std.sys.Fs.write(copy, bytes)?
+        assert !same_packets(b, copy, r)?
+        b.tracks[0].encode = ["libx264"]
+        assert !same_packets(b, film, r)?
+        // A whole step this way: a track is dropped and nothing is encoded.
+        build([("ff.titles", [("title", "Sound")])], mut r)?
+        assert probe(r.working)?.streams[1].tag("title") == "Sound" && picture_sum(r.working)? == picture_sum(film)?
+    }
+}
+
+test "a finished file is moved into place, and comes back when that fails" {
+    provide { std.sys.Host, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/film.mkv", "run/new.mkv", "run/other.mp4", "lib/film.mp4"])?
+        std.sys.write_text(t.join("run/new.mkv")?, "new")?
+        let before = std.sys.Fs.stat(t.join("run/new.mkv")?)?.inode
+        // The name is taken: nothing moves.
+        let refused = try {
+            let _ = replace_original(t.join("run/other.mp4")?, t.join("lib/film.mkv")?, t.join("trash")?, true)?
+            false
+        } catch { StepError { .. } => true, _ => ? }
+        assert refused && exists(t.join("run/other.mp4")?)
+        assert replace_original(t.join("run/new.mkv")?, t.join("lib/film.mkv")?, t.join("trash")?, true)? == t.join("lib/film.mkv")?
+        assert std.sys.Fs.read_text(t.join("lib/film.mkv")?)? == "new" && std.sys.Fs.stat(t.join("lib/film.mkv")?)?.inode == before
+        assert exists(t.join("trash/film.mkv")?) && !exists(t.join("run/new.mkv")?)
+    }
+    provide { std.sys.Host, CancelledMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        put(t, ["lib/film.mkv", "run/new.mkv"])?
+        std.sys.write_text(t.join("run/new.mkv")?, "new")?
+        let stopped = try {
+            let _ = replace_original(t.join("run/new.mkv")?, t.join("lib/film.mkv")?, t.join("trash")?, true)?
+            false
+        } catch { StepError { .. } => true, _ => ? }
+        assert stopped && std.sys.Fs.read_text(t.join("run/new.mkv")?)? == "new"
+        assert std.sys.Fs.read_text(t.join("lib/film.mkv")?)? != "new"
+        for e in std.sys.Fs.list(t.join("lib")?)? { assert !e.name.ends_with(".ffpart") }
+    }
+}

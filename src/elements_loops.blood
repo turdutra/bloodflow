@@ -228,10 +228,12 @@ pub fn find_quality(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Mo
             let (value, made) = try_sample(r, encode, filters, at, length, std.path.join(r.temp, "sample.mkv"))?
             worst = std.num.min(worst, value)
             size += made
+            // One bad sample settles it.
+            if worst < want { break }
         }
         round += 1
         Monitor.progress(std.num.min(round.to_f64() * 18.0, 95.0))
-        Monitor.log("quality $q: SSIM $worst, about ${(size.to_f64() / (length * count.to_f64()) * total / 1048576.0).to_u64()} MB")
+        Monitor.log(if worst < want { "quality $q: SSIM $worst, not good enough" } else { "quality $q: SSIM $worst, about ${(size.to_f64() / (length * count.to_f64()) * total / 1048576.0).to_u64()} MB" })
         if worst >= want {
             chosen = q
             bytes = size

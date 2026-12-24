@@ -126,7 +126,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
         let row = TorrentRow { hash: "lib-$kind-${hex_name(e.name)}", name: e.name.clone(), labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: root.clone(), origin: "lib" }
         // Renamed before and not undone, or interrupted half way: offer the undo, plan nothing new.
         if !moves_of(row.hash)?.is_empty() {
-            let _ = sql"UPDATE torrents SET status = 'linked', checked = $now, message = CASE status WHEN 'linked' THEN message ELSE 'renaming was interrupted; undo puts the names back' END WHERE hash = ${row.hash}".exec()?
+            let _ = sql"UPDATE torrents SET status = 'linked', checked = $now, message = CASE status WHEN 'linked' THEN message ELSE 'renaming was interrupted; undo puts the names back' END WHERE rowid = ${torrent_at(row.hash)?}".exec()?
             continue
         }
         let files: Vec<TorrentFile> = []
@@ -218,8 +218,10 @@ fn rename_new(from: str, to: str, id: FileId) -> str needs { std.sys.Fs } {
 
 /// Keeps the file queue in step, or the next scan would process the renamed file again.
 fn move_record(from: str, to: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM files WHERE path = $to AND EXISTS (SELECT 1 FROM files WHERE path = $from)".exec()?
-    let _ = sql"UPDATE files SET path = $to WHERE path = $from".exec()?
+    // By id, because a change by path reads the whole table.
+    let .Some(id) = sql"SELECT id FROM files WHERE path = $from".scalar_opt<i64>()? else { return }
+    if sql"SELECT id FROM files WHERE path = $to".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
+    let _ = sql"UPDATE files SET path = $to WHERE id = $id".exec()?
 }
 
 /// Drops folders that became empty, never the library itself. rmdir refuses anything else.

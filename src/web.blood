@@ -142,7 +142,10 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         0 => http.Response.bytes(200, std.bytes.of_str(UI_PAGE)).with_content_type("text/html; charset=utf-8")
             .with_header("x-content-type-options", "nosniff").with_header("referrer-policy", "no-referrer")
             .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-$UI_SCRIPT_SHA256'; connect-src 'self'; img-src data:; frame-ancestors 'none'"),
-        1 => http.Response.json(200, State { running: Jobs.running(), counts: counts()?, saved: savings()?, paused: Jobs.paused(), opens: server_opens()?, notice: about()?.notice(now_s()) }),
+        1 => {
+            let (n, saved) = totals()?
+            http.Response.json(200, State { running: Jobs.running(), counts: n, saved, paused: Jobs.paused(), opens: server_opens()?, notice: about()?.notice(now_s()) })
+        },
         67 => http.Response.json(200, about()?),
         2 => http.Response.json(200, catalog()),
         // A flow can hold keys and scripts, so only an admin gets more than its name.

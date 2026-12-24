@@ -133,6 +133,12 @@ test "finished torrents are previewed, and nothing is changed" {
         assert row("a5")?.status == "skipped"
         assert row("a6")?.status == "problem"
         assert row("a7")?.message.contains("moving")
+        // A quiet round asks for no list of files, and comes to the same.
+        let asked = std.sys.Fs.read_text(t.join("log")?)?.split("torrents/files").len()
+        let same = [std.json.encode(TorrentRow { checked: 0, ..x.clone() }) for x in torrents()?]
+        assert check_torrents(f, false)? == 9
+        assert std.sys.Fs.read_text(t.join("log")?)?.split("torrents/files").len() == asked
+        assert [std.json.encode(TorrentRow { checked: 0, ..x.clone() }) for x in torrents()?] == same
         assert row("a8")?.status == "review"
         assert row("a9")?.status == "ready"
 

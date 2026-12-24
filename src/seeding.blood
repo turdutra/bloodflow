@@ -215,11 +215,11 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     plan_trash(links, s.keep_days, f)?
     let hash = t.hash.clone()
     let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
-    let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE hash = $hash".exec()?
+    let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
     "transcoded, and removed from qBittorrent"
 }
 
-fn set_stage(hash: str, stage: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET stage = $stage WHERE hash = $hash".exec()? }
+fn set_stage(hash: str, stage: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET stage = $stage WHERE rowid = ${torrent_at(hash)?}".exec()? }
 
 /// Notes when the trash copies of a removed torrent may go. Without its own number of days they
 /// follow the general trash setting.
@@ -265,8 +265,8 @@ pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, s
             StepError { message } => "stays for now: $message",
             _ => ?,
         }
-        let hash = t.hash.clone()
-        let _ = sql"UPDATE torrents SET message = $text WHERE hash = $hash".exec()?
+        if text == t.message { continue }
+        let _ = sql"UPDATE torrents SET message = $text WHERE rowid = ${torrent_at(t.hash)?}".exec()?
     }
 }
 

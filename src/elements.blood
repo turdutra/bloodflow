@@ -111,7 +111,7 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
     match n.kind {
         "input.file" => 1,
         "input.video" => {
-            let p = probe(r.working)?
+            let p = r.known_probe()?
             if p.count("video") == 0 { fail step_error("this file has no video track") }
             remember_video(p, mut r)
             1
@@ -170,7 +170,7 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "file.replace" => {
             r.may_change(r.original)?
-            r.working = replace_original(r.working, r.original, r.trash)?
+            r.working = replace_original(r.working, r.original, r.trash, r.working.starts_with("${r.temp}/"))?
             1
         },
         "file.reset" => {
@@ -235,6 +235,8 @@ fn command_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
     let cmd = std.sys.command(program)
     for line in n.opt("args", "").lines() { if !line.is_empty() { std.sys.arg(mut cmd, r.expand(line)) } }
     std.sys.timeout(mut cmd, number(n, "timeout", "3600").to_u64() * 1_000_000_000)
+    // It may have changed the file in place.
+    r.seen = .None
     let out = run_watched(cmd)?
     if !out.stdout.is_empty() { Monitor.log(tail(out.stdout, 4000)) }
     if !out.stderr.is_empty() { Monitor.log(tail(out.stderr, 4000)) }

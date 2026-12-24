@@ -49,6 +49,18 @@ pub struct Run {
     reads: Vec<str>,
     /// Minutes to wait before trying again; 0 means done.
     later: i64,
+    /// The last answer of ffprobe, and the file, size and time it is about.
+    seen: Option<(str, Probe)>,
+}
+
+/// Several steps ask about the same file; ffprobe runs again only when it is another one or has changed.
+pub fn Run.known_probe(mut r: Run) -> Probe needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let (size, at) = measure(r.working)
+    let key = "$size|$at|${r.working}"
+    if r.seen is .Some(x) { if x.0 == key { return x.1.clone() } }
+    let p = probe(r.working)?
+    r.seen = .Some((key, p.clone()))
+    p
 }
 
 /// Folders whose files belong to torrents. Nothing there may be moved, replaced or deleted.
@@ -84,6 +96,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         guard: Guard { folders: [], except: [] },
         reads: [],
         later: 0,
+        seen: .None,
     }
 }
 

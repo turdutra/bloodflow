@@ -10,6 +10,13 @@ fn env_number(name: str, fallback: u64, max: u64) -> u64 needs { std.sys.Env } {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs, LiveSessions } {
         let f = Folders.under(std.sys.Env.var("BF_DATA") ?? "/data")
+        // Beside the library, a finished file is moved instead of copied, and the trash costs no copy.
+        for x in [("BF_TEMP", false), ("BF_TRASH", true)] {
+            let p = std.sys.Env.var(x.0) ?? ""
+            if p.is_empty() { continue }
+            if !p.starts_with("/") || p == "/" || p.contains("..") { return stop_with("${x.0} has to be a full path") }
+            if x.1 { f.trash = no_slash(p) } else { f.temp = no_slash(p) }
+        }
         // A file keeps the password out of the environment, where every script could read it.
         let from_file = std.sys.Env.var("BF_PASSWORD_FILE") ?? ""
         let password = if from_file.is_empty() { std.sys.Env.var("BF_PASSWORD") ?? "" } else {

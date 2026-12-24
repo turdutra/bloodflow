@@ -9,7 +9,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 ## What it does
 
 - **Flows** with about 160 steps for video, audio, images, comics, PDFs, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
-- **Careful replacing.** A new file is decoded from start to end and compared with the original before it takes its place. Originals go to a trash folder.
+- **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.
@@ -45,6 +45,7 @@ Open `http://your-server:19200` and create your admin account. Do that soon: unt
 | `BF_SANDBOX` | `off` runs programs without the sandbox | on |
 | `BF_PARSER_MB` | Most memory for one such program, in MB | no limit |
 | `BF_BOX_SEE` | More folders with programs the sandbox may use, separated by colons | none |
+| `BF_TEMP`, `BF_TRASH` | Other places for the work folder and the trash. In a hidden folder beside the library, a finished film is moved instead of copied. Files already in the old trash are not cleaned up after a change | in `BF_DATA` |
 | `BF_WORKERS` | Files processed at once | `1` |
 | `BF_GPU_JOBS`, `BF_CPU_JOBS` | Video encodes at once on the graphics card, and on the processor. Other files wait their turn | no limit |
 

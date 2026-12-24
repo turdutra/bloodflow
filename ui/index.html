@@ -37,7 +37,7 @@ const size=n=>{const u=['B','KB','MB','GB','TB'];let i=0;n=Number(n);while(Math.
 const when=s=>s?new Date(s*1000).toLocaleString():'';
 const pages={Dashboard:dashboard,Files:filesPage,Flows:flowsPage,Libraries:librariesPage,Torrents:torrentsPage,Tidy:tidyPage,Reports:reportsPage,Tasks:tasksPage,Scripts:scriptsPage,Users:usersPage,Activity:activityPage,Settings:settingsPage,Account:accountPage};const needs={Flows:3,Libraries:3,Tasks:3,Scripts:3,Users:3,Activity:3,Settings:3,Torrents:2,Tidy:2};let me=null;let page='Dashboard',elements=[],state={},fileFilter='all';
 function go(p){page=p;$('#nav').replaceChildren(...Object.keys(pages).filter(k=>me&&me.role>=(needs[k]||1)&&(k!=='Account'||me.id)).map(k=>h('button',{onclick:()=>go(k),...(k===p?{'aria-current':'page'}:{})},k)));main.replaceChildren();act(pages[p])()}
-async function poll(){if(me)try{state=await api('state');$('#pause').textContent=state.paused?'Resume':'Pause';$('#top').classList.toggle('live',state.running.length>0);if(page==='Dashboard')drawDash()}catch(e){if(me)say('The server is not answering.')}setTimeout(poll,2000)}
+async function poll(){if(me&&!document.hidden)try{state=await api('state');$('#pause').textContent=state.paused?'Resume':'Pause';$('#top').classList.toggle('live',state.running.length>0);if(page==='Dashboard')drawDash()}catch(e){if(me)say('The server is not answering.')}setTimeout(poll,2000)}
 $('#logclose').onclick=()=>$('#dlg').close();
 $('#pause').onclick=act(async()=>{await api(state.paused?'resume':'pause',{});state.paused=!state.paused;$('#pause').textContent=state.paused?'Resume':'Pause';if(state.paused)say('Paused. The current file will finish.')});
 $('#scan').onclick=act(async()=>{await api('scan',{});say('Scanning libraries.')});

@@ -324,7 +324,7 @@ pub fn save_fix(hash: str, x: TorrentFix) -> bool needs { sql.Db, std.sys.Fs } f
     judge(mut row, files_of(t), torrent_settings()?, .Some(x.clone()), Match { title: "", year: 0, tmdb: "" }, "")
     store(row)?
     // A correction is a decision to go ahead, so an earlier undo no longer holds it back.
-    let _ = sql"UPDATE torrents SET hold = 0 WHERE hash = $hash".exec()?
+    let _ = sql"UPDATE torrents SET hold = 0 WHERE rowid = ${torrent_at(hash)?}".exec()?
     true
 }
 
@@ -372,8 +372,25 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     }
 }
 
-/// Fetches every finished torrent and stores a preview of each.
-pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+/// Where a torrent is in the table. An UPDATE by hash reads the whole table, one by row does not.
+fn torrent_at(hash: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT rowid FROM torrents WHERE hash = $hash".scalar_opt<i64>()? ?? -1 }
+
+/// Brings linked torrents up to date, all in one write.
+fn refresh_linked(rows: Vec<TorrentRow>, now: i64) needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() { return }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { for row in rows { refresh_one(row, now)? } }
+    })?
+}
+
+fn refresh_one(row: TorrentRow, now: i64) needs { sql.Db } fails { sql.Error } {
+    let at = torrent_at(row.hash)?
+    let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, checked = $now WHERE rowid = $at".exec()?
+}
+
+/// Fetches every finished torrent and stores a preview of each. Without `fresh`, the list of files is
+/// only asked for torrents that are new here; it hardly ever changes, and each question is a request.
+pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let s = torrent_settings()?
     let folder = std.path.join(f.temp, "torrents")
     std.sys.Fs.remove_tree(folder) ?? ()
@@ -382,6 +399,7 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
     let all = qb_list(s, "completed", folder)?
     let now = now_s()
     let seen: u64 = 0
+    let linked: Vec<TorrentRow> = []
     for t in all {
         if Jobs.stopping() { return seen }
         let kind = kind_of(t.category, t.tags, s)
@@ -390,7 +408,7 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
         seen += 1
         // What is linked stays as it was decided, whatever the labels or settings say now.
         if !made_links(t.hash)?.is_empty() {
-            let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, checked = $now WHERE hash = ${row.hash}".exec()?
+            linked.push(row)
             continue
         }
         if kind == "" || kind == "skip" {
@@ -404,9 +422,9 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
             store(row)?
             continue
         }
-        let files = qb_files(s, t.hash, folder)?
+        let known = if fresh { [] } else { known_files(t.hash, t.name, row.folder)? }
         // Files the user chose not to download are not on disk.
-        let wanted = [TorrentFile { name: x.name.clone(), size: x.size } for x in files if x.priority > 0]
+        let wanted = if !known.is_empty() { known } else { [TorrentFile { name: x.name.clone(), size: x.size } for x in qb_files(s, t.hash, folder)? if x.priority > 0] }
         row.files = std.json.encode(wanted)
         let fix = torrent_fix(t.hash)?
         // A corrected torrent needs no looking up.
@@ -414,9 +432,17 @@ pub fn check_torrents(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Pro
         judge(mut row, wanted, s, fix, m, unsure)
         store(row)?
     }
+    refresh_linked(linked, now)?
     // Torrents that have left qBittorrent have nothing left to preview.
     let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now".exec()?
     seen
+}
+
+/// The files of a torrent as last seen, if it still has the same name and place.
+fn known_files(hash: str, name: str, folder: str) -> Vec<TorrentFile> needs { sql.Db } fails { sql.Error } {
+    let .Some(old) = torrent(hash)? else { return [] }
+    if old.name != name || old.folder != folder { return [] }
+    try { std.json.decode<Vec<TorrentFile>>(old.files)? } catch { _ => [] }
 }
 
 fn torrent(hash: str) -> Option<TorrentRow> needs { sql.Db } fails { sql.Error } {
@@ -424,7 +450,7 @@ fn torrent(hash: str) -> Option<TorrentRow> needs { sql.Db } fails { sql.Error }
 }
 
 fn set_status(hash: str, status: str, message: str, hold: bool) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE torrents SET status = $status, message = $message, hold = $hold, stage = '' WHERE hash = $hash".exec()?
+    let _ = sql"UPDATE torrents SET status = $status, message = $message, hold = $hold, stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
 }
 
 fn library_for(kind: str, s: TorrentSettings) -> str { no_slash(if kind == "show" { s.shows } else { s.movies }) }
@@ -468,7 +494,7 @@ fn qb_tag(s: TorrentSettings, add: bool, tag: str, hashes: Vec<str>, folder: str
     if a.status != 200 && a.status != 204 { fail step_error("qBittorrent did not accept a tag: it answered ${a.status}") }
 }
 
-fn set_labels(hash: str, labels: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET labels = $labels WHERE hash = $hash".exec()? }
+fn set_labels(hash: str, labels: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET labels = $labels WHERE rowid = ${torrent_at(hash)?}".exec()? }
 
 /// Makes qBittorrent's bf- tags agree with the database. Only tags that are wrong are sent.
 pub fn sync_tags(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { StepError, sql.Error } {
@@ -520,6 +546,7 @@ pub fn torrent_guard() -> Guard needs { sql.Db } fails { sql.Error } {
 
 pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } {
     let last: i64 = 0
+    let round: u64 = 0
     // The login that was refused. qBittorrent bans an address that keeps failing, so it is not retried
     // until the login changes or someone presses Check now.
     let refused = ""
@@ -530,13 +557,14 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
         let login = "${s.url}|${s.username}|${s.password}"
         if asked || (s.enabled && login != refused && now_s() - last >= std.num.max(s.minutes, 1) * 60) {
             Jobs.torrent_note("Checking qBittorrent.")
-            let note = try { "Checked ${check_torrents(f)?} finished torrents." } catch {
+            let note = try { "Checked ${check_torrents(f, asked || round % 12 == 0)?} finished torrents." } catch {
                 StepError { message } => "Check failed: $message",
                 e => "Check failed: ${std.text.show(e)}",
             }
             refused = if login_refused(note) { login.clone() } else { "" }
             Jobs.torrent_note(if refused.is_empty() || !s.enabled { note } else { "$note. Automatic checks are paused until the login changes." })
             last = now_s()
+            round += 1
             checked = true
         }
         if Jobs.take_search() is .Some(ask) { Jobs.search_done(run_search(ask, s, f)) }

@@ -30,6 +30,12 @@ pub struct Builder {
     open: bool,
     input: str,
     seconds: f64,
+    /// The time stamp the film begins with.
+    begins: f64,
+    /// The input's whole length; `seconds` is what will be left of it.
+    whole: f64,
+    /// Let the graphics card decode too when it encodes. Switched off when that has failed.
+    card: bool,
     /// Where a trim starts.
     start: f64,
     tracks: Vec<Track>,
@@ -51,7 +57,7 @@ pub struct Builder {
 }
 
 pub fn Builder.empty() -> Builder {
-    Builder { open: false, input: "", seconds: 0.0, start: 0.0, tracks: [], wanted: [], extra: [], chapters: 0, before: [], custom: [], container: "", strip_metadata: false, changed: false, two_pass: false }
+    Builder { open: false, input: "", seconds: 0.0, begins: 0.0, whole: 0.0, card: true, start: 0.0, tracks: [], wanted: [], extra: [], chapters: 0, before: [], custom: [], container: "", strip_metadata: false, changed: false, two_pass: false }
 }
 
 pub fn Builder.start(file: str, p: Probe) -> Builder {
@@ -83,7 +89,7 @@ pub fn Builder.start(file: str, p: Probe) -> Builder {
         }
     }
     Builder {
-        open: true, input: file.clone(), seconds: p.seconds(), start: 0.0, tracks: move tracks, wanted: [], extra: [], chapters: 0, before: [], custom: [],
+        open: true, input: file.clone(), seconds: p.seconds(), begins: std.num.parse_f64(p.format.start_time) ?? 0.0, whole: p.seconds(), card: true, start: 0.0, tracks: move tracks, wanted: [], extra: [], chapters: 0, before: [], custom: [],
         container: extension(file), strip_metadata: false, changed: false, two_pass: false,
     }
 }
@@ -101,9 +107,27 @@ pub fn Builder.kept(b: Builder) -> u64 {
     n
 }
 
+/// When the graphics card encodes, it can decode as well: the picture is the same, and the processor is
+/// spared. Only for formats it decodes bit for bit alike. AV1 would fail on many cards.
+pub fn Builder.card_decoding(b: Builder) -> Vec<str> {
+    let out: Vec<str> = []
+    if !b.card { return out }
+    for t in b.tracks {
+        if t.removed || t.kind != "video" || t.encode.is_empty() || !t.encode[0].ends_with("_nvenc") { continue }
+        if !out.is_empty() || !list_has("h264,hevc,vp9", t.codec) { return [] }
+        out = ["-hwaccel", "cuda"]
+        for i in 1..t.encode.len() { if t.encode[i - 1] == "-gpu" { for x in ["-hwaccel_device", t.encode[i].clone()] { out.push(x.clone()) } } }
+        // Without filters the picture never has to leave the card. For H.264 it does: a 10-bit source
+        // has to become 8-bit first, which only happens off the card.
+        if t.encode[0] == "hevc_nvenc" && t.filters.is_empty() && b.custom.is_empty() && !t.encode.contains("-pix_fmt") { for x in ["-hwaccel_output_format", "cuda"] { out.push(x.clone()) } }
+    }
+    out
+}
+
 /// The arguments after ffmpeg's global ones. Unencoded tracks are copied untouched.
 pub fn Builder.arguments(b: Builder, output: str) -> Vec<str> {
     let a: Vec<str> = b.before.clone()
+    for x in b.card_decoding() { a.push(x.clone()) }
     for x in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", b.input.clone()] { a.push(x.clone()) }
     for e in b.extra { for x in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", e.clone()] { a.push(x.clone()) } }
     for t in b.tracks {
@@ -209,8 +233,11 @@ pub fn audio_encoder(codec: str, channels: u64, per_channel: u64) -> Vec<str> {
 /// number. A track missing here ended early in the source too, so its length is not checked.
 pub fn late_ends(path: str) -> Map<u64, f64> needs { std.sys.Process } fails { StepError } {
     let p = probe(path)?
-    let start = std.num.parse_f64(p.format.start_time) ?? 0.0
-    let from = start + std.num.max(p.seconds() - 30.0, 0.0)
+    ends_near(path, std.num.parse_f64(p.format.start_time) ?? 0.0, p.seconds())?
+}
+
+fn ends_near(path: str, start: f64, seconds: f64) -> Map<u64, f64> needs { std.sys.Process } fails { StepError } {
+    let from = start + std.num.max(seconds - 30.0, 0.0)
     let text = capture("bf-box", ["-r", path.clone(), "-m", "4096", "--", "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-read_intervals", "${seconds_text(from)}%", "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0", path.clone()], 300)?
     let ends = Map.new<u64, f64>()
     for line in text.lines() {
@@ -225,7 +252,7 @@ pub fn late_ends(path: str) -> Map<u64, f64> needs { std.sys.Process } fails { S
 
 /// When each output track should end: 0 where that is not known.
 pub fn Builder.track_ends(b: Builder) -> Vec<f64> needs { std.sys.Process } fails { StepError } {
-    let source = late_ends(b.input)?
+    let source = ends_near(b.input, b.begins, b.whole)?
     let ends: Vec<f64> = []
     for t in b.tracks {
         if t.removed { continue }

@@ -2,7 +2,7 @@
 """Measures BloodFlow on generated files, never on a real library.
 Usage: tools/bench.py NEW_EMPTY_FOLDER [files ...]     (default 1000 10000 50000)
 Build first: blood build bloodflow.main -o build/bloodflow"""
-import atexit, functools, json, os, pathlib, re, signal, statistics, subprocess, sys, time, urllib.request
+import atexit, functools, json, os, pathlib, re, signal, sqlite3, statistics, subprocess, sys, time, urllib.request
 print = functools.partial(print, flush=True)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit('stopped'))
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -14,7 +14,7 @@ TICK = os.sysconf('SC_CLK_TCK')
 class Server:
     def __init__(s, folder, port, **env):
         s.url = f'http://127.0.0.1:{port}'; s.log = open(folder / 'server.log', 'a'); t = time.time()
-        s.p = subprocess.Popen([ROOT / 'build/bloodflow'], stdout=s.log, stderr=s.log, env={**os.environ, 'PATH': f'{ROOT}/build:' + os.environ['PATH'], 'BF_DATA': str(folder / 'data'), 'BF_PORT': str(port), **env})
+        s.p = subprocess.Popen([os.environ.get('BF_BENCH', ROOT / 'build/bloodflow')], stdout=s.log, stderr=s.log, env={**os.environ, 'PATH': f'{ROOT}/build:' + os.environ['PATH'], 'BF_DATA': str(folder / 'data'), 'BF_PORT': str(port), **env})
         atexit.register(s.p.terminate)
         while True:
             try: s.get('state'); break
@@ -65,7 +65,10 @@ def many(n, port):
     s.quiet(); print(f'memory after it: {s.mem():.1f} MB (peak {s.mem("VmHWM"):.1f}); database {sum(x.stat().st_size for x in (d / "data").glob("bloodflow.db*")) / 1e6:.1f} MB')
     s.ask('scan', {}); print(f'scan with nothing new: {s.quiet():.2f} s of processor time')
     for p in ('state', 'files/all', 'report'): print(f'/{p}: {speed(s, p)}')
-    s.stop(); s = Server(d, port); print(f'start with this database: {s.start:.2f} s'); s.quiet()
+    s.stop()
+    # As after months of work: most files are done, and the rest still waits.
+    c = sqlite3.connect(d / 'data/bloodflow.db'); c.execute("UPDATE files SET status = 'done', finished = 1700000000 + id, size_after = 1 WHERE id <= ?", (n * 7 // 10,)); c.commit(); c.close()
+    s = Server(d, port); print(f'/state with most files done: {speed(s, "state")}'); print(f'start with this database: {s.start:.2f} s'); s.quiet()
     # The rest of a run without any real work: claiming, logging, recording.
     s.ask('resume', {}); k = min(n, 2000); a = s.counts().get('done', 0); u = s.cpu(); t = time.time(); s.until(lambda c: c.get("done", 0) >= min(a + k, n), every=0.5); t = time.time() - t; u = s.cpu() - u; done = s.counts()['done'] - a
     print(f'files through a flow that does nothing: {done / t:.0f} per second, {t / done * 1000:.1f} ms each, {u / done * 1000:.1f} ms of processor time'); s.ask('pause', {}); s.stop()
