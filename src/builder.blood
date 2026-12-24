@@ -76,8 +76,9 @@ pub fn Builder.start(file: str, p: Probe) -> Builder {
             forced: s.flag("forced"),
             // Cover art is a "video" stream that must never reach a video encoder.
             removed: false,
-            width: s.width,
-            height: s.height,
+            // As shown: ffmpeg turns a film upright before any filter sees it.
+            width: s.shown().0,
+            height: s.shown().1,
             transfer: s.color_transfer.clone(),
             filters: [],
             added: false,

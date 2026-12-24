@@ -9,6 +9,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 ## What it does
 
 - **Flows** with about 160 steps for video, audio, images, comics, PDFs, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
+- **Import from FileFlows.** Export your flows there, then choose the .json or .zip files under **Flows > Import**, sub-flows included. Common steps are converted, and the page lists what needs a look. Other steps are replaced by one that stops the flow with an error, so nothing is skipped unnoticed.
 - **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.

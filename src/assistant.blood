@@ -145,7 +145,8 @@ How flows work:
 - When shrinking files, compare with logic.size_compare before file.replace.
 - Loops: each.file and each.line leave by output 1 with the next entry in the variable {item}, and by 2 when there are no more. Lead the last step of the loop back to the loop step.
 - ff.auto finds the smallest quality that still looks good; it goes after ff.video and any filters, before ff.run.
-- NVIDIA encoding is device "nvidia". Do not assume a graphics card unless the person mentions one.
+- NVIDIA encoding is device "nvidia"; "auto" takes a graphics card if one works, and the processor otherwise. Do not assume a graphics card unless the person mentions one.
+- video.portrait, video.short_side and ff.shrink also fit upright phone videos; ff.scale only looks at the height.
 - The value "(kept private)" stands for a key or script you may not see. Leave it exactly as it is. Never invent keys, tokens or addresses; leave them empty and say what to fill in.
 - Use only the steps listed here. If something is impossible with them, say so.
 

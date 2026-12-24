@@ -58,8 +58,8 @@ fn core_steps() -> Vec<Element> {
         el("input.file", "Input", "Input file", next, []),
         el("input.video", "Input", "Video file", next, []),
         el("flow.goto", "Logic", "Go to flow", [], [f("flow", "Flow", "flow", "")]),
-        el("flow.run", "Logic", "Run flow, then continue", next, [f("flow", "Flow name", "text", "")]),
-        el("logic.complete", "Logic", "Complete flow", [], []),
+        el("flow.run", "Logic", "Run flow, then continue", next, [f("flow", "Flow", "flow", "")]),
+        el("logic.complete", "Logic", "Complete flow", [], [pick("all", "Also end the flow that ran this one", "no", ["no", "yes"])]),
         el("logic.fail", "Logic", "Fail flow", [], [f("reason", "Reason", "text", "Stopped by the flow")]),
         el("logic.extension", "Logic", "File extension is", yes_no, [f("list", "Extensions, separated by commas", "text", "mkv,mp4")]),
         el("logic.size", "Logic", "File size within", yes_no, [f("min_mb", "Smallest (MB)", "number", "0"), f("max_mb", "Largest (MB), 0 for no limit", "number", "0")]),
@@ -79,6 +79,10 @@ fn core_steps() -> Vec<Element> {
         el("file.replace", "Files", "Replace original", next, []),
         el("file.reset", "Files", "Go back to original file", next, []),
         el("video.codec_is", "Video", "Video codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "hevc,av1")]),
+        el("video.read", "Video", "Read video information", ["Video", "Not a video"], []),
+        el("video.resolution", "Video", "Video resolution", ["4K", "1080p", "720p", "Smaller"], []),
+        el("video.short_side", "Video", "Shortest side larger than", yes_no, [f("size", "Pixels", "number", "720"), f("margin", "Pixels over that still count as small enough", "number", "40")]),
+        el("video.portrait", "Video", "Video is portrait", yes_no, []),
     ]
 }
 
@@ -183,6 +187,27 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             for s in p.streams { if s.codec_type == "video" && !s.flag("attached_pic") && list_has(n.opt("list", ""), s.codec_name) { hit = true } }
             yes(hit)
         },
+        "video.read" => {
+            let p = try { r.known_probe()? } catch { StepError { message } => {
+                Monitor.log(message)
+                return 2
+            } }
+            if p.picture().is_none() { return 2 }
+            remember_video(p, mut r)
+            1
+        },
+        "video.resolution" => {
+            let (w, h) = shown_size(mut r)?
+            resolution_class(w, h)
+        },
+        "video.short_side" => {
+            let (w, h) = shown_size(mut r)?
+            yes(std.num.min(w, h).to_f64() > number(n, "size", "720") + number(n, "margin", "40"))
+        },
+        "video.portrait" => {
+            let (w, h) = shown_size(mut r)?
+            yes(w < h)
+        },
         _ => {
             if n.kind.starts_with("ff.") { builder_step(n, mut r)? }
             else if file_step(n, mut r)? is .Some(out) { out }
@@ -216,13 +241,28 @@ fn destination(n: Node, r: Run) -> str fails { StepError } {
     to
 }
 
+fn shown_size(mut r: Run) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let .Some(s) = r.known_probe()?.picture() else { fail step_error("this file has no video track") }
+    let (w, h) = s.shown()
+    if w == 0 || h == 0 { fail step_error("the size of this video is not known") }
+    Monitor.log("the picture is $w x $h")
+    (w, h)
+}
+
+/// 1 for 4K, 2 for 1080p, 3 for 720p, 4 for less. Either side counts, because wide films lack height
+/// and old ones lack width.
+pub fn resolution_class(w: u64, h: u64) -> i64 {
+    let (long, short) = (std.num.max(w, h), std.num.min(w, h))
+    if long >= 3200 || short >= 1800 { 1 } else if long >= 1600 || short >= 900 { 2 } else if long >= 1100 || short >= 650 { 3 } else { 4 }
+}
+
 fn remember_video(p: Probe, mut r: Run) {
     r.vars.insert("video.Duration", "${p.seconds()}")
     for s in p.streams {
         if s.codec_type == "video" && !s.flag("attached_pic") {
             r.vars.insert("video.Codec", s.codec_name.clone())
-            r.vars.insert("video.Width", "${s.width}")
-            r.vars.insert("video.Height", "${s.height}")
+            r.vars.insert("video.Width", "${s.shown().0}")
+            r.vars.insert("video.Height", "${s.shown().1}")
             return
         }
     }

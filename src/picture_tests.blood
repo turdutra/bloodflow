@@ -1,0 +1,102 @@
+/// Steps that came from flows people had in FileFlows: upright films, limits by the shortest side.
+namespace bloodflow
+
+fn make_picture(path: str, size: str, more: Vec<str>) needs { std.sys.Process } fails { StepError } {
+    let a: Vec<str> = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=$size:rate=12:duration=2"]
+    for x in more { a.push(x.clone()) }
+    for x in ["-c:v", "libx264", "-preset", "ultrafast", path.clone()] { a.push(x.clone()) }
+    let _ = capture("ffmpeg", a, 60)?
+}
+
+fn size_text(path: str) -> str needs { std.sys.Process } fails { StepError } {
+    let (w, h) = probe(path)?.streams[0].shown()
+    "${w}x$h"
+}
+
+test "upright films are recognised and shrunk by their shortest side" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (lying, upright, phone) = (t.join("lying.mkv")?, t.join("upright.mkv")?, t.join("phone.mp4")?)
+        make_picture(lying, "640x360", [])?
+        make_picture(upright, "360x640", [])?
+        // Stored lying down with a note to turn it, the way phones do.
+        let _ = capture("ffmpeg", ["-v", "error", "-display_rotation", "90", "-i", lying.clone(), "-c", "copy", phone.clone()], 60)?
+        for c in [(lying.clone(), 2i64, "320x180"), (upright.clone(), 1i64, "180x320"), (phone.clone(), 1i64, "180x320")] {
+            let r = Run.new(c.0, t.path(), t.path(), t.join("trash")?)
+            assert step("video.portrait", [], mut r)? == c.1
+            assert step("video.short_side", [("size", "300")], mut r)? == 1
+            assert step("video.short_side", [("size", "330")], mut r)? == 2
+            build([("ff.crop", []), ("ff.shrink", [("short", "180")]), ("ff.video", [("codec", "h264"), ("preset", "ultrafast")])], mut r)?
+            assert size_text(r.working)? == c.2
+        }
+    }
+}
+
+test "a wide film keeps to both limits, and cropping never makes it larger" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("wide.mkv")?
+        make_picture(film, "640x266", ["-vf", "pad=640:360:0:46:black"])?
+        let encode: (str, Vec<(str, str)>) = ("ff.video", [("codec", "h264"), ("preset", "ultrafast"), ("skip_same", "no")])
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        build([("ff.crop", []), ("ff.shrink", [("short", "180"), ("long", "320")]), encode.clone()], mut r)?
+        assert size_text(r.working)?.starts_with("320x13")
+        r.working = film.clone()
+        build([("ff.crop", []), ("ff.scale", [("height", "300")]), encode.clone()], mut r)?
+        assert probe(r.working)?.streams[0].height < 280
+    }
+}
+
+test "sizes fall into the right class" {
+    for c in [(3840u64, 1600u64, 1i64), (1920u64, 800u64, 2i64), (1080u64, 1920u64, 2i64), (1440u64, 1080u64, 2i64), (1280u64, 534u64, 3i64), (720u64, 576u64, 4i64)] {
+        assert resolution_class(c.0, c.1) == c.2
+    }
+}
+
+test "video information says no to a text file, and 8-bit and a bitrate per track are kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let note = t.join("note.mkv")?
+        std.sys.write_text(note, "not a film")?
+        let r = Run.new(note, t.path(), t.path(), t.join("trash")?)
+        assert step("video.read", [], mut r)? == 2
+        let film = t.join("ten.mkv")?
+        let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12:duration=2", "-f", "lavfi", "-i", "anoisesrc=duration=2:amplitude=0.1", "-ac", "6", "-pix_fmt", "yuv420p10le", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", film.clone()], 60)?
+        r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        assert step("video.read", [], mut r)? == 1
+        assert (r.lookup("video.Height") ?? "") == "240"
+        let _ = step("ff.start", [], mut r)?
+        let _ = step("ff.audio", [("total", "192"), ("skip_same", "no")], mut r)?
+        assert r.builder.tracks[1].encode == ["aac", "-b", "192k"]
+        let _ = step("ff.video", [("codec", "hevc"), ("preset", "ultrafast"), ("ten_bit", "always 8-bit")], mut r)?
+        let _ = step("ff.run", [], mut r)?
+        assert probe(r.working)?.streams[0].pix_fmt == "yuv420p"
+    }
+}
+
+/// Finds one flow that ends everything, and one that only ends itself.
+layer EndingFlows: Flows {
+    fn find(name: str) -> Option<Flow> {
+        if name == "both" { return .Some(chain([node("x", "input.file", []), node("y", "logic.complete", [("all", "yes")])])) }
+        if name == "itself" { return .Some(chain([node("x", "input.file", []), node("y", "logic.complete", [])])) }
+        .None
+    }
+}
+
+test "a flow run by another can end both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, EndingFlows } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let file = t.join("a.txt")?
+        std.sys.write_text(file, "x")?
+        for c in [("both", false), ("itself", true)] {
+            let r = Run.new(file, t.path(), t.path(), t.join("trash")?)
+            let end = run_flow(chain([node("a", "input.file", []), node("b", "flow.run", [("flow", c.0.clone())]), node("c", "var.set", [("name", "after"), ("value", "1")])]), mut r)
+            assert end is .Completed
+            assert r.lookup("after").is_some() == c.1
+        }
+    }
+}

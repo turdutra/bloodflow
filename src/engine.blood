@@ -48,7 +48,7 @@ fn walk_flow(first: Flow, mut r: Run, mut steps: u64, depth: u64) -> Outcome nee
         if steps > MAX_STEPS { return .Failed { reason: "the flow ran $MAX_STEPS steps without ending" } }
         let .Some(i) = flow.find_node(at) else { return .Failed { reason: "the flow leads to a missing step" } }
         let n = flow.nodes[i].clone()
-        Monitor.log("-- ${if n.name.is_empty() { n.kind.clone() } else { n.name.clone() }}")
+        Monitor.log("-- ${if n.name.is_empty() { n.kind.clone() } else { n.name.clone() }}${if n.kind.starts_with("flow.") { ": ${n.opt("flow", "")}" } else { "" }}")
         Monitor.progress(0.0)
         if n.kind == "flow.goto" {
             let name = n.opt("flow", "")
@@ -66,7 +66,10 @@ fn walk_flow(first: Flow, mut r: Run, mut steps: u64, depth: u64) -> Outcome nee
                 -1
             },
         }
-        if out == 0 { return .Completed }
+        if out == 0 {
+            if n.kind == "logic.complete" && n.opt("all", "no") == "yes" { r.finished = true }
+            return .Completed
+        }
         if flow.next(at, out) is .Some(to) {
             at = to
         } else if out < 0 {
@@ -83,7 +86,7 @@ fn one_step(n: Node, mut r: Run, mut steps: u64, depth: u64) -> i64 needs { std.
     let name = n.opt("flow", "")
     let .Some(inner) = Flows.find(name) else { fail step_error("there is no flow called '$name'") }
     match walk_flow(inner, mut r, mut steps, depth + 1) {
-        .Completed => 1,
+        .Completed => if r.finished { 0 } else { 1 },
         .Failed { reason } => fail StepError { message: reason.clone() },
         .Cancelled => fail step_error("cancelled"),
     }

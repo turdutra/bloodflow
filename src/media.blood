@@ -15,6 +15,23 @@ pub struct ProbeStream {
     avg_frame_rate: str = "",
     disposition: Option<Map<str, i64>> = .None,
     tags: Option<Map<str, str>> = .None,
+    side_data_list: Option<Vec<SideData>> = .None,
+}
+
+/// Phones store upright films lying down, with a note to turn them.
+@derive(std.Json)
+pub struct SideData { rotation: f64 = 0.0 }
+
+/// Width and height as a player shows them.
+pub fn ProbeStream.shown(s: ProbeStream) -> (u64, u64) {
+    let turned = if s.side_data_list is .Some(all) { all.any({ x => x.rotation == 90.0 || x.rotation == -90.0 || x.rotation == 270.0 || x.rotation == -270.0 }) } else { false }
+    if turned { (s.height, s.width) } else { (s.width, s.height) }
+}
+
+/// The picture of a film, leaving out cover art.
+pub fn Probe.picture(p: Probe) -> Option<ProbeStream> {
+    for s in p.streams { if s.codec_type == "video" && !s.flag("attached_pic") { return .Some(s.clone()) } }
+    .None
 }
 
 @derive(std.Json)

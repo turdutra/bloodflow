@@ -9,14 +9,15 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.start", g, "FFmpeg: start", next, []),
         el("ff.video", g, "Encode video", next, [
             pick("codec", "Codec", "hevc", ["hevc", "av1", "h264", "prores"]),
-            pick("device", "Encode on", "cpu", ["cpu", "nvidia", "intel"]),
+            pick("device", "Encode on (auto takes a graphics card if one works)", "cpu", ["cpu", "nvidia", "intel", "auto"]),
             f("quality", "Quality (lower is better)", "number", "24"),
             f("preset", "Preset", "text", ""),
-            pick("ten_bit", "10-bit", "no", ["no", "yes"]),
+            pick("ten_bit", "10-bit (no keeps what the film has)", "no", ["no", "yes", "always 8-bit"]),
             pick("skip_same", "Skip if already this codec", "yes", ["yes", "no"]),
             f("gpu", "NVIDIA card number, with several cards", "text", ""),
         ]),
         el("ff.scale", g, "Scale down to height", next, [f("height", "Height", "number", "1080")]),
+        el("ff.shrink", g, "Scale down by shortest side", next, [f("short", "Shortest side at most", "number", "1080"), f("long", "Longest side at most (0 for no limit)", "number", "0")]),
         el("ff.crop", g, "Crop black bars", next, []),
         el("ff.deinterlace", g, "Deinterlace", next, []),
         el("ff.denoise", g, "Denoise", next, [f("strength", "Strength (1 to 10)", "number", "3")]),
@@ -25,6 +26,7 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.filter", g, "Custom video filter", next, [f("filter", "ffmpeg filter", "text", ""), used_files()]),
         el("ff.audio", g, "Convert audio", next, [
             pick("codec", "Codec", "aac", ["aac", "ac3", "eac3", "opus", "mp3", "flac"]), f("bitrate", "Bitrate per channel (kbit/s)", "number", "64"),
+            f("total", "Bitrate per track instead (kbit/s, 0 uses the one above)", "number", "0"), pick("skip_same", "Skip tracks already in this codec", "yes", ["yes", "no"]),
         ]),
         el("ff.stereo", g, "Add stereo audio track", next, [pick("codec", "Codec", "aac", ["aac", "ac3", "opus", "mp3"])]),
         el("ff.normalize", g, "Normalize audio", next, [f("lufs", "Target loudness (LUFS)", "number", "-24")]),
@@ -193,9 +195,10 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
     match n.kind {
         "ff.video" => {
             let codec = n.opt("codec", "hevc")
-            r.builder.wanted = video_encoder(codec, n.opt("device", "cpu"), n.opt("quality", "24"), n.opt("preset", ""), n.opt("ten_bit", "no") == "yes")?
+            let device = if n.opt("device", "cpu") == "auto" { working_device(codec, r)? } else { n.opt("device", "cpu") }
+            r.builder.wanted = video_encoder(codec, device, n.opt("quality", "24"), n.opt("preset", ""), n.opt("ten_bit", "no"))?
             let gpu = n.opt("gpu", "").trim()
-            if n.opt("device", "cpu") == "nvidia" && !gpu.is_empty() {
+            if device == "nvidia" && !gpu.is_empty() {
                 r.builder.wanted.push("-gpu")
                 r.builder.wanted.push(gpu)
             }
@@ -213,7 +216,20 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
             let h = number(n, "height", "1080").to_u64()
             for t in mut r.builder.tracks {
                 if t.kind == "video" && t.height > h {
-                    t.filters.push("scale=-2:$h")
+                    // Never more than there is: black bars may have been cropped before.
+                    t.filters.push("scale=-2:min($h\\,ih)")
+                    r.builder.changed = true
+                }
+            }
+        },
+        "ff.shrink" => {
+            let short = number(n, "short", "1080").to_u64()
+            let long = number(n, "long", "0").to_u64()
+            if short < 16 { fail step_error("the shortest side must be at least 16 pixels") }
+            for t in mut r.builder.tracks {
+                if t.kind != "video" { continue }
+                if std.num.min(t.width, t.height) > short || (long > 0 && std.num.max(t.width, t.height) > long) {
+                    t.filters.push(shrink_filter(short, long))
                     r.builder.changed = true
                 }
             }
@@ -221,9 +237,11 @@ fn builder_step(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
         "ff.audio" => {
             let codec = n.opt("codec", "aac")
             let per = number(n, "bitrate", "64").to_u64()
+            let total = number(n, "total", "0").to_u64()
+            let skip = n.opt("skip_same", "yes") == "yes"
             for i in 0..r.builder.tracks.len() {
-                if r.builder.tracks[i].kind != "audio" || r.builder.tracks[i].codec == codec { continue }
-                r.builder.tracks[i].encode = audio_encoder(codec, r.builder.tracks[i].channels, per)
+                if r.builder.tracks[i].kind != "audio" || (skip && r.builder.tracks[i].codec == codec) { continue }
+                r.builder.tracks[i].encode = if total > 0 { audio_encoder(codec, 1, total) } else { audio_encoder(codec, r.builder.tracks[i].channels, per) }
                 r.builder.changed = true
             }
         },
@@ -341,7 +359,28 @@ fn remove_languages(n: Node, mut r: Run) needs { Monitor } fails { StepError } {
     }
 }
 
-fn video_encoder(codec: str, device: str, quality: str, preset: str, ten_bit: bool) -> Vec<str> needs { std.tasks.Tasks } fails { StepError } {
+/// Works on the picture as it is by then: turned upright, and without its black bars. Even numbers only.
+fn shrink_filter(short: u64, long: u64) -> str {
+    let by = if long > 0 { "min(1\\,min($short/min(iw\\,ih)\\,$long/max(iw\\,ih)))" } else { "min(1\\,$short/min(iw\\,ih))" }
+    "scale=w=round(iw*$by/2)*2:h=round(ih*$by/2)*2"
+}
+
+/// Tries each graphics card on a few empty pictures; having a card does not mean it can do this codec.
+fn working_device(codec: str, r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if codec == "prores" { return "cpu" }
+    for d in ["nvidia", "intel"] {
+        let encoder = if d == "nvidia" { "${codec}_nvenc" } else { "${codec}_qsv" }
+        let out = run_boxed("ffmpeg", ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=640x360:rate=10:duration=1", "-c:v", encoder, "-f", "null", "-"], r.place(), 60)?
+        if out.status is .Code { code: 0 } {
+            Monitor.log("encoding on the $d graphics card")
+            return d.clone()
+        }
+    }
+    Monitor.log("no graphics card can encode $codec here, so the processor does it")
+    "cpu"
+}
+
+fn video_encoder(codec: str, device: str, quality: str, preset: str, depth: str) -> Vec<str> needs { std.tasks.Tasks } fails { StepError } {
     // ProRes has fixed grades instead of a quality number: 3 is HQ.
     if codec == "prores" { return ["prores_ks", "-profile", "3", "-pix_fmt", "yuv422p10le"] }
     let a: Vec<str> = []
@@ -373,10 +412,10 @@ fn video_encoder(codec: str, device: str, quality: str, preset: str, ten_bit: bo
         a.push("-x265-params")
         a.push("log-level=error:pools=${std.num.max(std.tasks.Tasks.width(), 1)}")
     }
-    if ten_bit {
+    if depth == "yes" {
         a.push("-pix_fmt")
         a.push(if device == "cpu" { "yuv420p10le" } else { "p010le" })
-    } else if codec == "h264" {
+    } else if codec == "h264" || depth == "always 8-bit" {
         // From a 10-bit film the encoder would make 10-bit H.264, which few players and no older
         // graphics card can handle.
         a.push("-pix_fmt")

@@ -51,6 +51,8 @@ pub struct Run {
     later: i64,
     /// The last answer of ffprobe, and the file, size and time it is about.
     seen: Option<(str, Probe)>,
+    /// A flow run by another one has ended both.
+    finished: bool,
 }
 
 /// Several steps ask about the same file; ffprobe runs again only when it is another one or has changed.
@@ -96,7 +98,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         guard: Guard { folders: [], except: [] },
         reads: [],
         later: 0,
-        seen: .None,
+        seen: .None, finished: false,
     }
 }
 
