@@ -19,6 +19,7 @@ RUN clang -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong
 RUN if [ -n "$BLOOD_CPU" ]; then export BLOOD_CPU; else unset BLOOD_CPU; fi; blood build bloodflow.main -o /bloodflow
 
 FROM debian:trixie-slim AS run
+LABEL org.opencontainers.image.source=https://github.com/turdutra/bloodflow org.opencontainers.image.licenses=MIT
 # ffmpeg does the work; curl talks to other services; python3 hashes passwords, handles archives
 # and runs Python scripts; libarchive, poppler and exiftool are for comics, PDFs and photos; tini passes signals on and clears up finished programs; tzdata is for schedules.
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates tzdata tini libarchive-tools poppler-utils libimage-exiftool-perl && rm -rf /var/lib/apt/lists/* && date +%s > /etc/bloodflow-built

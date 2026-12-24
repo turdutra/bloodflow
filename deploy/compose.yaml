@@ -1,13 +1,13 @@
 services:
   bloodflow:
-    image: bloodflow
+    image: ghcr.io/turdutra/bloodflow:latest
     restart: unless-stopped
     # Whoever owns your media. 568 is the "apps" user on TrueNAS.
     user: "568:568"
     ports:
       - "19200:19200"
     environment:
-      # Choose your own. Once you have added an account under Users, remove this line.
+      # Choose your own, at least 10 characters. Once you have added an account under Users, remove this line.
       BF_PASSWORD: ""
       TZ: Etc/UTC
       BF_WORKERS: "1"

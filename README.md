@@ -21,13 +21,11 @@ A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own an
 
 ## Install on TrueNAS or with Docker
 
-There is no ready-made image yet, so build it once:
+The image is `ghcr.io/turdutra/bloodflow:latest`, for 64-bit Intel and AMD processors from about 2013 on.
 
-```sh
-docker build -t bloodflow .
-```
+Copy [deploy/compose.yaml](deploy/compose.yaml) and edit it: the password, your time zone, the media folder and the user that owns it. Start it with `docker compose up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there.
 
-Then edit [deploy/compose.yaml](deploy/compose.yaml): the password, your time zone, the media folder and the user that owns it. Start it with `docker compose -f deploy/compose.yaml up -d`, or on TrueNAS 24.10 or newer: open **Apps > Discover Apps**, choose **Install via YAML** in the ⋮ menu beside **Custom App**, and paste the file there. Build the image on the TrueNAS machine itself, in its shell, so that Docker there can find it.
+To build it yourself, use `docker build --pull --no-cache -t bloodflow .` Without those two options Docker may reuse an old FFmpeg.
 
 Open `http://your-server:19200`. The browser asks for a login: any name, and the password from the file. Add an account under **Users**, then take `BF_PASSWORD` out of the file and restart.
 
@@ -55,7 +53,7 @@ Opened to the network, it refuses to start without a password or an account, bec
 ## Good to know
 
 - **The trash grows** until you set a number of days under Settings. Give `/data` enough room for it and for the file being encoded.
-- **Keep the image fresh.** FFmpeg gets security fixes every few weeks, and a running container keeps the version it was made with. BloodFlow tells you when its image is more than five weeks old.
+- **Keep the image fresh.** FFmpeg gets security fixes every few weeks, and a running container keeps the version it was made with. The image is rebuilt every week, so pull it now and then. BloodFlow tells you when its image is more than five weeks old.
 - **The sandbox has limits.** Encoding on a graphics card still talks to its driver, which is part of the host. Your own scripts and "Run a program" steps run outside the sandbox, with the rights of the container; put `bf-box -r "$BF_FILE" -w "$BF_TEMP" --` before a program to use it there too.
 - **A custom filter or option that uses another file**, such as a colour table, has to name it in the step's list of files.
 - **Files with a line break in their name** are left alone.
@@ -64,6 +62,16 @@ Opened to the network, it refuses to start without a password or an account, bec
 - **Backups:** BloodFlow copies its database once a day to `backups` in its data folder and keeps seven. To go back to one, stop BloodFlow, remove `bloodflow.db-wal`, and put the copy in place of `bloodflow.db`. Settings can also save everything you set up to one file, to move to another server.
 - **On ZFS**, replacing a file right after an encode can pause for some seconds. It is waiting for the pool.
 - **The image has no Node.js**, so scripts can use `sh`, `bash` and `python3`.
+
+## Not tested yet
+
+Everything has a test, but some of it only against stand-ins or not at all:
+
+- qBittorrent, TMDb, TVmaze, Radarr, Sonarr, Plex, Jellyfin, Emby, mail servers, Nextcloud and the language models were played by small test programs. The real ones may differ.
+- Intel encoding, removing Dolby Vision, RAR files and Calibre were not tried. AMD encoding is not built.
+- It has not run on a real library for any length of time.
+
+If something breaks, please open an issue with the file's log, which you can read under **Files**. For a security problem, use **Security > Report a vulnerability** instead.
 
 ## Work on it
 
@@ -74,4 +82,10 @@ blood build bloodflow.main -o build/bloodflow
 PATH=$PWD/build:$PATH BF_DATA=/tmp/bloodflow bloodflow
 ```
 
-After changing `ui/index.html`, run `tools/embed-ui.sh`. [PROGRESS.md](PROGRESS.md) says what is done, what is missing and what was learned on the way; [tools/browser](tools/browser) walks through the pages in a real browser.
+After changing `ui/index.html`, run `tools/embed-ui.sh`. [tools/browser](tools/browser) walks through the pages in a real browser, and [tools/bench.py](tools/bench.py) measures speed and memory on generated files.
+
+A new step that starts a program on somebody's file has to use `ffmpeg(.., r.place())`, `run_boxed` or `boxed_text` from [src/sandbox.blood](src/sandbox.blood), so that it runs in the sandbox.
+
+## License
+
+[MIT](LICENSE)
