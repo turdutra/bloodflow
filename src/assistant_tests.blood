@@ -11,7 +11,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def send(self,c,b):
         b=json.dumps(b).encode();self.send_response(c);self.send_header('content-length',str(len(b)));self.end_headers();self.wfile.write(b)
     def ok(self): return self.headers.get('x-api-key')=='KEY1' or self.headers.get('authorization')=='Bearer KEY1'
-    def do_GET(self): self.send(200,{'data':[{'id':'m-b'},{'id':'m-a'}]}) if self.ok() else self.send(401,{'error':{'message':'bad key KEYX'}})
+    def do_GET(self): self.send(404,'') if not self.path.startswith('/v1/models') else self.send(200,{'data':[{'id':'m-b'},{'id':'m-a'},{'id':'text-embedding-9'}]}) if self.ok() else self.send(401,{'error':{'message':'bad key KEYX'}})
     def do_POST(self):
         raw=self.rfile.read(int(self.headers['content-length'])).decode();q=json.loads(raw)
         open(out+'/log','a').write(json.dumps({'path':self.path,'v':self.headers.get('anthropic-version'),'beta':self.headers.get('anthropic-beta'),'body':q})+'\n')
@@ -69,9 +69,16 @@ test "every service gets its own format, and drafts are checked and repaired" {
             let refused = assist(say_it("hi", .None), AssistantSettings { key: "KEYX", ..s.clone() }, w)
             assert refused.error.contains("refused the key")
             assert !refused.error.contains("KEYX")
-            assert list_models(s, w).0 == ["m-a", "m-b"]
+            // Only OpenAI lists models that cannot talk.
+            assert list_models(s, w).0 == if service == "openai" { ["m-a", "m-b"] } else { ["m-a", "m-b", "text-embedding-9"] }
+            // A forgotten /v1 is found, but only for a server of one's own.
+            let short = find_models(AssistantSettings { url: at.clone(), ..s.clone() }, w)
+            if service == "other" { assert find_models(AssistantSettings { url: at.clone(), key: "KEYX", ..s.clone() }, w).error.starts_with(BAD_KEY) }
+            if service == "other" { assert short.error == "" && short.models.len() == 3 && short.url == "$at/v1" } else { assert short.error.contains("not found") && short.url == at }
             assert !list_models(AssistantSettings { key: "KEYX", ..s.clone() }, w).1.contains("KEYX")
         }
+        let nobody = find_models(AssistantSettings { service: "other", url: "http://127.0.0.1:1/v1", model: "m" }, w)
+        assert nobody.error.starts_with("Nothing answers at http://127.0.0.1:1/v1.") && nobody.error.contains("container")
         // No key: nothing leaves the machine.
         let sent = std.sys.Fs.read_text(t.join("log")?)?
         assert assist(say_it("hi", .None), AssistantSettings { service: "openai", url: at.clone(), model: "m" }, w).error == NO_KEY

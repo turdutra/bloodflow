@@ -390,6 +390,21 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             put_setting("assistant", std.json.encode(merge_assistant(new, assistant_settings()?)))?
             done()
         },
+        78 => {
+            let new = try { std.json.decode<AssistantSettings>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the settings could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            let why = check_assistant(AssistantSettings { model: "any", ..new.clone() })
+            if !why.is_empty() { fail BadInput { message: why } }
+            // Not here: the page would stand still for everybody until the service answers.
+            Jobs.ask_models(merge_assistant(new, assistant_settings()?))
+            done()
+        },
+        79 => {
+            let a = Jobs.models_answer()
+            http.Response.bytes(200, std.bytes.of_str(if a.is_empty() { "null" } else { a })).with_content_type("application/json")
+        },
         54 => {
             let ask = try { std.json.decode<AssistantAsk>(body_text(req)?)? } catch {
                 std.json.Bad { .. } => fail bad("the question could not be read"),
@@ -609,6 +624,8 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/assistant/settings", 52),
         (.Post, "/api/assistant/settings", 53),
         (.Post, "/api/assistant", 54),
+        (.Post, "/api/assistant/models", 78),
+        (.Get, "/api/assistant/models", 79),
         (.Get, "/api/assistant", 55),
         (.Get, "/api/scripts", 56),
         (.Post, "/api/scripts", 57),

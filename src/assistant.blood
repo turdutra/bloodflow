@@ -284,12 +284,14 @@ pub fn chat_body_with(s: AssistantSettings, system: str, lines: Vec<ChatLine>, a
     "{\"model\":$model,\"messages\":${std.json.encode(with_system)}$format}"
 }
 
+const BAD_KEY: str = "The service refused the key."
+
 /// What went wrong, without ever repeating the key.
 fn api_problem(a: WebAnswer, s: AssistantSettings) -> str {
     let said = try { std.json.decode<ApiError>(a.body)?.error.message } catch { _ => "" }
     if !s.key.is_empty() { said = said.replace(s.key, "(key)") }
     let hint = match a.status {
-        401 | 403 => "The service refused the key.",
+        401 | 403 => BAD_KEY,
         404 => "The address or model was not found.",
         429 => "The service says there were too many requests, or the credit is used up.",
         0 => "No answer came.",
@@ -384,23 +386,42 @@ pub fn assist(ask: AssistantAsk, s: AssistantSettings, folder: str) -> Assistant
     }
 }
 
+/// Names of OpenAI's models for pictures, sound and search, which cannot hold a conversation.
+const NO_CHAT: str = "embedding,whisper,tts,dall-e,image,moderation,transcribe,realtime,audio,sora,babbage,davinci"
+
 /// The models a key can use, which also shows whether the key works.
 pub fn list_models(s: AssistantSettings, folder: str) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Process } {
     if no_key(s) { return ([], NO_KEY) }
     try {
         let more = if s.service == "anthropic" { "?limit=100" } else { "" }
-        let a = send_for(WebCall { method: "GET", url: "${no_slash(s.url)}/models$more", headers: auth_headers(s), body: "" }, folder, false, 30)?
+        let a = send_for(WebCall { method: "GET", url: "${no_slash(s.url)}/models$more", headers: auth_headers(s), body: "" }, folder, false, 20)?
         if a.status != 200 { return ([], api_problem(a, s)) }
-        let ids = [m.id.clone() for m in std.json.decode<ModelList>(a.body)?.data]
+        let ids = [m.id.clone() for m in std.json.decode<ModelList>(a.body)?.data if s.service != "openai" || !NO_CHAT.split(",").any({ x => m.id.contains(x) })]
         ids.sort()
         (ids, "")
     } catch {
-        StepError { message } => ([], message.clone()),
+        StepError { message } => ([], if !message.contains("curl ended") { message.clone() } else {
+            let own = s.url.contains("://localhost") || s.url.contains("://127.")
+            "Nothing answers at ${s.url}.${if own { " In a container, that address means the container itself, so use the server's own IP address." } else { " Check the address, and that this server can reach it." }}"
+        }),
         std.json.Bad { .. } => ([], "The list of models could not be read."),
     }
 }
 
-@derive(std.Json) struct ModelsAnswer { error: str, models: Vec<str> }
+/// `url` is the address that worked, which can differ from the one that was typed.
+@derive(std.Json) pub struct ModelsAnswer { error: str, models: Vec<str>, url: str }
+
+/// The models for settings that may not be saved yet. Servers at home are often given without the `/v1`
+/// their address ends in, so that is tried as well.
+pub fn find_models(s: AssistantSettings, folder: str) -> ModelsAnswer needs { std.sys.Fs, std.sys.Process } {
+    let (models, error) = list_models(s, folder)
+    if !error.is_empty() && s.service == "other" && !no_slash(s.url).ends_with("/v1") {
+        let url = "${no_slash(s.url)}/v1"
+        let (more, still) = list_models(AssistantSettings { url: url.clone(), ..s.clone() }, folder)
+        if still.is_empty() || still.starts_with(BAD_KEY) { return ModelsAnswer { error: still, models: more, url } }
+    }
+    ModelsAnswer { error, models, url: s.url.clone() }
+}
 
 /// Works on questions from the page. Its own loop, because an answer can take minutes.
 pub fn assistant_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } {
@@ -409,12 +430,23 @@ pub fn assistant_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, s
             let folder = std.path.join(f.temp, "assistant")
             std.sys.Fs.remove_tree(folder) ?? ()
             let s = assistant_settings() ?? AssistantSettings {}
-            let answer = if ask.lines.len() == 1 && ask.lines[0].role == "models" {
-                let (models, error) = list_models(s, folder)
-                std.json.encode(ModelsAnswer { error, models })
-            } else { std.json.encode(assist(ask, s, folder)) }
+            let answer = std.json.encode(assist(ask, s, folder))
             std.sys.Fs.remove_tree(folder) ?? ()
             Jobs.assist_done(answer)
+        }
+        pause_s(1)
+    }
+}
+
+/// Looks up models for the settings page. Its own loop, so that it does not wait for the assistant.
+pub fn models_loop(f: Folders) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Jobs } {
+    while !Jobs.stopping() {
+        if Jobs.take_models() is .Some(s) {
+            let folder = std.path.join(f.temp, "models")
+            std.sys.Fs.remove_tree(folder) ?? ()
+            let answer = std.json.encode(find_models(s, folder))
+            std.sys.Fs.remove_tree(folder) ?? ()
+            Jobs.models_done(answer)
         }
         pause_s(1)
     }

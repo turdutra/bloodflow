@@ -63,12 +63,14 @@ pub fn main() -> u8 {
                         let k = fork { task_loop(f) }
                         let q = fork { torrent_loop(f) }
                         let h = fork { assistant_loop(f) }
+                        let m = fork { models_loop(f) }
                         let l = fork { login_loop() }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
                             std.tasks.Task.join_ok(move w)
                             std.tasks.Task.join_ok(move l)
+                            std.tasks.Task.join_ok(move m)
                             std.tasks.Task.join_ok(move h)
                             std.tasks.Task.join_ok(move q)
                             std.tasks.Task.join_ok(move k)

@@ -16,7 +16,7 @@ const MAX_ASKS: u64 = 1000
 /// Encoders of one kind on this machine. `most` 0 means no limit.
 struct Slots { most: u64, used: u64 }
 
-struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
+struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -46,6 +46,12 @@ pub shareable service Jobs {
     fn assist_done(answer: str)
     /// The last answer as JSON, or empty while it is being worked on.
     fn assist_answer() -> str
+    /// A look at the models of one service at a time; a new one replaces the last.
+    fn ask_models(s: AssistantSettings)
+    fn take_models() -> Option<AssistantSettings>
+    fn models_done(answer: str)
+    /// The last answer as JSON, or empty while asking.
+    fn models_answer() -> str
     /// One title search at a time; a new one replaces the last.
     fn ask_search(ask: SearchAsk)
     fn take_search() -> Option<SearchAsk>
@@ -60,7 +66,7 @@ pub shareable service Jobs {
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -122,6 +128,21 @@ pub layer LiveJobs: Jobs {
     }
     fn assist_done(answer: str) { std.sync.Shared.with_mutex(board, { mut b => if b.assist.is_none() { b.assisted = answer.clone() } }) }
     fn assist_answer() -> str { std.sync.Shared.with_mutex(board, { b => b.assisted.clone() }) }
+    fn ask_models(s: AssistantSettings) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            b.models = .Some(s.clone())
+            b.listed = ""
+        })
+    }
+    fn take_models() -> Option<AssistantSettings> {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let was = b.models.clone()
+            b.models = .None
+            was
+        })
+    }
+    fn models_done(answer: str) { std.sync.Shared.with_mutex(board, { mut b => if b.models.is_none() { b.listed = answer.clone() } }) }
+    fn models_answer() -> str { std.sync.Shared.with_mutex(board, { b => b.listed.clone() }) }
     fn ask_search(ask: SearchAsk) {
         std.sync.Shared.with_mutex(board, { mut b =>
             b.search = .Some(ask.clone())
