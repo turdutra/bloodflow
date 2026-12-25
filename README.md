@@ -29,7 +29,7 @@ A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own an
 
 Under **Torrents > Settings > Destinations**, add a destination for each group of downloads. Existing movie and TV folders carry over. The first matching category or tag wins, so put specific destinations above broader ones. Unmatched torrents stay in qBittorrent.
 
-For example, create **Audiobooks**, enter the tag `audiobooks` and choose an existing folder such as `/media/library/audiobooks`. The folder must be on the same filesystem as the downloads for hard links to work. Choose **Use the name of the download**. This works without TMDb.
+For example, create **Audiobooks**, enter the tag `audiobooks` and deliver to another folder, such as `/media/library/audiobooks`, which has to exist. Films and series are delivered to one of your libraries instead, whose flow then runs on them. The folder must be on the same filesystem as the downloads for hard links to work. Choose **Use the name of the download**. This works without TMDb.
 
 - To keep each download together with its subfolders, leave the input patterns blank and use `{torrent}/{path}`.
 - To sort by author, try the input pattern `{author} - {title} ({year})*` and the output `{author}/{title} ({year})/{path}`. A track called `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. Use **Try it on a name** to preview the result. A name that matches none of your patterns waits for review.

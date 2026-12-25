@@ -1,0 +1,134 @@
+/// How torrents and libraries work together: one folder for both, what will happen next, and torrents
+/// that someone else removed.
+namespace bloodflow
+
+fn next_of(hash: str) -> str needs { sql.Db } fails { sql.Error, std.NotFound } { with_outlook([row(hash)?])?[0].next.clone() }
+
+test "a destination follows its library, and keeps the folder when the library goes" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let id = save_library(Library { name: "films", path: "/one/", flow_id: 0 })?
+        put_setting("torrents", std.json.encode(TorrentSettings { listed: true, shelves: [Shelf { library: id, folder: "/stale", ..plain_shelf("{title}") }, Shelf { id: "d2", name: "Books", folder: "/books", ..plain_shelf("{title}") }] }))?
+        assert torrent_settings()?.shelves[0].folder == "/one" && torrent_settings()?.shelves[1].folder == "/books"
+        let _ = save_library(Library { path: "/two", ..libraries()?[0].clone() })?
+        assert torrent_settings()?.shelves[0].folder == "/two"
+        // Restored where the libraries have other numbers.
+        let b = make_backup()?
+        delete_library(id)?
+        assert torrent_settings()?.shelves[0].folder == "/two" && torrent_settings()?.shelves[0].library == 0
+        let _ = save_library(Library { name: "other", path: "/other", flow_id: 0 })?
+        let _ = restore(b)?
+        let films = libraries()?.find({ x => x.name == "films" }) ?? Library { name: "", path: "", flow_id: 0 }
+        assert films.id != id && torrent_settings()?.shelves[0].library == films.id && torrent_settings()?.shelves[0].folder == "/two"
+    }
+}
+
+test "each torrent says what comes next, and why it does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert next_of("a1")? == "It is not converted, because no library watches ${s.movies}."
+        let flow = save_flow(FlowRow { name: "Shrink films", doc: "{}" })?
+        let id = save_library(Library { name: "Movies", path: s.movies.clone(), flow_id: flow, given: "size = 1080\n[movies/hd]\nsize = 720", enabled: false })?
+        assert next_of("a1")?.contains("the library Movies is off")
+        let _ = save_library(Library { enabled: true, extensions: "mp4", ..as_saved(id)? })?
+        assert next_of("a1")?.contains("Movies does not take .mkv files")
+        let _ = save_library(Library { extensions: "", ..as_saved(id)? })?
+        assert next_of("a1")?.starts_with("It keeps seeding, so Movies does not convert it.")
+        s.rules = [rule("label", "movies", "seed", 2.0, 0.0, false)]
+        put_setting("torrents", std.json.encode(s))?
+        assert next_of("a1")? == "Once linked and seeded, Movies runs Shrink films on it with size 720 (its rule for movies/hd)."
+        assert next_of("a2")? == "Once linked and seeded, Movies runs Shrink films on it with size 1080."
+        assert link_torrent("a1", s)?
+        assert next_of("a1")?.starts_with("After seeding, Movies runs")
+        s.rules = [rule("label", "movies", "now", 0.0, 0.0, false)]
+        s.remove = true
+        put_setting("torrents", std.json.encode(s))?
+        assert next_of("a1")? == "Movies runs Shrink films on it with size 720 (its rule for movies/hd). Then the torrent is removed."
+        // Nothing to say about what was left out or needs a person.
+        assert next_of("a4")? == "" && next_of("a8")? == ""
+    }
+}
+
+test "files of a torrent that someone else removed are converted after all, with its values" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        put_setting("torrents", std.json.encode(s))?
+        let doc = std.json.encode(chain([node("a", "input.file", []), node("b", "prop.set", [("name", "told"), ("value", "{size}")])]))
+        let id = save_library(Library { name: "Movies", path: s.movies.clone(), flow_id: save_flow(FlowRow { name: "f", doc })?, settle_s: 0, extensions: "mkv", given: "size = 1080\n[movies/hd]\nsize = 720" })?
+        let _ = check_torrents(f)?
+        assert link_torrent("a1", s)? && link_torrent("a2", s)?
+        let film = std.path.join(s.movies, "Film One (2020) [tmdbid-11]/Film One (2020) [tmdbid-11].mkv")
+        assert exists(film) && scan(as_saved(id)?, f)? == 0
+        // Someone deletes it in qBittorrent, but keeps the download.
+        qb_login(s, t.join("w")?)?
+        let _ = send_from(WebCall { method: "POST", url: "${s.url}/api/v2/torrents/delete", headers: ["Referer: ${s.url}", "Content-Type: application/x-www-form-urlencoded"], body: "hashes=a1&deleteFiles=false" }, t.join("w")?, true)?
+        // Checks are minutes apart, but not here.
+        let _ = sql"UPDATE torrents SET checked = checked - 60".exec()?
+        let _ = check_torrents(f)?
+        assert row("a1")?.gone > 0 && row("a2")?.gone == 0
+        assert step_on("a1", s, f)?.contains("stays away for an hour") && scan(as_saved(id)?, f)? == 0
+        assert next_of("a1")? == ""
+        // An hour later.
+        let _ = sql"UPDATE torrents SET gone = gone - 3600 WHERE gone > 0".exec()?
+        let _ = sql"UPDATE torrents SET checked = checked - 60".exec()?
+        let _ = check_torrents(f)?
+        assert step_on("a1", s, f)?.contains("next scan")
+        assert scan(as_saved(id)?, f)? == 1
+        assert step_on("a1", s, f)?.contains("waiting for its flow")
+        let .Some(job) = claim()? else { fail std.NotFound {} }
+        assert job.path == film
+        process(job, f)?
+        assert files("done")?[0].props.contains("\"told\":\"720\"")
+        assert step_on("a1", s, f)?.contains("the library's own now")
+        assert row("a1")?.status == "removed" && made_links("a1")?.is_empty() && exists(film)
+        assert exists(t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?)
+        assert !std.sys.Fs.read_text(t.join("log")?)?.contains("deleteFiles=true")
+        // The other one goes on as before.
+        assert row("a2")?.status == "linked" && !made_links("a2")?.is_empty()
+    }
+}
+
+test "a linked torrent that comes back is known again, and forgotten links are found" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        put_setting("torrents", std.json.encode(s))?
+        let _ = check_torrents(f)?
+        assert link_torrent("a1", s)?
+        let _ = sql"UPDATE torrents SET gone = 5 WHERE hash = 'a1'".exec()?
+        let _ = check_torrents(f)?
+        assert row("a1")?.gone == 0 && row("a1")?.status == "linked"
+        // Before this version, a torrent that was away once lost its row for good.
+        let _ = sql"DELETE FROM torrents WHERE hash = 'a1'".exec()?
+        let lost = std.path.join(s.movies, "lost.mkv")
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('zz', '/dl/lost.mkv', $lost, 1, 1, 1)".exec()?
+        let _ = check_torrents(f)?
+        assert row("a1")?.status == "linked" && row("a1")?.labels == "movies/hd"
+        assert row("zz")?.name == "lost.mkv" && row("zz")?.gone > 0
+        let _ = sql"UPDATE torrents SET gone = 5 WHERE hash = 'zz'".exec()?
+        assert step_on("zz", s, f)?.contains("next scan")
+        // No library watches that folder here, so there is nothing to wait for.
+        assert step_on("zz", s, f)?.contains("the library's own now") && !linked_targets()?.contains(lost)
+    }
+}

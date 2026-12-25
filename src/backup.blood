@@ -92,7 +92,14 @@ fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Err
     write_settings(Settings { trash_days: b.trash_days, schedule: b.schedule.clone(), ..read_settings()? })?
     if b.torrents is .Some(s) {
         let on = torrent_settings()?
-        put_setting("torrents", std.json.encode(TorrentSettings { enabled: on.enabled, auto_link: on.auto_link, remove: on.remove, ..s.clone() }))?
+        // Libraries may have other numbers here; their names are the same.
+        let libs = libraries()?
+        let places: Vec<Shelf> = []
+        for x in s.shelves {
+            let name = if b.libraries.find({ y => y.library.id == x.library }) is .Some(y) { y.library.name.clone() } else { "" }
+            places.push(Shelf { library: if x.library != 0 && libs.find({ y => y.name == name }) is .Some(l) { l.id } else { 0 }, ..x.clone() })
+        }
+        put_setting("torrents", std.json.encode(TorrentSettings { shelves: places, enabled: on.enabled, auto_link: on.auto_link, remove: on.remove, ..s.clone() }))?
     }
     if b.assistant is .Some(s) { put_setting("assistant", std.json.encode(s))? }
     "Restored ${b.flows.len()} flows, ${b.scripts.len()} scripts, ${b.libraries.len()} libraries and ${b.tasks.len()} tasks. New libraries and tasks are switched off, and so is automatic torrent work: look them over, then switch them on. Originals leave the trash ${if b.trash_days == 0 { "never" } else { "after ${b.trash_days} days" }}."

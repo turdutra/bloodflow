@@ -1,0 +1,106 @@
+/// What will happen to a torrent next, in words: which library takes its files, with which flow and values.
+namespace bloodflow
+
+/// Destinations that deliver to a library take their folder from it, so that the two always agree.
+pub fn with_libraries(s: TorrentSettings) -> TorrentSettings needs { sql.Db } fails { sql.Error } {
+    if !s.shelves.any({ x => x.library != 0 }) { return s.clone() }
+    let libs = libraries()?
+    let out: Vec<Shelf> = []
+    for x in s.shelves {
+        if x.library != 0 && libs.find({ l => l.id == x.library }) is .Some(l) { out.push(Shelf { folder: no_slash(l.path), ..x.clone() }) }
+        // The library is gone: the folder it had last is kept.
+        else { out.push(Shelf { library: 0, ..x.clone() }) }
+    }
+    TorrentSettings { shelves: out, ..s.clone() }
+}
+
+/// Before a library is removed: destinations that delivered to it keep its folder.
+pub fn let_go_of_library(id: i64) needs { sql.Db } fails { sql.Error } {
+    if get_setting("torrents")?.is_empty() { return }
+    let s = torrent_settings()?
+    if !s.shelves.any({ x => x.library == id }) { return }
+    s.shelves = [Shelf { library: if x.library == id { 0 } else { x.library }, ..x.clone() } for x in s.shelves]
+    put_setting("torrents", std.json.encode(s))?
+}
+
+fn takes(l: Library, path: str) -> bool { l.enabled && inside(path, no_slash(l.path)) && (l.extensions.is_empty() || list_has(l.extensions, extension(path))) }
+
+/// Empty when its message says it all, or when nothing more will happen.
+pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<FlowRow>) -> str {
+    if t.origin != "qb" || t.gone > 0 || !list_has("ready,linked", t.status) { return "" }
+    if t.status == "linked" && (t.message.starts_with("stays") || t.message.starts_with("ready to be removed")) { return "" }
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
+    let .Some(p) = plan else { return "" }
+    let root = library_for(t.kind, s)
+    if root.is_empty() || p.links.is_empty() { return "" }
+    let paths = [std.path.join(root, l.to) for l in p.links]
+    let film = paths.find({ x => list_has(VIDEO, extension(x)) })
+    let path = if film is .Some(x) { x.clone() } else if paths.find({ x => libs.any({ l => takes(l, x) }) }) is .Some(x) { x.clone() } else { return "" }
+    let near = [l.clone() for l in libs if inside(path, no_slash(l.path))]
+    let .Some(l) = near.find({ x => takes(x, path) }) else {
+        if near.is_empty() { return "It is not converted, because no library watches $root." }
+        return if near.find({ x => x.enabled }) is .Some(x) { "It is not converted, because the library ${x.name} does not take .${extension(path)} files." } else { "It is not converted, because the library ${near[0].name} is off." }
+    }
+    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, s.rules)
+    if !v.met && v.text.starts_with("keeps seeding") { return "It keeps seeding, so ${l.name} does not convert it. The rules under After linking, in the torrent settings, decide this." }
+    let .Some(flow) = all.find({ x => x.id == l.flow_id }) else { return "It is not converted, because the library ${l.name} has no flow." }
+    let (told, _) = given_for(l.given, t.labels)
+    let rule = given_rule(l.given, t.labels)
+    let values = if told.is_empty() { "" } else { " with ${std.text.join(["${x.0} ${x.1}" for x in told], ", ")}" }
+    let first = if t.status == "ready" { if v.met { "Once linked, " } else { "Once linked and seeded, " } } else if v.met { "" } else { "After seeding, " }
+    "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if s.remove { " Then the torrent is removed." } else { "" }}"
+}
+
+/// The rows as the page shows them.
+pub fn with_outlook(rows: Vec<TorrentRow>) -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
+    let s = torrent_settings()?
+    let libs = libraries()?
+    let all = sql"SELECT id, name, '' AS doc FROM flows".query_as<FlowRow>()?
+    [TorrentRow { next: outlook(t, s, libs, all), ..t.clone() } for t in rows]
+}
+
+// ---- torrents that someone else removed ----
+
+/// How long a torrent has to be away before its files are released. qBittorrent lists few or none while it starts.
+const AWAY_S: i64 = 3600
+
+@derive(sql.Row) struct HashRow { hash: str }
+
+/// Linked torrents this check did not see. One that is only being checked again is still there; the
+/// others get the time they were first missed.
+fn note_gone(s: TorrentSettings, now: i64, folder: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { StepError, sql.Error } {
+    let missed = sql"SELECT DISTINCT hash FROM torrent_links WHERE hash NOT IN (SELECT hash FROM torrents WHERE checked >= $now)".query_as<HashRow>()?
+    if missed.is_empty() { return }
+    let there = Set.new<str>()
+    for x in qb_list(s, "all", folder)? { let _ = there.insert(x.hash.clone()) }
+    for m in missed {
+        if there.contains(m.hash) {
+            let _ = sql"UPDATE torrents SET gone = 0, checked = $now WHERE rowid = ${torrent_at(m.hash)?}".exec()?
+            continue
+        }
+        // Forgotten by an earlier version, which kept only the links.
+        if torrent_at(m.hash)? < 0 { store(TorrentRow { hash: m.hash.clone(), name: file_name(made_links(m.hash)?[0].target), labels: "", kind: "", status: "linked", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now })? }
+        let _ = sql"UPDATE torrents SET gone = $now WHERE gone = 0 AND rowid = ${torrent_at(m.hash)?}".exec()?
+    }
+}
+
+/// Lets the files of such a torrent go through their flow, with the values its labels chose, and then
+/// forgets it. Nothing is deleted.
+fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if now - t.gone < AWAY_S { return "no longer in qBittorrent. If it stays away for an hour, its files count as the library's own" }
+    if t.stage.is_empty() {
+        set_stage(t.hash, "transcode")?
+        return "no longer in qBittorrent: waiting for the next scan"
+    }
+    for l in made_links(t.hash)? {
+        // Without a library there is nothing to wait for.
+        if !no_library_for(l.target)?.is_empty() { continue }
+        let state = sql"SELECT status, reason FROM files WHERE path = ${l.target}".query_opt<FileState>()?
+        let .Some(x) = state else { return "no longer in qBittorrent: waiting for the next scan" }
+        if x.status == "queued" || x.status == "processing" { return "no longer in qBittorrent: waiting for its flow" }
+    }
+    let hash = t.hash.clone()
+    let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
+    let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
+    "no longer in qBittorrent; its files are the library's own now"
+}

@@ -265,7 +265,7 @@ pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, s
     for t in torrents()? {
         if Jobs.stopping() { return }
         if t.status != "linked" { continue }
-        let text = try { advance(t, s, f)? } catch {
+        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else { advance(t, s, f)? } } catch {
             StepError { message } => "stays for now: $message",
             _ => ?,
         }

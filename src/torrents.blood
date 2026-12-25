@@ -58,7 +58,11 @@ pub struct TorrentRow { hash: str, name: str, labels: str, kind: str, status: st
     ratio: f64 = 0.0,
     seeded: i64 = 0,
     /// `transcode` once the library copy may go through a flow.
-    stage: str = "" }
+    stage: str = "",
+    /// Since when a linked torrent is no longer in qBittorrent; 0 while it is.
+    gone: i64 = 0,
+    /// What will happen to it, for the page only (see `outlook`).
+    next: str = "" }
 
 @derive(std.Json)
 struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0, tracker: str = "", ratio: f64 = 0.0, seeding_time: i64 = 0 }
@@ -82,7 +86,7 @@ pub fn put_setting(name: str, value: str) needs { sql.Db } fails { sql.Error } {
 pub fn torrent_settings() -> TorrentSettings needs { sql.Db } fails { sql.Error } {
     let text = get_setting("torrents")?
     if text.is_empty() { return TorrentSettings {} }
-    try { std.json.decode<TorrentSettings>(text)? } catch { _ => TorrentSettings {} }
+    with_libraries(try { std.json.decode<TorrentSettings>(text)? } catch { _ => TorrentSettings {} })?
 }
 
 pub fn view_settings(s: TorrentSettings) -> TorrentSettingsView {
@@ -100,7 +104,7 @@ pub fn merge_settings(new: TorrentSettings, old: TorrentSettings) -> TorrentSett
 /// All torrents without their plans and lists of files, which are most of their size. For loops over
 /// everything; `torrent` has the rest of one.
 pub fn torrents() -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, '' AS plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = 'qb'".query_as<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, '' AS plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = 'qb'".query_as<TorrentRow>()?
 }
 
 @derive(sql.Row) struct LabelRow { labels: str }
@@ -132,7 +136,7 @@ pub fn torrent_page(origin: str, find: str, status: str, show: str = "") -> Torr
 
 /// Previews of torrents (`qb`) or of library entries (`lib`), the ones needing a person first.
 pub fn previews(origin: str, find: str = "", show: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
 }
 
 fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
@@ -219,7 +223,7 @@ fn settings_for_check() -> TorrentSettings needs { sql.Db } fails { StepError, s
         _ => fail step_error("BloodFlow could not read the saved torrent settings. Check your backup before saving over them."),
     }
     if !qb_address_ok(s.url) { fail step_error("The saved qBittorrent address is incomplete. Enter the full Web UI address in Torrent settings and save it.") }
-    s
+    with_libraries(s)?
 }
 
 /// Logs in and fetches. curl keeps the session cookie itself, because its name differs by version.
@@ -477,7 +481,7 @@ fn refresh_linked(rows: Vec<TorrentRow>, now: i64) needs { sql.Db } fails { sql.
 
 fn refresh_one(row: TorrentRow, now: i64) needs { sql.Db } fails { sql.Error } {
     let at = torrent_at(row.hash)?
-    let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, checked = $now WHERE rowid = $at".exec()?
+    let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, checked = $now, gone = 0 WHERE rowid = $at".exec()?
 }
 
 /// Fetches every finished torrent and stores a preview of each. Without `fresh`, the list of files is
@@ -500,6 +504,8 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         seen += 1
         // What is linked stays as it was decided, whatever the labels or settings say now.
         if !made_links(t.hash)?.is_empty() {
+            // Its row was lost while it was away.
+            if torrent_at(t.hash)? < 0 { store(TorrentRow { status: "linked", ..row.clone() })? }
             linked.push(row)
             if linked.len() >= LIST_PART {
                 refresh_linked(linked, now)?
@@ -530,8 +536,9 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         store(row)?
     }
     refresh_linked(linked, now)?
-    // Torrents that have left qBittorrent have nothing left to preview.
-    let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now".exec()?
+    note_gone(s, now, folder)?
+    // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library.
+    let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now AND hash NOT IN (SELECT hash FROM torrent_links)".exec()?
     seen
 }
 
@@ -543,7 +550,7 @@ fn known_files(hash: str, name: str, folder: str) -> Vec<TorrentFile> needs { sq
 }
 
 fn torrent(hash: str) -> Option<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE hash = $hash".query_opt<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE hash = $hash".query_opt<TorrentRow>()?
 }
 
 fn set_status(hash: str, status: str, message: str, hold: bool) needs { sql.Db } fails { sql.Error } {
@@ -605,6 +612,7 @@ pub fn sync_tags(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std
         let add: Vec<str> = []
         let drop: Vec<str> = []
         for t in rows {
+            if t.gone > 0 { continue }
             let has = list_has(t.labels, tag)
             if t.status == status && !has { add.push(t.hash.clone()) }
             if t.status != status && has { drop.push(t.hash.clone()) }

@@ -121,11 +121,12 @@ fn asked(req: http.Request, name: str) -> str {
     ""
 }
 
-fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.Fs } fails { BadInput } {
+fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { sql.Db, std.sys.Fs } fails { BadInput, sql.Error } {
     let s = try { std.json.decode<TorrentSettings>(body_text(req)?)? } catch {
         std.json.Bad { .. } => fail bad("the settings could not be read"),
         BadInput { message } => fail BadInput { message },
     }
+    s = with_libraries(s)?
     s.url = s.url.trim()
     if !qb_address_ok(s.url) { fail bad("Enter the full qBittorrent address including http:// or https:// and a host.") }
     if s.minutes < 1 { fail bad("it can check at most once a minute") }
@@ -263,7 +264,10 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             done()
         },
         23 => hit(Jobs.ask_task(TaskAsk { id: id_of(req)?, file: "", reason: "", body: "" })),
-        25 => http.Response.json(200, torrent_page("qb", find_of(req), Jobs.torrent_status(), asked(req, "show"))?),
+        25 => {
+            let page = torrent_page("qb", find_of(req), Jobs.torrent_status(), asked(req, "show"))?
+            http.Response.json(200, TorrentPage { rows: with_outlook(page.rows)?, ..page })
+        },
         26 => {
             Jobs.ask_torrent_check()
             done()
@@ -325,7 +329,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         37 => http.Response.json(200, torrent_page("lib", find_of(req), Jobs.torrent_status(), asked(req, "show"))?),
         69 => {
             let .Some(x) = torrent(req.param(0) ?? "")? else { return http.Response.text(404, move "That torrent is gone.") }
-            http.Response.json(200, x)
+            http.Response.json(200, with_outlook([x])?[0])
         },
         38 => {
             Jobs.ask_torrent("tidy", req.param(0) ?? "")

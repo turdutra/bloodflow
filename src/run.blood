@@ -144,6 +144,15 @@ pub fn given_for(text: str, labels: str) -> (Vec<(str, str)>, str) {
     (out, "")
 }
 
+/// The labels of the rule that `given_for` follows, or nothing.
+pub fn given_rule(text: str, labels: str) -> str {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") && line.ends_with("]") && label_matches(labels, line[1..line.len() - 1].clone()) { return line[1..line.len() - 1].clone().trim() }
+    }
+    ""
+}
+
 /// Hands the library's values to the run, the ones that fit its torrent's labels.
 pub fn Run.take(mut r: Run, text: str, labels: str = "") {
     for x in given_for(text, labels).0 {
