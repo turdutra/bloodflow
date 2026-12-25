@@ -107,6 +107,13 @@ fn new_token() -> str needs { std.sys.Random } fails { BadInput } {
 /// What stands after `?find=` in an address.
 fn find_of(req: http.Request) -> str { asked(req, "find") }
 
+/// A value exactly as it was sent: a path may be long, and may end in a space.
+fn raw_asked(req: http.Request, name: str) -> str {
+    let pairs = try { http.parse_query_pairs(std.text.from_utf8_lossy(req.query()))? } catch { _ => return "" }
+    for x in pairs { if x.0 == name && x.1.len() <= 4096 { return x.1.clone() } }
+    ""
+}
+
 /// One value from the part of the address after the question mark.
 fn asked(req: http.Request, name: str) -> str {
     let pairs = try { http.parse_query_pairs(std.text.from_utf8_lossy(req.query()))? } catch { _ => return "" }
@@ -119,7 +126,8 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { std.sys.F
         std.json.Bad { .. } => fail bad("the settings could not be read"),
         BadInput { message } => fail BadInput { message },
     }
-    if !s.url.starts_with("http://") && !s.url.starts_with("https://") { fail bad("qBittorrent's address must start with http:// or https://") }
+    s.url = s.url.trim()
+    if !qb_address_ok(s.url) { fail bad("Enter the full qBittorrent address including http:// or https:// and a host.") }
     if s.minutes < 1 { fail bad("it can check at most once a minute") }
     let unclear = check_shelves(s.shelves)
     if !unclear.is_empty() { fail BadInput { message: unclear } }
@@ -288,6 +296,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             http.Response.json(200, p)
         },
         74 => http.Response.json(200, shelf_views(torrent_settings()?)),
+        76 => http.Response.json(200, look_in(raw_asked(req, "at"), asked(req, "files") == "1", f)),
         75 => {
             let x = try { std.json.decode<ShelfTry>(body_text(req)?)? } catch {
                 std.json.Bad { .. } => fail bad("the destination could not be read"),
@@ -578,6 +587,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/tidy/{id}", 38),
         (.Get, "/api/torrents/shelves", 74),
         (.Post, "/api/torrents/try", 75),
+        (.Get, "/api/paths", 76),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
         (.Post, "/api/setup", SETUP_ROUTE),

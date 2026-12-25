@@ -1,0 +1,69 @@
+/// Helps to find a folder or file on this server while its path is being typed.
+namespace bloodflow
+
+@derive(std.Json)
+pub struct PathEntry { path: str, dir: bool }
+
+/// `folder` is what was looked into; empty for the places to start from. `note` says why there is nothing to show.
+@derive(std.Json)
+pub struct PathLook { folder: str, entries: Vec<PathEntry>, more: bool, note: str }
+
+const LOOK_MOST: u64 = 200
+/// Folders of the system, which hold nobody's media. They can still be typed.
+const SYSTEM: str = "/proc,/sys,/dev,/run,/etc,/bin,/sbin,/lib,/lib32,/lib64,/libx32,/usr,/boot,/var,/tmp"
+
+/// What fits a path that is typed up to here: `/media/li` looks in `/media` for names with `li`, those that
+/// begin with it first. Only names are read, never contents.
+pub fn look_in(typed: str, files: bool, f: Folders) -> PathLook needs { std.sys.Fs } {
+    if typed.trim().is_empty() || typed == "/" { return PathLook { folder: "", entries: starts(f), more: false, note: "" } }
+    if !typed.starts_with("/") { return PathLook { folder: "", entries: [], more: false, note: "A path on the server starts with /" } }
+    if typed.split("/").any({ x => x == ".." || x == "." }) { return PathLook { folder: "", entries: [], more: false, note: "" } }
+    let cut: u64 = 0
+    for i in 0..typed.len() { if typed.byte(i) == '/' { cut = i } }
+    let folder = if cut == 0 { "/" } else { typed[0..cut].clone() }
+    let part = lower(typed[cut + 1..typed.len()].clone())
+    let list = try { std.sys.Fs.list(folder)? } catch { _ => return PathLook { folder: "$folder/".replace("//", "/"), entries: [], more: false, note: if exists(folder) { "BloodFlow may not look into $folder" } else { "There is no folder $folder" } } }
+    let begin: Vec<PathEntry> = []
+    let inner: Vec<PathEntry> = []
+    for e in list {
+        if e.name.contains("\n") || e.name.contains("\r") || (e.name.starts_with(".") && !part.starts_with(".")) { continue }
+        let name = lower(e.name)
+        let first = name.starts_with(part)
+        if !first && !name.contains(part) { continue }
+        let path = std.path.join(folder, e.name)
+        if folder == "/" && list_has(SYSTEM, path) && part.is_empty() { continue }
+        let dir = e.kind is .Dir || (!(e.kind is .File) && leads_to_folder(path))
+        if !dir && !files { continue }
+        if first { begin.push(PathEntry { path, dir }) } else { inner.push(PathEntry { path, dir }) }
+    }
+    let out: Vec<PathEntry> = []
+    for group in [begin, inner] {
+        for want in [true, false] {
+            let some = [x.clone() for x in group if x.dir == want]
+            some.sort_by({ a, b => lower(a.path).cmp(lower(b.path)) })
+            for x in some { out.push(x.clone()) }
+        }
+    }
+    let more = out.len() > LOOK_MOST
+    if more { out = [out[i].clone() for i in 0..LOOK_MOST] }
+    PathLook { folder: if folder == "/" { "/" } else { "$folder/" }, note: if out.is_empty() { if part.is_empty() { "Nothing in here" } else { "Nothing here has that in its name" } } else { "" }, entries: out, more }
+}
+
+/// Follows a link, which `list` does not.
+fn leads_to_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { _ => false } }
+
+/// Where to begin: whatever was mounted into the container, or else the folders at the top.
+fn starts(f: Folders) -> Vec<PathEntry> needs { std.sys.Fs } {
+    let info = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/mountinfo") ?? [])
+    let found: Vec<str> = []
+    for line in info.lines() {
+        let w = line.split(" ")
+        if w.len() < 5 { continue }
+        let at = w[4].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+        if at == "/" || SYSTEM.split(",").any({ s => inside(at, s) }) || [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(at, x) }) || found.contains(at) || !leads_to_folder(at) { continue }
+        found.push(at)
+    }
+    if found.is_empty() { for e in (std.sys.Fs.list("/") ?? []) { let p = "/${e.name}"; if e.kind is .Dir && !odd_name(e.name) && !list_has(SYSTEM, p) { found.push(p) } } }
+    found.sort_by({ a, b => a.cmp(b) })
+    [PathEntry { path: x.clone(), dir: true } for x in found]
+}

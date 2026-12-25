@@ -204,3 +204,18 @@ test "folders that cannot be hard-linked are noticed" {
         if exists("/dev/shm") && device("/dev/shm") != device(t.path()) { assert link_trouble(t.path(), "/dev/shm").contains("different filesystems") }
     }
 }
+
+test "qBittorrent checks distinguish missing, unreadable and incomplete settings" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        for (text, expected) in [("", "No qBittorrent"), ("broken", "could not read"), ("{}", "incomplete")] {
+            put_setting("torrents", text)?
+            let why = try { settings_for_check()?.url } catch { StepError { message } => message.clone(), _ => ? }
+            assert why.contains(expected)
+        }
+        let url = "http://172.16.0.1:8112"
+        put_setting("torrents", std.json.encode(TorrentSettings { url: url.clone() }))?
+        assert settings_for_check()?.url == url
+        assert qb_address_ok("https://host/") && !qb_address_ok("http://") && !qb_address_ok("http:///api")
+    }
+}

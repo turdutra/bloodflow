@@ -9,7 +9,7 @@ pub fn web_steps() -> Vec<Element> {
     let message = f("message", "Message", "area", "{file.Orig.FileName} is done")
     let server = f("url", "Server address", "text", "http://")
     let key = f("token", "API key", "password", "")
-    let from = f("map_from", "Path here (only if the server sees another path)", "text", "")
+    let from = f("map_from", "Path here (only if the server sees another path)", "folder", "")
     let to = f("map_to", "Path on that server", "text", "")
     [
         el("web.request", "Web", "Web request", ["Success", "Error status"], [

@@ -4,7 +4,7 @@ namespace bloodflow
 pub fn extra_steps() -> Vec<Element> {
     let next: Vec<str> = ["Next"]
     let found: Vec<str> = ["Found", "Not found"]
-    let beside = f("folder", "Folder to put it in", "text", "{folder.Orig.FullName}")
+    let beside = f("folder", "Folder to put it in", "folder", "{folder.Orig.FullName}")
     let every = f("every", "One picture every (seconds)", "number", "10")
     [
         el("tool.shared_script", "Tools", "Shared script", ["Exit code 0", "Exit code 1", "Exit code 2"], [

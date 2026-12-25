@@ -194,6 +194,22 @@ pub fn link_trouble(downloads: str, library: str) -> str needs { std.sys.Fs } {
 
 fn device(path: str) -> Option<u64> needs { std.sys.Fs } { try { .Some(std.sys.Fs.stat(path)?.dev) } catch { _ => .None } }
 
+fn qb_address_ok(url: str) -> bool {
+    let base = no_slash(url)
+    let start: u64 = if base.starts_with("https://") { 8 } else if base.starts_with("http://") { 7 } else { return false }
+    base.len() > start && base.byte(start) != '/' && base.byte(start) != '?' && base.byte(start) != '#' && !base.contains(" ")
+}
+
+fn settings_for_check() -> TorrentSettings needs { sql.Db } fails { StepError, sql.Error } {
+    let text = get_setting("torrents")?
+    if text.is_empty() { fail step_error("No qBittorrent settings are saved. Open Torrent settings and click Save settings.") }
+    let s = try { std.json.decode<TorrentSettings>(text)? } catch {
+        _ => fail step_error("BloodFlow could not read the saved torrent settings. Check your backup before saving over them."),
+    }
+    if !qb_address_ok(s.url) { fail step_error("The saved qBittorrent address is incomplete. Enter the full Web UI address in Torrent settings and save it.") }
+    s
+}
+
 /// Logs in and fetches. curl keeps the session cookie itself, because its name differs by version.
 fn qb_get(s: TorrentSettings, what: str, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let a = send_from(WebCall { method: "GET", url: "${no_slash(s.url)}/api/v2/$what", headers: ["Referer: ${no_slash(s.url)}"], body: "" }, folder, true)?
@@ -455,7 +471,7 @@ fn refresh_one(row: TorrentRow, now: i64) needs { sql.Db } fails { sql.Error } {
 /// Fetches every finished torrent and stores a preview of each. Without `fresh`, the list of files is
 /// only asked for torrents that are new here; it hardly ever changes, and each question is a request.
 pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
-    let s = torrent_settings()?
+    let s = settings_for_check()?
     let folder = std.path.join(f.temp, "torrents")
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()

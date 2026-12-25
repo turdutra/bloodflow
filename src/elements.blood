@@ -5,7 +5,8 @@ namespace bloodflow
 pub struct Field {
     key: str,
     label: str,
-    /// text, area, number, bool, or select (with `options`).
+    /// text, area, number, bool, or select (with `options`). A path on this server is folder or file, and
+    /// files is a list of them, so that the page can help to find it.
     input: str = "text",
     default: str = "",
     options: Vec<str> = [],
@@ -65,7 +66,7 @@ fn core_steps() -> Vec<Element> {
         el("logic.size", "Logic", "File size within", yes_no, [f("min_mb", "Smallest (MB)", "number", "0"), f("max_mb", "Largest (MB), 0 for no limit", "number", "0")]),
         el("logic.size_compare", "Logic", "Smaller than original", yes_no, [f("anyway", "Say yes at any size if the original was in one of these codecs, such as av1", "text", "")]),
         el("logic.matches", "Logic", "Text matches pattern", yes_no, [f("text", "Text", "text", "{file.Name}"), f("pattern", "Regular expression", "text", "")]),
-        el("logic.exists", "Logic", "File exists", yes_no, [f("path", "Path", "text", "{file.FullName}")]),
+        el("logic.exists", "Logic", "File exists", yes_no, [f("path", "Path", "file", "{file.FullName}")]),
         el("logic.var_exists", "Logic", "Variable exists", yes_no, [f("name", "Variable", "text", "")]),
         el("var.set", "Variables", "Set variable", next, [f("name", "Variable", "text", ""), f("value", "Value", "text", "")]),
         el("tool.log", "Tools", "Write to log", next, [f("text", "Text", "text", "{file.Name}")]),
@@ -73,9 +74,9 @@ fn core_steps() -> Vec<Element> {
         el("tool.command", "Tools", "Run a program", ["Exit code 0", "Other exit code"], [
             f("program", "Program", "text", ""), f("args", "Arguments, one per line", "area", ""), f("timeout", "Time limit (seconds)", "number", "3600"), own_copy_field(),
         ]),
-        el("file.copy", "Files", "Copy file", next, [f("to", "Destination folder", "text", ""), f("name", "File name", "text", "{file.Name}")]),
-        el("file.move", "Files", "Move file", next, [f("to", "Destination folder", "text", ""), f("name", "File name", "text", "{file.Name}")]),
-        el("file.write_text", "Files", "Write text file", next, [f("path", "Path", "text", ""), f("text", "Text", "area", "")]),
+        el("file.copy", "Files", "Copy file", next, [f("to", "Destination folder", "folder", ""), f("name", "File name", "text", "{file.Name}")]),
+        el("file.move", "Files", "Move file", next, [f("to", "Destination folder", "folder", ""), f("name", "File name", "text", "{file.Name}")]),
+        el("file.write_text", "Files", "Write text file", next, [f("path", "Path", "file", ""), f("text", "Text", "area", "")]),
         el("file.replace", "Files", "Replace original", next, []),
         el("file.reset", "Files", "Go back to original file", next, []),
         el("video.codec_is", "Video", "Video codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "hevc,av1")]),
@@ -117,7 +118,7 @@ fn filled_in(given: Node, r: Run) -> Node fails { StepError } {
         if e.kind != n.kind { continue }
         for field in e.fields {
             let v = n.config.get_cloned(field.key) ?? ""
-            if field.input == "text" && v.contains("{") {
+            if list_has("text,folder,file", field.input) && v.contains("{") {
                 for name in r.given { v = v.replace("{$name}", r.lookup(name) ?? "") }
                 n.config.insert(field.key.clone(), v)
             } else if field.input == "number" {

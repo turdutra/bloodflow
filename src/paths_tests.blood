@@ -1,0 +1,49 @@
+/// Finding paths while they are typed, and images shrunk to what their library asks for.
+namespace bloodflow
+
+fn seen_in(typed: str, files: bool, f: Folders) -> str needs { std.sys.Fs } { std.text.join([if x.dir { "${file_name(x.path)}/" } else { file_name(x.path) } for x in look_in(typed, files, f).entries], " ") }
+
+test "folders are found by their first letters, and files only when asked for" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for d in ["media/Library", "media/late", "media/torrents", "media/old library", "media/.hidden", "media/Émile & co"] { std.sys.Fs.make_dir_all(t.join(d)?)? }
+        for x in ["media/list.txt", "media/a.mkv"] { std.sys.write_text(t.join(x)?, "x")? }
+        std.sys.Fs.symlink(t.join("media/torrents")?, t.join("media/link")?)?
+        let f = Folders.under(t.join("data")?)
+        let m = t.join("media")?
+        assert seen_in("$m/", false, f) == "late/ Library/ link/ old library/ torrents/ Émile & co/"
+        assert seen_in("$m/L", false, f) == "late/ Library/ link/ old library/ Émile & co/"
+        assert seen_in("$m/li", true, f) == "Library/ link/ list.txt old library/"
+        assert seen_in("$m/.h", false, f) == ".hidden/"
+        assert seen_in("$m/torrents/", false, f) == "" && look_in("$m/torrents/", false, f).note == "Nothing in here"
+        assert look_in("$m/gone/x", false, f).note.contains("There is no folder")
+        for bad in ["$m/../", "media", "$m/./x"] { assert look_in(bad, true, f).entries.is_empty() }
+        assert look_in("$m/li", false, f).folder == "$m/"
+        for i in 0..230 { std.sys.Fs.make_dir_all(t.join("many/d$i")?)? }
+        let many = look_in("${t.path()}/many/", false, f)
+        assert many.entries.len() == 200 && many.more
+        // To begin with: places that hold something of one's own, never the system's or the app's.
+        for x in look_in("", false, f).entries { assert x.dir && x.path.starts_with("/") && !x.path.starts_with("/proc") && !x.path.starts_with("/etc") }
+    }
+}
+
+test "images are limited by their longest side, as their library says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, NoFlows } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for c in [("1600x900", "800x450"), ("900x1600", "450x800"), ("1600x400", "800x200"), ("640x480", "640x480")] {
+            for ext in ["jpg", "png"] {
+                let pic = t.join("a.$ext")?
+                let _ = capture("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=${c.0},noise=alls=20", "-frames:v", "1", "-update", "1", "-q:v", "2", pic.clone()], 60)?
+                let r = Run.new(pic, t.path(), t.join("tmp")?, t.join("trash")?)
+                std.sys.Fs.make_dir_all(r.temp)?
+                r.take("longest_side = 800")
+                let flow = chain([node("a", "input.image", []), node("b", "image.resize", [("width", "{longest_side}"), ("height", "{longest_side}")]), node("c", "logic.size_compare", []), node("d", "file.replace", [])])
+                assert run_flow(flow, mut r) is .Completed
+                let s = probe(pic)?.streams[0].clone()
+                assert "${s.width}x${s.height}" == c.1
+            }
+        }
+    }
+}

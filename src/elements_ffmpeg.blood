@@ -40,7 +40,7 @@ pub fn builder_steps() -> Vec<Element> {
         el("ff.sort", g, "Sort tracks", next, [pick("track", "Tracks", "audio", kinds), f("languages", "Languages in order", "text", "eng")]),
         el("ff.trim", g, "Trim", next, [f("start", "Cut from the start (seconds)", "number", "0"), f("end", "Cut from the end (seconds)", "number", "0")]),
         el("ff.bitrate", g, "Set video bitrate", next, [f("kbps", "Bitrate (kbit/s)", "number", "4000"), pick("passes", "Passes (two is slower and better, processor only)", "1", ["1", "2"])]),
-        el("ff.watermark", g, "Watermark", next, [f("image", "Image file", "text", ""), pick("corner", "Corner", "bottom right", ["bottom right", "bottom left", "top right", "top left"])]),
+        el("ff.watermark", g, "Watermark", next, [f("image", "Image file", "file", ""), pick("corner", "Corner", "bottom right", ["bottom right", "bottom left", "top right", "top left"])]),
         el("ff.burn", g, "Burn in subtitles", next, [f("language", "Language", "text", "eng")]),
         el("ff.add_subs", g, "Add subtitle files next to the film", next, []),
         el("ff.remove_title", g, "Remove tracks by title", next, [pick("track", "Tracks", "audio", kinds), f("pattern", "Regular expression", "text", "(?i)commentary")]),
@@ -58,7 +58,7 @@ pub fn builder_steps() -> Vec<Element> {
 }
 
 /// ffmpeg sees no file it was not told about, so a filter with a file of its own has to name it.
-fn used_files() -> Field { f("files", "Files these options use, one full path per line", "area", "") }
+fn used_files() -> Field { f("files", "Files these options use, one full path per line", "files", "") }
 
 fn use_files(n: Node, mut r: Run) fails { StepError } {
     for line in n.opt("files", "").lines() { if !line.trim().is_empty() { r.reads.push(full_path(r.expand_as("path", line.trim()))?) } }

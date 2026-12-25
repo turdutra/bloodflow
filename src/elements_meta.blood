@@ -9,7 +9,7 @@ pub fn meta_steps() -> Vec<Element> {
         el("meta.episode", "Metadata", "Look up TV episode (TVmaze)", found, [f("url", "Server", "text", "https://api.tvmaze.com")]),
         el("meta.rename_movie", "Metadata", "Rename movie", next, [f("name", "Name", "text", "{movie.Title} ({movie.Year}).{ext}")]),
         el("meta.rename_episode", "Metadata", "Rename episode", next, [f("name", "Name", "text", "{show.Title} - S{episode.Season2}E{episode.Number2} - {episode.Title}.{ext}")]),
-        el("meta.nfo", "Metadata", "Write NFO file", next, [f("path", "File to write", "text", "{folder.Orig.FullName}/{file.Orig.FileNameNoExtension}.nfo")]),
+        el("meta.nfo", "Metadata", "Write NFO file", next, [f("path", "File to write", "file", "{folder.Orig.FullName}/{file.Orig.FileNameNoExtension}.nfo")]),
         el("meta.genre", "Metadata", "Genre is", ["Yes", "No"], [f("list", "Genres, separated by commas", "text", "Animation")]),
     ]
 }

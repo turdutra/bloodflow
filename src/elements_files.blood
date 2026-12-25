@@ -5,7 +5,7 @@ pub fn file_steps() -> Vec<Element> {
     let yes_no: Vec<str> = ["Yes", "No"]
     let next: Vec<str> = ["Next"]
     [
-        el("logic.folder_exists", "Logic", "Folder exists", yes_no, [f("path", "Folder", "text", "{folder.FullName}")]),
+        el("logic.folder_exists", "Logic", "Folder exists", yes_no, [f("path", "Folder", "folder", "{folder.FullName}")]),
         el("logic.var_matches", "Logic", "Variable matches", yes_no, [f("name", "Variable", "text", ""), f("pattern", "Regular expression", "text", "")]),
         el("logic.reason", "Logic", "Failure reason matches", yes_no, [f("pattern", "Regular expression", "text", "")]),
         el("logic.age", "Logic", "File is older than", yes_no, [f("days", "Days", "number", "30")]),
@@ -18,16 +18,16 @@ pub fn file_steps() -> Vec<Element> {
         el("logic.dolby_only", "Logic", "Only in Dolby Vision (cannot be converted)", yes_no, []),
         el("logic.subtitles", "Logic", "Has subtitles in language", yes_no, [f("language", "Language (empty for any)", "text", "")]),
         el("logic.audio_codec", "Logic", "Audio codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "aac")]),
-        el("file.create_folder", "Files", "Create folder", next, [f("path", "Folder", "text", "")]),
+        el("file.create_folder", "Files", "Create folder", next, [f("path", "Folder", "folder", "")]),
         el("file.rename", "Files", "Rename working file", next, [f("name", "New name", "text", "{file.NameNoExtension}.{ext}")]),
         el("file.rename_pattern", "Files", "Replace text in file name", next, [f("pattern", "Regular expression", "text", ""), f("with", "Replace with", "text", "")]),
-        el("file.set_working", "Files", "Set working file", next, [f("path", "Path", "text", "")]),
+        el("file.set_working", "Files", "Set working file", next, [f("path", "Path", "file", "")]),
         el("file.delete_original", "Files", "Move original to trash", next, []),
         el("file.delete_empty", "Files", "Delete original's folder if empty", ["Deleted", "Not empty"], []),
         el("file.touch", "Files", "Set modified time to now", next, []),
-        el("file.library_copy", "Files", "Copy keeping library folders", next, [f("to", "Destination folder", "text", "")]),
+        el("file.library_copy", "Files", "Copy keeping library folders", next, [f("to", "Destination folder", "folder", "")]),
         el("file.zip", "Files", "Pack working file", next, [pick("format", "Format", "zip", ["zip", "7z"])]),
-        el("file.unpack", "Files", "Unpack archive", next, [f("to", "Destination folder", "text", "")]),
+        el("file.unpack", "Files", "Unpack archive", next, [f("to", "Destination folder", "folder", "")]),
         el("tool.checksum", "Tools", "Checksum", next, [pick("kind", "Kind", "sha256", ["md5", "sha1", "sha256", "sha512"])]),
         el("tool.log_vars", "Tools", "Write all variables to log", next, []),
         el("tool.script", "Tools", "Script", ["Exit code 0", "Exit code 1", "Exit code 2"], [

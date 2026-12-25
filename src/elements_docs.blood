@@ -11,7 +11,7 @@ pub fn docs_steps() -> Vec<Element> {
     let password = f("password", "Password", "password", "")
     [
         el("comic.to_cbz", "Books", "Comic to CBZ", ["Converted", "Already CBZ"], [f("dpi", "Sharpness of PDF pages (dpi)", "number", "200")]),
-        el("comic.extract", "Books", "Extract comic pages", next, [f("to", "Destination folder", "text", "")]),
+        el("comic.extract", "Books", "Extract comic pages", next, [f("to", "Destination folder", "folder", "")]),
         el("comic.info", "Books", "Write comic info", next, [f("series", "Series", "text", "{folder.Orig.Name}"), f("number", "Number", "text", ""), f("title", "Title", "text", ""), f("year", "Year", "text", ""), f("writer", "Writer", "text", "")]),
         el("book.convert", "Books", "Convert e-book (needs Calibre)", next, [pick("format", "Format", "epub", ["epub", "azw3", "mobi", "pdf"])]),
         el("audio.book", "Audio", "Folder to audiobook", next, [f("title", "Title", "text", "{file.Name}"), f("author", "Author", "text", ""), f("bitrate", "Bitrate (kbit/s)", "number", "96")]),

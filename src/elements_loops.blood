@@ -8,17 +8,17 @@ pub fn loop_steps() -> Vec<Element> {
     [
         el("input.folder", "Input", "Folder", next, []),
         el("each.file", "Loops", "For each file in folder", each, [
-            f("folder", "Folder", "text", "{folder.Orig.FullName}"), f("extensions", "Extensions, separated by commas (empty for all)", "text", ""),
+            f("folder", "Folder", "folder", "{folder.Orig.FullName}"), f("extensions", "Extensions, separated by commas (empty for all)", "text", ""),
             pick("deep", "Also in subfolders", "no", ["no", "yes"]), f("name", "Variable for its path", "text", "item"),
         ]),
         el("each.line", "Loops", "For each entry in list", each, [f("list", "Entries, one per line or separated by commas", "area", ""), f("name", "Variable for the entry", "text", "item")]),
         el("logic.matches_all", "Logic", "All patterns match", yes_no, [f("rules", "One per line: text = regular expression", "area", "{file.Name} = ")]),
-        el("logic.folder_age", "Logic", "Folder is older than", yes_no, [f("folder", "Folder", "text", "{folder.Orig.FullName}"), f("days", "Days since its newest file changed", "number", "30")]),
+        el("logic.folder_age", "Logic", "Folder is older than", yes_no, [f("folder", "Folder", "folder", "{folder.Orig.FullName}"), f("days", "Days since its newest file changed", "number", "30")]),
         el("logic.tag", "Logic", "File has tag", yes_no, [f("tag", "Tag", "text", "")]),
         el("logic.later", "Logic", "Try again later", [], [f("minutes", "Minutes to wait", "number", "60")]),
         el("prop.set", "Variables", "Set lasting property", next, [f("name", "Name", "text", ""), f("value", "Value (empty removes it)", "text", "")]),
         el("prop.tag", "Variables", "Tag file", next, [f("tags", "Tags, separated by commas", "text", "")]),
-        el("file.move_folder", "Files", "Move folder", next, [f("to", "New parent folder", "text", "")]),
+        el("file.move_folder", "Files", "Move folder", next, [f("to", "New parent folder", "folder", "")]),
         el("ff.auto", "FFmpeg Builder", "Find quality by samples", next, [
             pick("target", "Picture should look", "very good", ["good", "very good", "excellent"]), f("best", "Never better than quality", "number", "16"), f("worst", "Never worse than quality", "number", "36"),
         ]),
