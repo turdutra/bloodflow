@@ -103,6 +103,18 @@ pub fn torrents() -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
     sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, '' AS plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage FROM torrents WHERE origin = 'qb'".query_as<TorrentRow>()?
 }
 
+@derive(sql.Row) struct LabelRow { labels: str }
+
+/// Every category and tag seen on a torrent, except BloodFlow's own.
+pub fn torrent_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for x in sql"SELECT DISTINCT labels FROM torrents WHERE origin = 'qb'".query_as<LabelRow>()? {
+        for l in x.labels.split(",") { if !l.trim().is_empty() && !l.trim().starts_with("bf-") && !out.contains(l.trim()) { out.push(l.trim()) } }
+    }
+    out.sort_by({ a, b => lower(a).cmp(lower(b)) })
+    out
+}
+
 /// Rows one page shows. The ones needing a person come first, and the search finds the others.
 const PAGE_ROWS: i64 = 300
 

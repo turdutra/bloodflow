@@ -201,11 +201,25 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
     load_props(file.props, mut r)
-    if lib is .Some(l) { r.take(l.given) }
-    let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } { run_file(mut r, doc) }
+    let labels = labels_of(file)?
+    if lib is .Some(l) { r.take(l.given, labels) }
+    let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } {
+        if !labels.is_empty() { Monitor.log("its torrent has: $labels") }
+        if !r.given.is_empty() { Monitor.log("values: ${std.text.join(["$x = ${r.vars.get_cloned(x) ?? ""}" for x in r.given], ", ")}") }
+        run_file(mut r, doc)
+    }
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
     record_surely(file.id, out)
+}
+
+/// The category and tags of the torrent a file came from. They are kept with the file, because the torrent
+/// may be gone when it runs once more.
+fn labels_of(file: FileRow) -> str needs { sql.Db } fails { sql.Error } {
+    let now = sql"SELECT t.labels FROM torrent_links l JOIN torrents t ON t.hash = l.hash WHERE l.target = ${file.path} OR substr(l.target, 1, length(${file.path}) + 1) = ${file.path} || '/' LIMIT 1".scalar_opt<str>()?
+    let .Some(labels) = now else { return sql"SELECT labels FROM files WHERE id = ${file.id}".scalar_opt<str>()? ?? "" }
+    let _ = sql"UPDATE files SET labels = $labels WHERE id = ${file.id}".exec()?
+    labels
 }
 
 /// Stores a result, however long the disk takes. The work is done by now, and a file whose result got

@@ -25,6 +25,7 @@ pub struct Library {
     /// Each folder directly inside is one item, instead of each file.
     folders: bool = false,
     /// Values for the flow, one per line: `size = 1080` stands for {size} in its steps.
+    /// Below a line such as `[4k]` stand other values, for files of a torrent with that category or tag.
     given: str = "",
     /// Files that are there already are left alone: they get the status `left`, and only what comes later runs.
     only_new: bool = false,
@@ -165,6 +166,9 @@ ALTER TABLE libraries ADD COLUMN only_new INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE libraries ADD COLUMN first_look INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX files_by_looks ON files(mtime_seen, size_seen);
 "# },
+        sql.Migration { version: 20, name: "labels of the torrent a file came from", up: r#"
+ALTER TABLE files ADD COLUMN labels TEXT NOT NULL DEFAULT '';
+"# },
     ]
 }
 
@@ -301,7 +305,7 @@ pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false) 
     let now = now_s()
     if sql"SELECT id, status, size_seen, mtime_seen FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
         if s.status == "processing" || (s.size_seen == size && s.mtime_seen == mtime) { return false }
-        let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', hold = 0, crashes = 0, added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
+        let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', hold = 0, crashes = 0, labels = '', added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
         return s.status != "queued"
     }
     let status = if leave { "left" } else { "queued" }

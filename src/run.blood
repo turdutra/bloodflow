@@ -110,10 +110,24 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
 const TAKEN: str = "ext,temp,genres,lang,codec,channels"
 
 /// Reads a library's values. The text says what is wrong, if anything.
-pub fn given_values(text: str) -> (Vec<(str, str)>, str) {
+pub fn given_values(text: str) -> (Vec<(str, str)>, str) { given_for(text, "") }
+
+/// The values for a file whose torrent has these labels. A line `[4k, archive]` begins a rule: the values
+/// below it take the place of the ones at the top. The first rule that fits counts.
+pub fn given_for(text: str, labels: str) -> (Vec<(str, str)>, str) {
     let out: Vec<(str, str)> = []
-    for line in text.lines() {
-        if line.trim().is_empty() { continue }
+    let counts = true
+    let found = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let wanted = line[1..line.len() - 1].clone()
+            if wanted.replace(",", "").trim().is_empty() { return ([], "say for which categories or tags the other values are") }
+            counts = !found && label_matches(labels, wanted)
+            if counts { found = true }
+            continue
+        }
         let at = line.find("=") ?? 0
         let name = line[0..at].clone().trim()
         let good = !name.is_empty() && !digit(name.byte(0))
@@ -123,14 +137,16 @@ pub fn given_values(text: str) -> (Vec<(str, str)>, str) {
         }
         if !good { return ([], "'$line' should look like: name = value, with letters, digits and _ in the name") }
         if list_has(TAKEN, name) { return ([], "{$name} already means something else in steps, so a value needs another name") }
+        if !counts { continue }
+        out.retain({ x => x.0 != name })
         out.push((name, line[at + 1..line.len()].clone().trim()))
     }
     (out, "")
 }
 
-/// Hands the library's values to the run.
-pub fn Run.take(mut r: Run, text: str) {
-    for x in given_values(text).0 {
+/// Hands the library's values to the run, the ones that fit its torrent's labels.
+pub fn Run.take(mut r: Run, text: str, labels: str = "") {
+    for x in given_for(text, labels).0 {
         r.given.push(x.0.clone())
         r.vars.insert(x.0.clone(), x.1.clone())
     }

@@ -296,6 +296,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             http.Response.json(200, p)
         },
         74 => http.Response.json(200, shelf_views(torrent_settings()?)),
+        77 => http.Response.json(200, torrent_labels()?),
         76 => http.Response.json(200, look_in(raw_asked(req, "at"), asked(req, "files") == "1", f)),
         75 => {
             let x = try { std.json.decode<ShelfTry>(body_text(req)?)? } catch {
@@ -588,6 +589,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/torrents/shelves", 74),
         (.Post, "/api/torrents/try", 75),
         (.Get, "/api/paths", 76),
+        (.Get, "/api/torrents/labels", 77),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
         (.Post, "/api/setup", SETUP_ROUTE),

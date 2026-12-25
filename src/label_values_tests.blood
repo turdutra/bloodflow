@@ -1,0 +1,60 @@
+/// Values that depend on the category or tags of the torrent a file came from.
+namespace bloodflow
+
+fn told(text: str, labels: str) -> str { std.text.join(["${x.0}=${x.1}" for x in given_for(text, labels).0], " ") }
+
+test "a torrent's category or tag chooses its values, the first rule that fits" {
+    let text = "size = 1080\nover = 1000\n[4k, archive]\nsize = 2160\n\n[ movies/small ]\nsize = 720\nover = 760\nextra = x"
+    assert given_for(text, "").1.is_empty()
+    assert told(text, "") == "size=1080 over=1000"
+    assert told(text, "movies, other") == "size=1080 over=1000"
+    assert told(text, "movies, 4K") == "over=1000 size=2160"
+    assert told(text, "movies/small") == "size=720 over=760 extra=x"
+    // Both fit: the one that comes first counts, whatever the order of the tags.
+    assert told(text, "movies/small, archive") == "over=1000 size=2160"
+    // A category counts for the ones below it, as with destinations.
+    assert told("size = 1\n[movies]\nsize = 2", "movies/hd") == "size=2"
+    // Mistakes are found in every rule, not only in the one that is used.
+    for bad in ["[]\nsize = 2", "[ , ]\nsize = 2", "[4k]\nsize", "[4k]\next = mkv", "[4k\nsize = 2"] { assert !given_values(bad).1.is_empty() }
+}
+
+test "a file keeps its torrent's labels when the torrent is gone, and a new file does not inherit them" {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        for x in ["temp", "trash", "logs"] { std.sys.Fs.make_dir_all(t.join("data/$x")?)? }
+        // The flow writes down which size it was told.
+        let doc = std.json.encode(chain([node("a", "input.file", []), node("b", "prop.set", [("name", "told"), ("value", "{size}")])]))
+        let flow = save_flow(FlowRow { name: "f", doc })?
+        for x in ["big", "plain"] { write_file(t.join("lib/$x.mkv")?, x)? }
+        let id = save_library(Library { name: "films", path: t.join("lib")?, flow_id: flow, settle_s: 0, given: "size = 1080\n[4k]\nsize = 2160" })?
+        let big = t.join("lib/big.mkv")?
+        store(TorrentRow { hash: "h", name: "Big", labels: "movies, 4k", kind: "movie", status: "linked", message: "", title: "", year: 0, tmdb: "", plan: "", checked: 1 })?
+        let _ = sql"UPDATE torrents SET stage = 'transcode' WHERE hash = 'h'".exec()?
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('h', '/dl/big.mkv', $big, 1, 1, 1)".exec()?
+        assert torrent_labels()? == ["4k", "movies"]
+        assert scan(as_saved(id)?, f)? == 2
+        assert size_told("big", t.path(), f)? == "2160"
+        assert size_told("plain", t.path(), f)? == "1080"
+        // The torrent is removed, and the film runs once more.
+        let _ = sql"DELETE FROM torrent_links".exec()?
+        let _ = sql"DELETE FROM torrents".exec()?
+        assert size_told("big", t.path(), f)? == "2160"
+        // Another film under the same name has nothing to do with that torrent.
+        write_file(big, "something else altogether")?
+        let _ = scan(as_saved(id)?, f)?
+        assert size_told("big", t.path(), f)? == "1080"
+    }
+}
+
+fn size_told(name: str, root: str, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error, std.NotFound } {
+    let path = "$root/lib/$name.mkv"
+    let x = sql"SELECT ${sql.unsafe_raw(FILE_COLS)} FROM files WHERE path = $path".query_one<FileRow>()?
+    process(x, f)?
+    let props = sql"SELECT props FROM files WHERE path = $path".scalar<str>()?
+    let at = props.find("told\":\"") ?? 0
+    let rest = props[at + 7..props.len()].clone()
+    rest[0..rest.find("\"") ?? 0].clone()
+}
