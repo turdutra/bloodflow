@@ -82,6 +82,7 @@ fn core_steps() -> Vec<Element> {
         el("video.codec_is", "Video", "Video codec is", yes_no, [f("list", "Codecs, separated by commas", "text", "hevc,av1")]),
         el("video.read", "Video", "Read video information", ["Video", "Not a video"], []),
         el("video.resolution", "Video", "Video resolution", ["4K", "1080p", "720p", "Smaller"], []),
+        el("video.per_minute", "Video", "Larger than, for its length", yes_no, [f("mb", "MB per minute (a film of 2 hours at 30 is 3.5 GB)", "number", "30")]),
         el("video.short_side", "Video", "Shortest side larger than", yes_no, [f("size", "Pixels", "number", "720"), f("margin", "Pixels over that still count as small enough", "number", "40"), pick("wide", "Measure wide films by their length (1920x800 counts as 1080)", "no", ["no", "yes"])]),
         el("video.portrait", "Video", "Video is portrait", yes_no, []),
     ]
@@ -239,6 +240,14 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
             let side = std.num.min(w, h)
             if n.opt("wide", "no") == "yes" { side = std.num.max(side, std.num.max(w, h) * 9 / 16) }
             yes(side.to_f64() > number(n, "size", "720") + number(n, "margin", "40"))
+        },
+        // The whole file, sound included: that is what takes up the space.
+        "video.per_minute" => {
+            let minutes = probe(r.working)?.seconds() / 60.0
+            if minutes <= 0.0 { fail step_error("this file does not say how long it is") }
+            let per = size_of(r.working)?.to_f64() / 1048576.0 / minutes
+            Monitor.log("${short(per)} MB per minute")
+            yes(per > number(n, "mb", "30"))
         },
         "video.portrait" => {
             let (w, h) = shown_size(mut r)?

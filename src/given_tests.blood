@@ -46,3 +46,20 @@ test "values are kept with the library and reach its flow" {
         }
     }
 }
+
+test "a film is large or small for its length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("a.mkv")?
+        make_clip(film, 3)?
+        let r = Run.new(film, t.path(), t.path(), t.join("trash")?)
+        // Three seconds are a twentieth of a minute.
+        let per = size_of(film)?.to_f64() / 1048576.0 * 60.0 / probe(film)?.seconds()
+        assert per > 1.0
+        assert step("video.per_minute", [("mb", "${(per * 0.9).to_u64()}")], mut r)? == 1
+        assert step("video.per_minute", [("mb", "${(per * 1.1).to_u64() + 1}")], mut r)? == 2
+        r.take("most = ${per.to_u64() + 5}")
+        assert step("video.per_minute", [("mb", "{most}")], mut r)? == 2
+    }
+}
