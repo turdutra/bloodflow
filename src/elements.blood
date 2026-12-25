@@ -118,7 +118,7 @@ fn filled_in(given: Node, r: Run) -> Node fails { StepError } {
         if e.kind != n.kind { continue }
         for field in e.fields {
             let v = n.config.get_cloned(field.key) ?? ""
-            if list_has("text,folder,file", field.input) && v.contains("{") {
+            if list_has("text,folder,file,model,labels", field.input) && v.contains("{") {
                 for name in r.given { v = v.replace("{$name}", r.lookup(name) ?? "") }
                 n.config.insert(field.key.clone(), v)
             } else if field.input == "number" {

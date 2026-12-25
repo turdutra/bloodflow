@@ -1,0 +1,159 @@
+/// The list of films, and flows that someone sends single films through.
+namespace bloodflow
+
+/// A short film with these sound and subtitle languages, and the size it is shown in.
+fn make_film(path: str, size: str, audio: Vec<str>, subs: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    try { std.sys.Fs.make_dir_all(parent_dir(path))? } catch { e => fail io_step(e, "no folder") }
+    let srt = "$path.srt"
+    write_fresh(srt, "1\n00:00:00,100 --> 00:00:00,900\nHello there\n")?
+    let a: Vec<str> = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=$size:rate=10:duration=1", "-f", "lavfi", "-i", "sine=duration=1", "-i", srt.clone(), "-map", "0:v"]
+    for _ in audio { for x in ["-map", "1:a"] { a.push(x.clone()) } }
+    for _ in subs { for x in ["-map", "2:s"] { a.push(x.clone()) } }
+    for i in 0..audio.len() { for x in ["-metadata:s:a:$i", "language=${audio[i]}"] { a.push(x.clone()) } }
+    for i in 0..subs.len() { for x in ["-metadata:s:s:$i", "language=${subs[i]}"] { a.push(x.clone()) } }
+    for x in ["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "srt", path.clone()] { a.push(x.clone()) }
+    let _ = capture("ffmpeg", a, 60)?
+    std.sys.Fs.remove(srt) ?? ()
+}
+
+fn found(x: FilmFilter) -> str needs { sql.Db } fails { sql.Error } { std.text.join([stem(m.path) for m in film_page(x, false)?.rows], " ") }
+fn film_of(path: str) -> Film needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let .Some(id) = sql"SELECT id FROM films WHERE path = $path".scalar_opt<i64>()? else { fail std.NotFound {} }
+    let .Some(x) = one_film(id)? else { fail std.NotFound {} }
+    x
+}
+fn spot(path: str) -> str needs { sql.Db } fails { sql.Error } {
+    let x = sql"SELECT id, status, size_seen, mtime_seen, once, back FROM files WHERE path = $path".query_opt<Seen>()?
+    if x is .Some(s) { "${s.status} ${s.once} ${s.back}".trim() } else { "none" }
+}
+
+test "films are listed with their languages, and those that lack one are found" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let lib = t.join("lib")?
+        make_film("$lib/A/a.mkv", "1920x800", ["jpn", "eng"], ["por", "zz"])?
+        make_film("$lib/b.mkv", "1280x720", ["eng"], ["eng"])?
+        make_film("$lib/c.mkv", "640x480", [], [])?
+        write_file("$lib/c.pt-BR.forced.srt", "x")?
+        write_file("$lib/broken.mkv", "not a film")?
+        write_file("$lib/notes.txt", "x")?
+        let id = save_library(Library { name: "films", path: lib.clone(), flow_id: 0, settle_s: 0 })?
+        let l = as_saved(id)?
+        assert look_through(l, f)? == 4
+        let a = film_of("$lib/A/a.mkv")?
+        assert a.audio == "ja,en" && a.subs == "pt,zz" && a.pictures == "" && a.lines == 1080 && a.width == 1920 && a.codec == "h264" && a.seconds == 1
+        assert film_of("$lib/c.mkv")?.subs == "" && film_of("$lib/c.mkv")?.audio == "" && film_of("$lib/c.mkv")?.lines == 576
+        assert !film_of("$lib/broken.mkv")?.problem.is_empty()
+        assert found(FilmFilter { want: "en", lacking: true })? == "a broken c"
+        assert film_page(FilmFilter { want: "en" }, false)?.lacking == 3 && film_page(FilmFilter { want: "en" }, false)?.found == 4
+        assert found(FilmFilter { audio: "ja" })? == "a" && found(FilmFilter { lines: 720 })? == "b" && found(FilmFilter { find: "/a/" })? == "a" && found(FilmFilter { library: id + 1 })? == ""
+        assert film_page(FilmFilter {}, false)?.audio == ["en", "ja"] && film_page(FilmFilter {}, false)?.lines == [1080, 720, 576]
+        // Nothing changed: nothing is opened again. A subtitle put beside a film is noticed, for that film alone.
+        assert look_through(l, f)? == 0
+        write_file("$lib/c.AI.en.srt", "x")?
+        assert look_through(l, f)? == 1
+        assert found(FilmFilter { want: "en", lacking: true })? == "a broken"
+        std.sys.Fs.remove("$lib/b.mkv")?
+        let _ = look_through(l, f)?
+        assert found(FilmFilter {})? == "a broken c"
+        delete_library(id)?
+        assert found(FilmFilter {})? == ""
+    }
+    assert lines_of(3840, 1600) == 2160 && lines_of(1920, 1080) == 1080 && lines_of(1080, 1920) == 1080 && lines_of(1280, 536) == 720 && lines_of(720, 576) == 576 && lines_of(0, 0) == 0
+}
+
+test "a flow of someone's choice runs once, and leaves every film where it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["done", "wait", "left", "seed", "fail"] { make_film("$lib/$x.mkv", "320x240", ["eng"], [])? }
+        let normal = save_flow(FlowRow { name: "normal", doc: std.json.encode(chain([node("a", "input.file", []), node("b", "prop.set", [("name", "by"), ("value", "normal")])])) })?
+        // Writes a file beside the film, the way the translation does.
+        let extra = save_flow(FlowRow { name: "extra", doc: std.json.encode(chain([node("a", "input.file", []), node("b", "tool.script", [("language", "sh"), ("code", "echo hi > \"$$BF_TEMP/x.srt\"; echo \"file:$$BF_TEMP/x.srt\"")]), node("c", "file.copy", [("to", "{folder.Orig.FullName}"), ("name", "{file.Orig.FileNameNoExtension}.en.srt")])])) })?
+        let id = save_library(Library { name: "films", path: lib.clone(), flow_id: normal, settle_s: 0, extensions: "mkv" })?
+        let l = as_saved(id)?
+        // Still seeding, so its library does not know it yet.
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('h', '/dl/x', ${"$lib/seed.mkv"}, 1, 1, 1)".exec()?
+        assert scan(l, f)? == 4 && look_through(l, f)? == 5
+        for x in ["done", "left", "fail"] { let _ = sql"UPDATE files SET status = ${if x == "fail" { "failed" } else { x }}, started = 5, finished = 9, reason = ${if x == "fail" { "why" } else { "" }} WHERE path = ${"$lib/$x.mkv"}".exec()? }
+        let _ = sql"UPDATE files SET hold = 9999999999 WHERE path = ${"$lib/wait.mkv"}".exec()?
+        let before = std.text.join([spot("$lib/$x.mkv")? for x in ["done", "wait", "left", "seed", "fail"]], ", ")
+        assert before == "done 0, queued 0, left 0, none, failed 0"
+
+        // Asked for, and taken back.
+        assert ask_films(FilmAsk { flow: extra, all: true })? == 5
+        assert spot("$lib/seed.mkv")? == "queued $extra aside" && film_page(FilmFilter {}, false)?.asked == 5
+        assert unask_films(film_of("$lib/done.mkv")?.id)? == 1 && spot("$lib/done.mkv")? == "done 0"
+        assert unask_films(0)? == 4 && spot("$lib/wait.mkv")? == "queued 0" && spot("$lib/seed.mkv")? == "aside 0"
+        let _ = sql"UPDATE files SET hold = 9999999999 WHERE path = ${"$lib/wait.mkv"}".exec()?
+
+        // The library may be switched off: someone asked for this.
+        let _ = save_library(Library { enabled: false, ..as_saved(id)? })?
+        assert ask_films(FilmAsk { flow: extra, all: true, filter: FilmFilter { want: "en", lacking: true } })? == 5
+        let n: u64 = 0
+        while claim()? is .Some(x) {
+            assert x.once == extra
+            // A scan in between does not hand it out twice.
+            assert scan(l, f)? == 0
+            process(x, f)?
+            n += 1
+        }
+        assert n == 5
+        for x in ["done", "wait", "left", "seed", "fail"] {
+            let m = film_of("$lib/$x.mkv")?
+            assert m.subs == "en" && m.ran == "extra" && m.ran_status == "done" && m.ran_at > 0 && m.once == 0
+        }
+        assert found(FilmFilter { want: "en", lacking: true })? == ""
+        assert std.text.join([spot("$lib/$x.mkv")? for x in ["done", "wait", "left", "seed", "fail"]], ", ") == "done 0, queued 0, left 0, aside 0, failed 0"
+        let old = files("failed")?[0].clone()
+        assert old.reason == "why" && old.finished == 9 && old.started == 5
+
+        // The one that waited goes through its library's flow now, and the seeding one when its torrent is done.
+        let _ = save_library(Library { enabled: true, ..as_saved(id)? })?
+        let .Some(w) = claim()? else { fail std.NotFound {} }
+        assert w.path == "$lib/wait.mkv" && w.once == 0
+        process(w, f)?
+        assert spot("$lib/wait.mkv")? == "done 0" && files("done")?.any({ x => x.path == "$lib/wait.mkv" && x.props.contains("normal") }) && film_of("$lib/wait.mkv")?.ran == "extra"
+        assert scan(l, f)? == 0
+        let _ = sql"DELETE FROM torrent_links".exec()?
+        assert scan(l, f)? == 1 && spot("$lib/seed.mkv")? == "queued 0"
+    }
+}
+
+test "a chosen flow that fails, or takes the server down, changes nothing for the film" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let film = t.join("lib/a.mkv")?
+        make_film(film, "320x240", ["eng"], [])?
+        let bad = save_flow(FlowRow { name: "bad", doc: std.json.encode(chain([node("a", "input.file", []), node("b", "logic.fail", [("reason", "on purpose")])])) })?
+        let id = save_library(Library { name: "films", path: t.join("lib")?, flow_id: 0, settle_s: 0 })?
+        assert scan(as_saved(id)?, f)? == 1 && look_through(as_saved(id)?, f)? == 1
+        let _ = sql"UPDATE files SET status = 'done'".exec()?
+        let _ = ask_films(FilmAsk { flow: bad, ids: [film_of(film)?.id, 999] })?
+        let .Some(x) = claim()? else { fail std.NotFound {} }
+        process(x, f)?
+        assert spot(film)? == "done 0" && film_of(film)?.ran_status == "failed" && film_of(film)?.ran_reason.contains("on purpose")
+        for i in 0..3 {
+            let _ = ask_films(FilmAsk { flow: bad, ids: [film_of(film)?.id] })?
+            if i > 0 { let _ = sql"UPDATE files SET crashes = 2".exec()? }
+            let _ = claim()?
+            let _ = requeue_interrupted()?
+            assert spot(film)? == if i == 0 { "queued $bad done" } else { "done 0" }
+        }
+        // A new file under the name is its library's business, after the flow that was asked for.
+        let _ = ask_films(FilmAsk { flow: bad, ids: [film_of(film)?.id] })?
+        make_film(film, "640x360", ["eng"], [])?
+        assert scan(as_saved(id)?, f)? == 0 && spot(film)? == "queued $bad queued"
+    }
+}

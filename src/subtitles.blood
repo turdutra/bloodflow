@@ -7,7 +7,7 @@ pub fn subtitle_steps() -> Vec<Element> {
     [
         el("subs.translate", "Subtitles", "Translate subtitles", ["Translated", "Already there", "No text subtitle"], [
             f("to", "Into (language)", "text", "English"), f("from", "Only from these languages, best first (empty for any)", "text", ""),
-            f("wishes", "Wishes, such as: informal, Brazilian spelling", "text", ""), f("model", "Model (empty uses the assistant's; a small one costs far less)", "text", ""),
+            f("wishes", "Wishes, such as: informal, Brazilian spelling", "text", ""), f("model", "Model (a small one costs far less)", "model", ""),
             pick("notes", "Read the whole film once first, to keep names and tone the same", "yes", ["yes", "no"]),
             pick("think", "Hidden thinking, which costs tokens and rarely helps a translation", "little", ["little", "the model's choice"]),
             f("label", "Word in the file name that marks it as machine-made (may be empty)", "text", "AI"),
@@ -207,22 +207,35 @@ fn side_language(name: str, film: str) -> (str, bool) {
 
 struct Source { path: str, track: u64, codes: str, name: str }
 
+const SIDE_TEXTS: str = "srt,ass,vtt"
+
+/// Which of these file names are subtitles of the film.
+fn sides_of(film: str, names: Vec<str>) -> Vec<str> {
+    let begin = "${stem(film)}."
+    let out = [x.clone() for x in names if x.starts_with(begin) && list_has(SIDE_TEXTS, extension(x))]
+    out.sort()
+    out
+}
+
+/// The full subtitles among the files beside a film.
+fn side_subtitles(film: str, sides: Vec<str>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for name in sides {
+        let (codes, forced) = side_language(name, stem(film))
+        if !forced { out.push(Source { path: std.path.join(parent_dir(film), name), track: 0, codes, name: name.clone() }) }
+    }
+    out
+}
+
+fn forced_track(s: ProbeStream) -> bool { s.flag("forced") || lower(s.tag("title")).contains("forced") }
+
 /// Every full subtitle the film has. `text` is false for those stored as pictures.
 fn subtitle_sources(r: Run) -> (Vec<Source>, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
-    let out: Vec<Source> = []
-    let have: Vec<str> = []
-    let dir = parent_dir(r.original)
-    let film = stem(r.original)
-    let names = [e.name.clone() for e in (std.sys.Fs.list(dir) ?? []) if e.kind is .File && e.name.starts_with("$film.") && list_has("srt,ass,vtt", extension(e.name))]
-    names.sort()
-    for name in names {
-        let (codes, forced) = side_language(name, film)
-        if forced { continue }
-        have.push(codes.clone())
-        out.push(Source { path: std.path.join(dir, name), track: 0, codes, name: name.clone() })
-    }
+    let names = [e.name.clone() for e in (std.sys.Fs.list(parent_dir(r.original)) ?? []) if e.kind is .File]
+    let out = side_subtitles(r.original, sides_of(r.original, names))
+    let have = [x.codes.clone() for x in out]
     for s in probe(r.working)?.streams {
-        if s.codec_type != "subtitle" || s.flag("forced") || lower(s.tag("title")).contains("forced") { continue }
+        if s.codec_type != "subtitle" || forced_track(s) { continue }
         let codes = language_codes(s.tag("language"))
         have.push(codes.clone())
         if !image_subtitle(s.codec_name) { out.push(Source { path: r.working.clone(), track: s.index, codes, name: "track ${s.index}" }) }

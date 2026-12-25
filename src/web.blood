@@ -208,6 +208,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         7 => {
             let id = store_library(read_library(req)?)?
             Jobs.ask_scan()
+            Jobs.ask_look()
             http.Response.json(200, Saved { id })
         },
         8 => {
@@ -300,6 +301,26 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             http.Response.json(200, p)
         },
         74 => http.Response.json(200, shelf_views(torrent_settings()?)),
+        80 => http.Response.json(200, film_page(FilmFilter { find: find_of(req), library: std.num.parse_i64(asked(req, "library")) ?? 0, want: asked(req, "want"), lacking: asked(req, "lacking") == "true", audio: asked(req, "audio"), lines: std.num.parse_i64(asked(req, "lines")) ?? 0 }, Jobs.is_looking())?),
+        81 => {
+            let .Some(x) = one_film(id_of(req)?)? else { return http.Response.text(404, move "That film is gone.") }
+            http.Response.json(200, x)
+        },
+        82 => {
+            let ask = try { std.json.decode<FilmAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the films could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if flow_doc(ask.flow)?.is_none() { fail bad("choose a flow") }
+            let n = ask_films(ask)?
+            if n == 0 { fail bad("none of these films can run now") }
+            http.Response.json(200, n)
+        },
+        83 => http.Response.json(200, unask_films(id_of(req)?)?),
+        84 => {
+            Jobs.ask_look()
+            done()
+        },
         77 => http.Response.json(200, torrent_labels()?),
         76 => http.Response.json(200, look_in(raw_asked(req, "at"), asked(req, "files") == "1", f)),
         75 => {
@@ -608,6 +629,11 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/torrents/shelves", 74),
         (.Post, "/api/torrents/try", 75),
         (.Get, "/api/paths", 76),
+        (.Get, "/api/films", 80),
+        (.Get, "/api/films/{id}/row", 81),
+        (.Post, "/api/films/run", 82),
+        (.Post, "/api/films/{id}/unask", 83),
+        (.Post, "/api/films/look", 84),
         (.Get, "/api/torrents/labels", 77),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),

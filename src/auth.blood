@@ -224,9 +224,9 @@ pub fn delete_user(id: i64) -> str needs { sql.Db, Sessions } fails { sql.Error 
 pub fn role_for(route: u32) -> i64 {
     match route {
         // Looking: state, steps, flow names, libraries, files, logs, torrents, tidy, reports, own account.
-        1 | 2 | 3 | 6 | 9 | 13 | 25 | 37 | 41 | 42 | 47 | 48 | 70 | 71 => VIEWER,
+        1 | 2 | 3 | 6 | 9 | 13 | 25 | 37 | 41 | 42 | 47 | 48 | 70 | 71 | 80 | 81 => VIEWER,
         // Running: retry, cancel, forget, scan, pause, resume, and everything about torrents and tidying but the settings.
-        10 | 11 | 12 | 14 | 15 | 16 | 26 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 38 | 69 | 74 => OPERATOR,
+        10 | 11 | 12 | 14 | 15 | 16 | 26 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 38 | 69 | 74 | 82 | 83 | 84 => OPERATOR,
         _ => ADMIN,
     }
 }
@@ -240,7 +240,7 @@ fn action_name(route: u32) -> str {
         4 => "saved flow", 5 => "deleted flow", 7 => "saved library", 8 => "removed library", 10 => "ran file again", 11 => "cancelled file", 12 => "forgot file",
         14 => "asked for a scan", 15 => "paused", 16 => "resumed", 18 => "changed settings", 21 => "saved task", 22 => "deleted task", 23 => "ran task",
         26 => "checked torrents", 28 => "changed torrent settings", 29 => "linked", 30 => "undid", 34 => "corrected", 35 => "removed correction",
-        38 => "looked through a library", 44 => "saved user", 45 => "deleted user", 48 => "changed own password", 53 => "changed assistant settings", 54 => "asked the assistant", 57 => "saved script", 58 => "deleted script", 59 => "downloaded a backup", 63 => "restored a backup", _ => "",
+        38 => "looked through a library", 44 => "saved user", 45 => "deleted user", 48 => "changed own password", 53 => "changed assistant settings", 54 => "asked the assistant", 57 => "saved script", 58 => "deleted script", 82 => "chose films for a flow", 59 => "downloaded a backup", 63 => "restored a backup", _ => "",
     }
 }
 

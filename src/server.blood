@@ -172,7 +172,7 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
         else if (try { std.sys.Fs.make_dir_all(r.temp)?; true } catch { _ => false }) == false { .Failed { reason: "could not make the temp folder" } }
         else if parsed is .Some(flow) { run_flow(flow, mut r) }
         else { .Failed { reason: "the flow could not be read" } }
-    } else { .Failed { reason: "the library has no flow" } }
+    } else { .Failed { reason: "there is no flow to run" } }
     let (status, reason) = match end {
         .Completed => ("done", ""),
         .Failed { reason } => ("failed", reason.clone()),
@@ -197,13 +197,17 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
     let lib = libraries()?.find({ l => l.id == file.library_id })
     let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
-    let doc: Option<str> = if lib is .Some(l) { flow_to_run(l.flow_id)? } else { .None }
+    // Someone may have asked for another flow than the library's, for this once.
+    let asked = if file.once != 0 { sql"SELECT name FROM flows WHERE id = ${file.once}".scalar_opt<str>()? ?? "a deleted flow" } else { "" }
+    let doc: Option<str> = if file.once != 0 { flow_to_run(file.once)? } else if lib is .Some(l) { flow_to_run(l.flow_id)? } else { .None }
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
     load_props(file.props, mut r)
     let labels = labels_of(file)?
     if lib is .Some(l) { r.take(l.given, labels) }
+    r.vars.insert("torrent.labels", labels.clone())
     let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } {
+        if !asked.is_empty() { Monitor.log("asked for: $asked") }
         if !labels.is_empty() { Monitor.log("its torrent has: $labels") }
         if !r.given.is_empty() { Monitor.log("values: ${std.text.join(["$x = ${r.vars.get_cloned(x) ?? ""}" for x in r.given], ", ")}") }
         run_file(mut r, doc)
@@ -211,6 +215,7 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
     record_surely(file.id, out)
+    film_ran(file, out, asked) catch { e => std.sys.Stdio.eprintln("could not note what ${out.at} holds now: ${std.text.show(e)}") }
 }
 
 /// The category and tags of the torrent a file came from. They are kept with the file, because the torrent
@@ -248,7 +253,8 @@ pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails
     let props = std.json.encode(x.props)
     let hold = if x.status == "queued" && x.later > 0 { now_s() + x.later * 60 } else { 0 }
     let _ = sql"UPDATE files SET props = $props, hold = $hold WHERE id = $id".exec()?
-    finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)?
+    let once = sql"SELECT once FROM files WHERE id = $id".scalar_opt<i64>()? ?? 0
+    if once != 0 && x.status != "queued" { finish_once(id, x)? } else { finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)? }
     if x.status == "done" { raise("file_done", x.at, "") }
     if x.status == "failed" { raise("file_failed", x.at, x.reason) }
 }

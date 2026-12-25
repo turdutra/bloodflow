@@ -1,6 +1,6 @@
 import {chromium} from 'playwright';
 // Where the pages are, by the names used in these scripts.
-const AT={Home:'home',Reports:'home/numbers',Files:'files',Libraries:'automation/libraries',Flows:'automation/flows',Tasks:'automation/tasks',Scripts:'automation/scripts',Torrents:'torrents/downloads',Tidy:'torrents/tidy','Torrent settings':'torrents/settings',Hours:'settings/hours',Trash:'settings/trash',Model:'settings/model',Users:'settings/users',Activity:'settings/activity',Backup:'settings/backup',App:'settings/app',Account:'settings/account',About:'settings/about',Settings:'settings'};
+const AT={Home:'home',Reports:'home/numbers',Files:'files',Films:'files/films',Libraries:'automation/libraries',Flows:'automation/flows',Tasks:'automation/tasks',Scripts:'automation/scripts',Torrents:'torrents/downloads',Tidy:'torrents/tidy','Torrent settings':'torrents/settings',Hours:'settings/hours',Trash:'settings/trash',Model:'settings/model',Users:'settings/users',Activity:'settings/activity',Backup:'settings/backup',App:'settings/app',Account:'settings/account',About:'settings/about',Settings:'settings'};
 export const PAGES=Object.keys(AT);
 export async function open(opts={}){const b=await chromium.launch();const c=await b.newContext({viewport:{width:1280,height:800},...opts});const p=await c.newPage();p.setDefaultTimeout(6000);
 p.on('console',m=>{if(m.type()==='error')console.log('  console error:',m.text())});p.on('pageerror',e=>console.log('  PAGE ERROR:',e.message));

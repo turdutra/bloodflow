@@ -97,6 +97,7 @@ fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db } fails { sql.Err
         if !no_library_for(l.target)?.is_empty() { continue }
         let state = sql"SELECT status, reason FROM files WHERE path = ${l.target}".query_opt<FileState>()?
         let .Some(x) = state else { return "no longer in qBittorrent: waiting for the next scan" }
+        if x.status == "aside" { return "no longer in qBittorrent: waiting for the next scan" }
         if x.status == "queued" || x.status == "processing" { return "no longer in qBittorrent: waiting for its flow" }
     }
     let hash = t.hash.clone()

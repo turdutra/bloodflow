@@ -199,7 +199,7 @@ pub fn Run.scratch(mut r: Run, ext: str) -> str {
 pub fn Run.expand(r: Run, text: str) -> str { r.expand_as("text", text) }
 
 /// Values that come from a file's tags or from the internet, not from the person who drew the flow.
-const FROM_OUTSIDE: str = "audio,movie,show,episode,music,photo,web"
+const FROM_OUTSIDE: str = "audio,movie,show,episode,music,photo,web,torrent"
 
 /// A value the way it may stand in a `path` or a video `filter`. An artist called `../../data` must not
 /// lead out of a folder, and a file name must not add a filter of its own.

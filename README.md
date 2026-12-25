@@ -18,6 +18,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
 - **Tidying** an existing library, always with a preview, and with undo.
+- **A list of your films** with their resolution and the languages of sound and subtitles. Find the ones without the subtitles you want, and run any flow on just those.
 - **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
 - **On your phone too.** Everything fits a small screen, and a flow shows as a list of steps you can adjust. Open it by an `https` address and choose **Settings > Install as an app** to put it on your home screen.

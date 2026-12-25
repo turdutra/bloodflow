@@ -10,7 +10,7 @@ const TASK_LOG: u64 = 5_242_880
 
 /// Finished files of one library that are not there any more, page by page.
 fn kept_after(library: i64, last: i64) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, path, gone FROM files WHERE id > $last AND library_id = $library AND status IN ('done', 'failed', 'cancelled', 'left') ORDER BY id LIMIT 500".query_as<Listed>()?
+    sql"SELECT id, path, gone FROM files WHERE id > $last AND library_id = $library AND status IN ('done', 'failed', 'cancelled', 'left', 'aside') ORDER BY id LIMIT 500".query_as<Listed>()?
 }
 
 /// Whether a library can be judged now. An unmounted disk leaves an empty folder, or none.

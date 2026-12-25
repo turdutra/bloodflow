@@ -16,7 +16,7 @@ const MAX_ASKS: u64 = 1000
 /// Encoders of one kind on this machine. `most` 0 means no limit.
 struct Slots { most: u64, used: u64 }
 
-struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
+struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -32,6 +32,11 @@ pub shareable service Jobs {
     fn paused() -> bool
     fn ask_scan()
     fn take_scan() -> bool
+    /// Goes through the films once more. `looking` says whether that is going on.
+    fn ask_look()
+    fn take_look() -> bool
+    fn looking(on: bool)
+    fn is_looking() -> bool
     fn ask_task(ask: TaskAsk) -> bool
     fn take_task() -> Option<TaskAsk>
     fn ask_torrent_check()
@@ -66,7 +71,7 @@ pub shareable service Jobs {
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -99,6 +104,16 @@ pub layer LiveJobs: Jobs {
     fn pause(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.paused = on }) }
     fn paused() -> bool { std.sync.Shared.with_mutex(board, { b => b.paused }) }
     fn ask_scan() { std.sync.Shared.with_mutex(board, { mut b => b.scan_now = true }) }
+    fn ask_look() { std.sync.Shared.with_mutex(board, { mut b => b.look = true }) }
+    fn take_look() -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let was = b.look
+            b.look = false
+            was
+        })
+    }
+    fn looking(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.looks = on }) }
+    fn is_looking() -> bool { std.sync.Shared.with_mutex(board, { b => b.look || b.looks }) }
     fn ask_torrent_check() { std.sync.Shared.with_mutex(board, { mut b => b.check = true }) }
     fn take_torrent_check() -> bool {
         std.sync.Shared.with_mutex(board, { mut b =>

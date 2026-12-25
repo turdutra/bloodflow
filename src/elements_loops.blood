@@ -15,6 +15,7 @@ pub fn loop_steps() -> Vec<Element> {
         el("logic.matches_all", "Logic", "All patterns match", yes_no, [f("rules", "One per line: text = regular expression", "area", "{file.Name} = ")]),
         el("logic.folder_age", "Logic", "Folder is older than", yes_no, [f("folder", "Folder", "folder", "{folder.Orig.FullName}"), f("days", "Days since its newest file changed", "number", "30")]),
         el("logic.tag", "Logic", "File has tag", yes_no, [f("tag", "Tag", "text", "")]),
+        el("logic.torrent_label", "Logic", "Its torrent has a category or tag", yes_no, [f("labels", "Categories or tags in qBittorrent, separated by commas (one is enough)", "labels", "")]),
         el("logic.later", "Logic", "Try again later", [], [f("minutes", "Minutes to wait", "number", "60")]),
         el("prop.set", "Variables", "Set lasting property", next, [f("name", "Name", "text", ""), f("value", "Value (empty removes it)", "text", "")]),
         el("prop.tag", "Variables", "Tag file", next, [f("tags", "Tags, separated by commas", "text", "")]),
@@ -118,6 +119,12 @@ pub fn loop_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             yes((now_s() - newest).to_f64() / 86400.0 >= number(n, "days", "30"))
         },
         "logic.tag" => yes(list_has(tag_list(r), r.expand(n.opt("tag", "")))),
+        // A file that did not come from a torrent has none, so it goes on by No.
+        "logic.torrent_label" => {
+            let wanted = r.expand(n.opt("labels", ""))
+            if wanted.replace(",", "").trim().is_empty() { fail step_error("say which category or tag to look for") }
+            yes(label_matches(r.vars.get_cloned("torrent.labels") ?? "", wanted))
+        },
         "logic.later" => {
             r.later = std.num.clamp(number(n, "minutes", "60"), 1.0, 525600.0).to_i64()
             Monitor.log("trying again in ${r.later} minutes")

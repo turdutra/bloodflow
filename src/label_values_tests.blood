@@ -26,7 +26,7 @@ test "a file keeps its torrent's labels when the torrent is gone, and a new file
         let f = Folders.under(t.join("data")?)
         for x in ["temp", "trash", "logs"] { std.sys.Fs.make_dir_all(t.join("data/$x")?)? }
         // The flow writes down which size it was told.
-        let doc = std.json.encode(chain([node("a", "input.file", []), node("b", "prop.set", [("name", "told"), ("value", "{size}")])]))
+        let doc = std.json.encode(chain([node("a", "input.file", []), node("b", "prop.set", [("name", "told"), ("value", "{size}")]), node("c", "logic.torrent_label", [("labels", "4k")]), node("d", "prop.set", [("name", "tagged"), ("value", "yes")])]))
         let flow = save_flow(FlowRow { name: "f", doc })?
         for x in ["big", "plain"] { write_file(t.join("lib/$x.mkv")?, x)? }
         let id = save_library(Library { name: "films", path: t.join("lib")?, flow_id: flow, settle_s: 0, given: "size = 1080\n[4k]\nsize = 2160" })?
@@ -38,6 +38,7 @@ test "a file keeps its torrent's labels when the torrent is gone, and a new file
         assert scan(as_saved(id)?, f)? == 2
         assert size_told("big", t.path(), f)? == "2160"
         assert size_told("plain", t.path(), f)? == "1080"
+        for x in files("done")? { assert x.props.contains("tagged") == x.path.ends_with("big.mkv") }
         // The torrent is removed, and the film runs once more.
         let _ = sql"DELETE FROM torrent_links".exec()?
         let _ = sql"DELETE FROM torrents".exec()?
@@ -57,4 +58,19 @@ fn size_told(name: str, root: str, f: Folders) -> str needs { sql.Db, std.sys.Fs
     let at = props.find("told\":\"") ?? 0
     let rest = props[at + 7..props.len()].clone()
     rest[0..rest.find("\"") ?? 0].clone()
+}
+
+test "a flow does a part only for torrents with a certain tag" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let r = Run.new("/x/a.mkv", "/x", "/x/tmp", "/x/trash")
+        // Not from a torrent.
+        assert step("logic.torrent_label", [("labels", "translate")], mut r)? == 2
+        r.vars.insert("torrent.labels", "movies/hd, Translate, bf-linked")
+        assert step("logic.torrent_label", [("labels", "subs, translate")], mut r)? == 1
+        assert step("logic.torrent_label", [("labels", "movies")], mut r)? == 1
+        assert step("logic.torrent_label", [("labels", "trans")], mut r)? == 2
+        r.take("tag = translate")
+        assert step("logic.torrent_label", [("labels", "{tag}")], mut r)? == 1
+        assert refuses("logic.torrent_label", [("labels", " , ")], mut r)
+    }
 }

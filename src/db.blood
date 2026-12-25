@@ -33,7 +33,8 @@ pub struct Library {
     first_look: bool = false,
 }
 
-/// `status` is queued, processing, done, failed, cancelled, or left: there before its library began.
+/// `status` is queued, processing, done, failed, cancelled, left (there before its library began), or aside:
+/// its library has not taken it yet, for example because it is still seeding.
 @derive(sql.Row, std.Json)
 pub struct FileRow {
     id: i64,
@@ -50,6 +51,8 @@ pub struct FileRow {
     props: str = "{}",
     /// Not before this time.
     hold: i64 = 0,
+    /// A flow someone chose for this one time, instead of the library's (see `ask_films`).
+    once: i64 = 0,
 }
 
 @derive(sql.Row, std.Json)
@@ -59,7 +62,7 @@ pub struct StatusCount { status: str, files: i64 }
 pub struct Savings { before: i64, after: i64 }
 
 @derive(sql.Row)
-struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64 }
+struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64, once: i64, back: str }
 
 pub fn migrations() -> Vec<sql.Migration> {
     [
@@ -172,10 +175,19 @@ ALTER TABLE files ADD COLUMN labels TEXT NOT NULL DEFAULT '';
         sql.Migration { version: 21, name: "torrents that have left qBittorrent", up: r#"
 ALTER TABLE torrents ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
 "# },
+        sql.Migration { version: 22, name: "films, and flows for single ones", up: r#"
+CREATE TABLE films(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, library_id INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sides TEXT NOT NULL,
+  lines INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, codec TEXT NOT NULL, seconds INTEGER NOT NULL, audio TEXT NOT NULL, subs TEXT NOT NULL, pictures TEXT NOT NULL, problem TEXT NOT NULL,
+  ran TEXT NOT NULL DEFAULT '', ran_status TEXT NOT NULL DEFAULT '', ran_reason TEXT NOT NULL DEFAULT '', ran_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX films_by_library ON films(library_id, id);
+ALTER TABLE files ADD COLUMN once INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE files ADD COLUMN back TEXT NOT NULL DEFAULT '';
+CREATE INDEX files_once ON files(once, id) WHERE once <> 0;
+"# },
     ]
 }
 
-const FILE_COLS: str = "id, library_id, path, status, size_before, size_after, reason, added, started, finished, props, hold"
+const FILE_COLS: str = "id, library_id, path, status, size_before, size_after, reason, added, started, finished, props, hold, once"
 
 pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
@@ -261,8 +273,14 @@ pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
         let wider = old.path != l.path || old.extensions != l.extensions || old.exclude != l.exclude || old.folders != l.folders
         look = l.only_new && (old.first_look || !old.only_new || wider)
         // What waits and has never run is left alone from now on, except a film whose torrent waits for it.
-        if l.only_new && !old.only_new { let _ = sql"UPDATE files SET status = 'left' WHERE library_id = ${l.id} AND status = 'queued' AND started = 0 AND path NOT IN (SELECT target FROM torrent_links)".exec()? }
-        if !l.only_new && old.only_new { let _ = sql"UPDATE files SET status = 'queued', hold = 0, priority = ${l.priority} WHERE library_id = ${l.id} AND status = 'left'".exec()? }
+        if l.only_new && !old.only_new {
+            let _ = sql"UPDATE files SET status = 'left' WHERE library_id = ${l.id} AND status = 'queued' AND started = 0 AND once = 0 AND path NOT IN (SELECT target FROM torrent_links)".exec()?
+            let _ = sql"UPDATE files SET back = 'left' WHERE library_id = ${l.id} AND once <> 0 AND back = 'queued' AND started = 0 AND path NOT IN (SELECT target FROM torrent_links)".exec()?
+        }
+        if !l.only_new && old.only_new {
+            let _ = sql"UPDATE files SET status = 'queued', hold = 0, priority = ${l.priority} WHERE library_id = ${l.id} AND status = 'left'".exec()?
+            let _ = sql"UPDATE files SET back = 'queued' WHERE library_id = ${l.id} AND once <> 0 AND back = 'left'".exec()?
+        }
     }
     let _ = sql"UPDATE libraries SET name = ${l.name}, path = ${l.path}, flow_id = ${l.flow_id}, enabled = ${l.enabled}, extensions = ${l.extensions}, exclude = ${l.exclude}, settle_s = ${l.settle_s}, scan_s = ${l.scan_s}, priority = ${l.priority}, schedule = ${l.schedule}, folders = ${l.folders}, given = ${l.given}, only_new = ${l.only_new}, first_look = $look WHERE id = ${l.id}".exec()?
     l.id
@@ -273,6 +291,7 @@ pub fn delete_library(id: i64) needs { sql.Db } fails { sql.Error } {
     let_go_of_library(id)?
     let _ = sql"DELETE FROM files WHERE library_id = $id AND status <> 'processing'".exec()?
     let _ = sql"DELETE FROM past WHERE library_id = $id".exec()?
+    let _ = sql"DELETE FROM films WHERE library_id = $id".exec()?
     let _ = sql"DELETE FROM libraries WHERE id = $id".exec()?
 }
 
@@ -307,8 +326,19 @@ pub fn renamed(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql
 /// `leave`, a file seen for the first time is only noted.
 pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
-    if sql"SELECT id, status, size_seen, mtime_seen FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
-        if s.status == "processing" || (s.size_seen == size && s.mtime_seen == mtime) { return false }
+    if sql"SELECT id, status, size_seen, mtime_seen, once, back FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
+        let same = s.size_seen == size && s.mtime_seen == mtime
+        if s.status == "processing" { return false }
+        if s.once != 0 {
+            // Its library's turn comes after the flow someone asked for.
+            if !same || s.back == "aside" { let _ = sql"UPDATE files SET back = ${if leave { "left" } else { "queued" }}, size_seen = $size, mtime_seen = $mtime, size_before = $size WHERE id = ${s.id}".exec()? }
+            return false
+        }
+        if same && s.status == "aside" && leave {
+            let _ = sql"UPDATE files SET status = 'left' WHERE id = ${s.id}".exec()?
+            return false
+        }
+        if same && s.status != "aside" { return false }
         let _ = sql"UPDATE files SET status = 'queued', size_seen = $size, mtime_seen = $mtime, size_before = $size, size_after = 0, reason = '', hold = 0, crashes = 0, labels = '', added = $now, priority = ${l.priority} WHERE id = ${s.id}".exec()?
         return s.status != "queued"
     }
@@ -320,14 +350,24 @@ pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false) 
 /// Takes the next file. Two workers may look at the same one, but only one of them gets it.
 pub fn claim() -> Option<FileRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let ids = open_libraries()?
-    if ids.is_empty() { return .None }
     for _ in 0..20 {
-        let .Some(id) = next_queued(ids)? else { return .None }
+        let next: Option<i64> = next_asked()?
+        if next.is_none() && !ids.is_empty() { next = next_queued(ids)? }
+        let .Some(id) = next else { return .None }
         let now = now_s()
-        let got = sql"UPDATE files SET status = 'processing', started = $now, finished = 0, reason = '' WHERE id = $id AND status = 'queued' RETURNING ${sql.unsafe_raw(FILE_COLS)}".returning_opt<FileRow>()?
+        // A run someone asked for leaves no mark on the file's own history.
+        let got = sql"UPDATE files SET status = 'processing', started = CASE WHEN once = 0 THEN $now ELSE started END, finished = CASE WHEN once = 0 THEN 0 ELSE finished END, reason = CASE WHEN once = 0 THEN '' ELSE reason END WHERE id = $id AND status = 'queued' RETURNING ${sql.unsafe_raw(FILE_COLS)}".returning_opt<FileRow>()?
         if got.is_some() { return got }
     }
     .None
+}
+
+/// What someone asked for goes first. It keeps to the server's hours, but not to those of a library.
+fn next_asked() -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let first = sql"SELECT id FROM files INDEXED BY files_once WHERE once <> 0 AND status = 'queued' AND hold <= $now ORDER BY id LIMIT 1".scalar_opt<i64>()?
+    if first.is_some() && server_opens()? != 0 { return .None }
+    first
 }
 
 /// The first file of the highest priority. The index named here is in the order of the ids; asking for
@@ -356,6 +396,7 @@ pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64
 /// there three times in a row may well be the reason, and would take the server down for ever.
 pub fn requeue_interrupted() -> i64 needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE files SET crashes = crashes + 1 WHERE status = 'processing'".exec()?
+    let _ = sql"UPDATE files SET status = back, once = 0, back = '', crashes = 0 WHERE status = 'processing' AND crashes >= 3 AND once <> 0".exec()?
     let _ = sql"UPDATE files SET status = 'failed', reason = 'the server went down three times while working on this file, so it is left alone' WHERE status = 'processing' AND crashes >= 3".exec()?
     sql"UPDATE files SET status = 'queued' WHERE status = 'processing'".exec()?
 }
