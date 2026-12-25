@@ -4,7 +4,7 @@ namespace bloodflow
 pub const UI_PAGE: str = r####"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>BloodFlow</title><meta name="color-scheme" content="dark"><meta name="theme-color" content="#0a0506">
 <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials"><link rel="apple-touch-icon" href="/icon/apple-180.png"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="BloodFlow"><meta name="apple-mobile-web-app-status-bar-style" content="black">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%22372 120 790 790%22%3E%3Crect x=%22372%22 y=%22120%22 width=%22790%22 height=%22790%22 rx=%22140%22 fill=%22white%22/%3E%3Cg fill=%22%238f000b%22%3E%3Crect x=%22581%22 y=%22223%22 width=%22371%22 height=%2285%22 rx=%2242%22/%3E%3Cpath d=%22M731 300h72v66h-72z%22/%3E%3Crect x=%22652%22 y=%22379%22 width=%22230%22 height=%2257%22 rx=%2228%22/%3E%3Crect x=%22404%22 y=%22469%22 width=%22104%22 height=%22269%22 rx=%2231%22/%3E%3Crect x=%221027%22 y=%22469%22 width=%22103%22 height=%22269%22 rx=%2231%22/%3E%3Cpath d=%22M524 510h64c50 0 60-62 118-62h122c58 0 68 62 118 62h65v50h-72c-56 0-62-60-116-60H711c-54 0-60 60-116 60h-71z%22/%3E%3Cpath d=%22M524 675h58c62 0 76 80 185 80s123-80 185-80h59v43h-52c-52 0-76 89-192 89s-140-89-192-89h-51z%22/%3E%3C/g%3E%3Cg fill=%22%23cc1026%22%3E%3Cpath d=%22M524 606h62c40 0 58-24 96-14 40 11 54 43 102 43 60 0 76-42 136-42 34 0 58 8 90 8v55h-58c-62 0-76 81-185 81s-123-81-185-81h-58z%22/%3E%3Ccircle cx=%22780%22 cy=%22577%22 r=%2224%22/%3E%3Ccircle cx=%22835%22 cy=%22544%22 r=%2216%22/%3E%3C/g%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%22372 120 790 790%22%3E%3Cg fill=%22%238f000b%22%3E%3Crect x=%22581%22 y=%22223%22 width=%22371%22 height=%2285%22 rx=%2242%22/%3E%3Cpath d=%22M731 300h72v66h-72z%22/%3E%3Crect x=%22652%22 y=%22379%22 width=%22230%22 height=%2257%22 rx=%2228%22/%3E%3Crect x=%22404%22 y=%22469%22 width=%22104%22 height=%22269%22 rx=%2231%22/%3E%3Crect x=%221027%22 y=%22469%22 width=%22103%22 height=%22269%22 rx=%2231%22/%3E%3Cpath d=%22M524 510h64c50 0 60-62 118-62h122c58 0 68 62 118 62h65v50h-72c-56 0-62-60-116-60H711c-54 0-60 60-116 60h-71z%22/%3E%3Cpath d=%22M524 675h58c62 0 76 80 185 80s123-80 185-80h59v43h-52c-52 0-76 89-192 89s-140-89-192-89h-51z%22/%3E%3C/g%3E%3Cg fill=%22%23cc1026%22%3E%3Cpath d=%22M524 606h62c40 0 58-24 96-14 40 11 54 43 102 43 60 0 76-42 136-42 34 0 58 8 90 8v55h-58c-62 0-76 81-185 81s-123-81-185-81h-58z%22/%3E%3Ccircle cx=%22780%22 cy=%22577%22 r=%2224%22/%3E%3Ccircle cx=%22835%22 cy=%22544%22 r=%2216%22/%3E%3C/g%3E%3C/svg%3E">
 <style>
 /* The look comes from the logo: a dark valve, bright liquid inside, a glow where something runs. */
 :root{--bg:#0a0506;--panel:#150b0d;--raise:#211216;--ink:#f5eaeb;--dim:#b09a9d;--line:#3a1d22;--casing:#8f000b;--key:#cc1026;--keyink:#fff;--on:#3a0710;--hot:#ff5a68;--bad:#ffb454;--good:#7fd1a0;--glow:0 0 18px #cc102680;color-scheme:dark}
@@ -41,7 +41,6 @@ p{margin:0 0 12px}
 #nav a:hover{color:var(--ink)}
 #nav a[aria-current]{background:var(--on);color:var(--ink)}
 #nav a.brand{padding:0 8px 14px;color:var(--ink);font-size:17px;font-weight:650;letter-spacing:-.01em;background:none}
-.mark{background:white;border-radius:18%;padding:3px}
 .brand svg{width:38px;height:31px;flex:none;transition:filter .6s}
 .head .mark{display:none}
 .live .mark{filter:drop-shadow(0 0 7px #d90429)}.live .mark>g:last-child,#login .mark>g:last-child{fill:#d80f2e}
@@ -726,7 +725,7 @@ narrow.onchange=()=>box.isConnected&&draw();
 return()=>{if(row.fresh){arrange(flow);row.fresh=false}draw();kept=kept||snap();leave=()=>snap()===kept||confirm('Leave without saving? Your changes to this flow will be lost.');leave.dirty=()=>snap()!==kept;document.title=(name||'New flow')+' · BloodFlow'}}
 
 // ---- login and start ----
-function showLogin(first){if(!me&&$('#login'))return;me=null;leave=live=null;turn++;document.body.className='out';document.title='BloodFlow';const v={name:'',password:''},logo=mark();logo.style.cssText='display:block;width:190px;padding:14px;margin:0 auto 36px;filter:drop-shadow(0 0 22px #b3000f)';
+function showLogin(first){if(!me&&$('#login'))return;me=null;leave=live=null;turn++;document.body.className='out';document.title='BloodFlow';const v={name:'',password:''},logo=mark();logo.style.cssText='display:block;width:190px;margin:0 auto 36px;filter:drop-shadow(0 0 22px #b3000f)';
 $('#main').replaceChildren(h('form',{id:'login',onsubmit:e=>{e.preventDefault();act(async()=>{if(first){if(v.password!==v.again)throw Error('The two passwords are not the same.');await api('setup',{name:v.name,password:v.password});await start();say('Welcome. Your account is ready.');return}const{ticket}=await api('login',v);let who='';for(let i=0;i<100&&!who;i++){await wait(300);who=await api('login/'+ticket,{})}if(!who)throw Error('The server did not answer.');await start()})()}},logo,first?h('p',{},'Welcome to BloodFlow. Create your admin account to begin.'):null,input(v,'name','Name','text',{autocomplete:'username',autofocus:true,autocapitalize:'none'}),input(v,'password',first?'Password (at least 10 characters)':'Password','password',{autocomplete:first?'new-password':'current-password'}),first?input(v,'again','Password again','password',{autocomplete:'new-password'}):null,h('button',{className:'main',style:'width:100%'},first?'Create account':'Log in')));slosh()}
 const PAGES={home:homePage,files:filesPage,automation:automationPage,torrents:torrentsPage,settings:settingsPage};
 async function start(){me=await api('me');elements=await api('elements');document.body.classList.remove('out');if(!here())history.replaceState(null,'','#/home');await show()}
@@ -735,4 +734,4 @@ async function start(){me=await api('me');elements=await api('elements');documen
 "####
 
 /// Of the script in the page. The browser runs this one and no other.
-pub const UI_SCRIPT_SHA256: str = "KtHCrDEszSvM6pcu1zUf4FAaemJE6MUNuj5soJ/9Uxc="
+pub const UI_SCRIPT_SHA256: str = "emj118T8RFKRvqvL+e/zHoxYR22uHX9eltrf2DNhABI="
