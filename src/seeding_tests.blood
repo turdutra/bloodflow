@@ -85,7 +85,7 @@ test "seed, transcode, check, and only then remove" {
         assert exists(made)
 
         // Switched off: it only says what it would do.
-        assert step_on("a1", s, f)?.contains("switched off")
+        assert step_on("a1", s, f)?.contains("keeps torrents")
         s.remove = true
 
         // Another torrent uses the same file, under another name in qBittorrent.

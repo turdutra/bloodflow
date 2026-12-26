@@ -35,6 +35,12 @@ test "destinations from before move into libraries, once" {
             assert kind_of("more", "", s) == "d1" && kind_of("movies", "kids", s) == "d3" && kind_of("other", "", s) == ""
             assert rules_for("d1", s)[0].what == "example.org" && as_saved(id)?.kind == "films"
         }
+        // Whether torrents are removed was one setting, and is each library's own now.
+        assert after_of("d1", torrent_settings()?) == "keep"
+        put_setting("torrents", std.json.encode(TorrentSettings { remove: true, ..stored_settings()? }))?
+        move_shelves()?
+        assert !stored_settings()?.remove
+        for x in ["d1", "d2", "d3"] { assert after_of(x, torrent_settings()?) == "remove" }
         // The library decides where they go, also after a restore where libraries have other numbers.
         let _ = save_library(Library { path: "/two", ..as_saved(id)? })?
         assert torrent_settings()?.shelves.any({ x => x.id == "d1" && x.folder == "/two" })

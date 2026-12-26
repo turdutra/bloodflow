@@ -139,8 +139,8 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { sql.Db, s
     s.url = s.url.trim()
     if !qb_address_ok(s.url) { fail bad("Enter the full qBittorrent address including http:// or https:// and a host.") }
     if s.minutes < 1 { fail bad("it can check at most once a minute") }
-    // Where torrents go and how long they seed is up to the libraries.
-    s = TorrentSettings { shelves: [], listed: true, movies: "", shows: "", rules: [], ..s }
+    // Where torrents go, how long they seed and what happens then is up to the libraries.
+    s = TorrentSettings { shelves: [], listed: true, movies: "", shows: "", rules: [], remove: false, drop_extras: false, ..s }
     if !s.map_to.is_empty() && (!s.map_to.starts_with("/") || !exists(s.map_to)) { fail bad("the folder ${s.map_to} does not exist on this server. Give its full path, as BloodFlow sees it, such as /media/downloads") }
     if s.keep_days < -1 || s.keep_days > 36500 { fail bad("the days must be between 0 and 36500, or -1") }
     s

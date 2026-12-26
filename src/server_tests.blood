@@ -127,7 +127,7 @@ test "a closed library is not worked on, and settings are kept" {
         put_setting("schedule", "")?
         assert server_opens()? == 0
         assert claim()?.is_some()
-        assert read_settings()?.trash_days == 0
+        assert read_settings()?.trash_days == 2
         write_settings(Settings { trash_days: 14, schedule: "1".repeat(168) })?
         assert read_settings()?.trash_days == 14 && read_settings()?.schedule.len() == 168
     }

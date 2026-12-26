@@ -26,7 +26,7 @@ pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<F
     let rule = given_rule(part.given, t.labels)
     let values = if told.is_empty() { "" } else { " with ${std.text.join(["${x.0} ${x.1}" for x in told], ", ")}" }
     let first = if t.status == "ready" { if v.met { "Once linked, " } else { "Once linked and seeded, " } } else if v.met { "" } else { "After seeding, " }
-    "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if s.remove { " Then the torrent is removed." } else { "" }}"
+    "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if after_of(t.kind, s) != "keep" { " Then the torrent is removed." } else { "" }}"
 }
 
 /// The rows as the page shows them.

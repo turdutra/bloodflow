@@ -169,6 +169,13 @@ fn shared_with(hash: str, all: Vec<QbTorrent>, s: TorrentSettings, folder: str) 
     ""
 }
 
+/// Whether the torrents of a destination are removed in the end: keep, remove or all. The two general settings are
+/// from before each library had its own (see `move_all`).
+pub fn after_of(kind: str, s: TorrentSettings) -> str {
+    if shelf(kind, s) is .Some(x) { if !x.after.is_empty() { return x.after.clone() } }
+    if !s.remove { "keep" } else if s.drop_extras { "all" } else { "remove" }
+}
+
 /// Moves one linked torrent along. Returns what to show for it.
 pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
@@ -192,8 +199,9 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
 
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(whole) { whole.plan } else { "" })?) } catch { _ => .None }
     let .Some(p) = plan else { return "stays: its plan could not be read" }
+    let after = after_of(t.kind, s)
     let lost = would_lose(p)
-    if !lost.is_empty() && !s.drop_extras { return "stays: ${lost.len()} files are not in the library, such as ${file_name(lost[0])}" }
+    if !lost.is_empty() && after != "all" { return "stays: ${lost.len()} files are not in the library, such as ${file_name(lost[0])}" }
     // Every planned file has to be there under a link that was made here.
     if p.links.len() > links.len() { return "stays: only ${links.len()} of ${p.links.len()} files were linked by BloodFlow" }
     for l in links {
@@ -213,7 +221,7 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     if !again.met { return again.text }
     let other = shared_with(t.hash, all, s, folder)?
     if !other.is_empty() { return "stays: the torrent '$other' uses the same files" }
-    if !s.remove { return "ready to be removed; removing is switched off in the settings" }
+    if after == "keep" { return "ready to be removed; its library keeps torrents in qBittorrent" }
 
     let a = send_from(WebCall {
         method: "POST", url: "${no_slash(s.url)}/api/v2/torrents/delete", headers: ["Referer: ${no_slash(s.url)}", "Content-Type: application/x-www-form-urlencoded"],

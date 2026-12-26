@@ -22,6 +22,9 @@ pub struct Shelf {
     files: str = "",
     /// How long its torrents seed.
     rules: Vec<SeedRule> = [],
+    /// What happens to a torrent that has seeded enough and whose copies here are done: keep, remove, or all to
+    /// remove it although some of its videos are not in the library. Empty means keep.
+    after: str = "",
 }
 
 /// What the page needs to offer a destination.

@@ -87,6 +87,7 @@ pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
         if !ids.insert(x.id.clone()) { return "${l.name} could not be saved: remove one of its torrent settings and add it again" }
         let limits = check_rules(x.rules)
         if !limits.is_empty() { return limits }
+        if !x.after.is_empty() && !list_has("keep,remove,all", x.after) { return "choose what happens to a torrent after seeding" }
         for o in others {
             if o.id == l.id { continue }
             for y in own_shelves(o) {
@@ -191,8 +192,16 @@ fn move_all() needs { sql.Db } fails { sql.Error } {
         }
     }
     for l in libraries()? { if l.kind.is_empty() { let _ = sql"UPDATE libraries SET kind = ${kind_by(l.extensions)} WHERE id = ${l.id}".exec()? } }
-    if old.is_empty() { return }
-    put_setting("torrents", std.json.encode(TorrentSettings { shelves: [], listed: true, movies: "", shows: "", rules: [], ..s }))?
+    // Removing torrents was one setting for all of them.
+    if s.remove {
+        for l in libraries()? {
+            let all = own_shelves(l)
+            if l.torrents.len() < 3 || all.is_empty() { continue }
+            put_shelves(l.id, [Shelf { after: if x.after.is_empty() { if s.drop_extras { "all" } else { "remove" } } else { x.after.clone() }, ..x.clone() } for x in all])?
+        }
+    }
+    if old.is_empty() && !s.remove { return }
+    put_setting("torrents", std.json.encode(TorrentSettings { remove: false, drop_extras: false, shelves: [], listed: true, movies: "", shows: "", rules: [], ..s }))?
 }
 
 fn put_shelves(id: i64, all: Vec<Shelf>) needs { sql.Db } fails { sql.Error } {

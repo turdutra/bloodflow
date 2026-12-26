@@ -34,6 +34,7 @@ A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own an
 Connect qBittorrent under **Settings > qBittorrent**. Then open the settings of a library, choose **Take torrents from qBittorrent**, and enter its category or tag; the ones you have are offered. Each category goes to one library, and a tag counts before a category. What no library takes is listed on the first page. Settings from earlier versions move into libraries by themselves.
 
 - **How long they seed** is set per tracker, in each library. A tracker without a limit keeps seeding, and what came from it is not converted until then. For one torrent, the tags `bf-keep` and `bf-now` in qBittorrent decide.
+- **After seeding and converting,** each library keeps the torrent or has qBittorrent remove it with its download. That happens only when the new file is in place and checked.
 - **Audiobooks, books and other downloads** get a library as well, without a flow if they should stay as they are.
 - **The library's folder must be on the same filesystem as the downloads**, or hard links cannot work.
 - **Names.** Films and series are looked up on TMDb, which needs a free key. Music and books are named by what their files say, or by MusicBrainz, Audible (not an official address, so it may stop working) and Open Library, which need none. Everything else keeps the name of its download, or is sorted by a pattern of yours, under **How the files are named**, where you choose **Use the name of the download**: with the pattern `{author} - {title} ({year})*` and the name `{author}/{title} ({year})/{path}`, the track `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. A name that fits none of your patterns waits for you.
@@ -73,7 +74,7 @@ Lost your password? Set `BF_PASSWORD`, restart, log in with any name, give your 
 
 ## Good to know
 
-- **The trash grows** until you set a number of days under Settings. Give `/data` enough room for it and for the file being encoded.
+- **Originals stay in the trash for two days**, or as long as you set under **Settings > Trash and copies**. Servers set up before this was the default keep them until you set a number. Give `/data` enough room for it and for the file being encoded.
 - **Keep the image fresh.** FFmpeg gets security fixes every few weeks, and a running container keeps the version it was made with. The image is rebuilt every week, so pull it now and then. BloodFlow tells you when its image is more than five weeks old.
 - **The sandbox has limits.** Encoding on a graphics card still talks to its driver, which is part of the host. Your own scripts and "Run a program" steps run outside the sandbox, with the rights of the container; put `bf-box -r "$BF_FILE" -w "$BF_TEMP" --` before a program to use it there too.
 - **A custom filter or option that uses another file**, such as a colour table, has to name it in the step's list of files.
