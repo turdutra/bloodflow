@@ -69,11 +69,13 @@ pub fn main() -> u8 {
                         let p = fork { pics_loop(f) }
                         let b = fork { back_loop(f) }
                         let l = fork { login_loop() }
+                        let u = fork { load_loop() }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
                             std.tasks.Task.join_ok(move w)
                             std.tasks.Task.join_ok(move l)
+                            std.tasks.Task.join_ok(move u)
                             std.tasks.Task.join_ok(move b)
                             std.tasks.Task.join_ok(move p)
                             std.tasks.Task.join_ok(move v)

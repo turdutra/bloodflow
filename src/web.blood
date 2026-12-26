@@ -8,9 +8,9 @@ struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paus
     /// Something about this installation that needs the owner's attention.
     notice: str }
 
-/// What the first page shows beside the running files.
+/// What the first page and the menu show beside the numbers.
 @derive(std.Json)
-struct HomeView { recent: Vec<Item>, failed: Vec<FileRow>,
+struct HomeView {
     /// Failures since the time the page asks about.
     fresh: i64,
     libraries: Vec<LibraryNote>,
@@ -190,7 +190,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         67 => http.Response.json(200, about()?),
         70 => {
             let since = std.num.parse_i64(asked(req, "since")) ?? 0
-            http.Response.json(200, HomeView { recent: just_done(6)?, failed: files("failed", "", 1)?, fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()?, libraries: library_notes(who.role >= OPERATOR)?, untaken: if who.role >= OPERATOR { sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'skipped' AND kind = ''".scalar<i64>()? } else { 0 } })
+            http.Response.json(200, HomeView { fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()?, libraries: library_notes(who.role >= OPERATOR)?, untaken: if who.role >= OPERATOR { sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'skipped' AND kind = ''".scalar<i64>()? } else { 0 } })
         },
         71 => {
             let .Some(x) = file_row(id_of(req)?)? else { return http.Response.text(404, move "That file is no longer in the list.") }
@@ -231,8 +231,9 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         9 => {
             let status = req.param(0) ?? "all"
-            http.Response.json(200, files(if status == "all" { "" } else { status }, find_of(req))?)
+            http.Response.json(200, files(if status == "all" { "" } else { status }, find_of(req), std.num.clamp(std.num.parse_i64(asked(req, "most")) ?? 500, 1, 500))?)
         },
+        93 => http.Response.json(200, Jobs.loads()),
         10 => {
             if (req.param(0) ?? "") != "failed" { return hit(set_queued(id_of(req)?)? > 0) }
             for x in files("failed")? { let _ = set_queued(x.id)? }
@@ -667,6 +668,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/", 0),
         (.Get, "/api/state", 1),
         (.Get, "/api/home", 70),
+        (.Get, "/api/load", 93),
         (.Get, "/manifest.webmanifest", 72),
         (.Get, "/icon/{name}", 73),
         (.Get, "/api/elements", 2),

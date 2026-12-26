@@ -522,11 +522,3 @@ pub fn library_notes(torrents_too: bool) -> Vec<LibraryNote> needs { sql.Db } fa
     for l in libraries()? { out.push(LibraryNote { id: l.id, name: l.name.clone(), kind: l.kind.clone(), needs: (failed.get_cloned(l.id) ?? 0) + (if torrents_too { arriving(l.id)?.len().to_i64() } else { 0 }) }) }
     out
 }
-
-/// What was converted last, for the first page.
-pub fn just_done(most: i64) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
-    let (cols, from, stage, sub) = (sql.unsafe_raw(ITEM_COLS), sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_STAGE), sql.unsafe_raw(ITEM_SUB))
-    let ids = [r.id for r in sql"SELECT m.id AS id FROM (SELECT path, finished, id FROM files WHERE status = 'done' ORDER BY finished DESC, id DESC LIMIT 40) f JOIN items m ON m.path = f.path ORDER BY f.finished DESC, f.id DESC LIMIT $most".query_as<RowId>()?]
-    if ids.is_empty() { return [] }
-    sql"SELECT $cols, $stage AS stage, $sub AS sub FROM $from WHERE m.id IN ${sql.list(ids)} ORDER BY f.finished DESC, f.id DESC".query_as<Item>()?
-}

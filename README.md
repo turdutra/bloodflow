@@ -18,6 +18,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
 - **Colours are kept.** 10-bit and HDR films stay that way. Films whose colours exist only in Dolby Vision (profile 5) are refused with a clear reason, because converting would spoil them; the step "Only in Dolby Vision" lets a flow pass them by.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
+- **Libraries with pictures.** Posters or covers, languages as flags, the codec, and a tube of blood that shows how much of each file is left. Home shows only numbers: the files and space of a week or month, and how busy the server is.
 - **Torrents.** A library can take the finished downloads of a qBittorrent category or tag. They get clean names as hard links, and keep seeding for as long as you set for their tracker.
 - **Music, audiobooks and books** with covers, artists, authors and narrators. What the files do not say is looked up at MusicBrainz, Audible or Open Library, unless you switch that off. Nothing is written into your files.
 - **Tidying** an existing library of films, series, music or books, always with a preview, and with undo.

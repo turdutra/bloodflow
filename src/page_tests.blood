@@ -17,7 +17,8 @@ test "the first screen counts new failures only, files can be searched, and all 
         provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
             assert page_text("/api/home").contains("\"fresh\":2")
             let later = page_text("/api/home?since=20")
-            assert later.contains("\"fresh\":1") && later.contains("three.mkv") && later.contains("One 100%")
+            // The first page shows numbers only, so it gets no names.
+            assert later.contains("\"fresh\":1") && !later.contains("three") && !later.contains("One 100%")
             assert files("", "100%")?.len() == 1 && files("", "a_t")?.len() == 0 && files("failed", "TWO")?.len() == 1
             assert page_text("/api/files/failed?find=three").contains("three") && !page_text("/api/files/failed?find=three").contains("two")
             assert page_text("/api/files/1/row").contains("One 100%")

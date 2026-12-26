@@ -1,0 +1,20 @@
+namespace bloodflow
+
+test "processor and memory are read the way Linux writes them" {
+    let (b, a) = cpu_ticks("cpu  100 20 30 800 50 5 5 0 40 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n")
+    assert b == 160 && a == 1010
+    assert cpu_ticks("") == (0, 0)
+    let info = "MemTotal:       1000 kB\nMemFree:         10 kB\nMemAvailable:    300 kB\n"
+    assert memory(info, "") == (700 * 1024, 1000 * 1024)
+    // The cache of ZFS can be given back, except for its smallest size.
+    assert memory(info, "name                            type data\nc_min                           4    102400\nsize                            4    307200\ncompressed_size                 4    9\n") == (500 * 1024, 1000 * 1024)
+    assert memory("", "") == (0, 0)
+}
+
+test "the newest loads are kept" {
+    provide { LiveJobs } {
+        for i in 0..(LOADS_KEPT + 5) { Jobs.loaded(Load { cpu: i.to_i64(), ram: 1, used: 1, total: 2 }) }
+        let all = Jobs.loads()
+        assert all.len() == LOADS_KEPT && all[0].cpu == 5
+    }
+}
