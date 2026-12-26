@@ -35,7 +35,7 @@ pub struct TorrentSettings {
     remove: bool = false,
     /// Remove a torrent although some of its videos are not in the library.
     drop_extras: bool = false,
-    /// Days until a removed torrent's original leaves the trash; -1 follows the trash setting.
+    /// Days a torrent seeds on after its files are converted; -1 follows the trash setting (see `days_after`).
     keep_days: i64 = -1,
     tmdb_token: str = "",
     tmdb_url: str = "https://api.themoviedb.org/3",

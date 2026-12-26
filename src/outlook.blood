@@ -4,7 +4,7 @@ namespace bloodflow
 /// Empty when its message says it all, or when nothing more will happen.
 pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<FlowRow>) -> str {
     if t.origin != "qb" || t.gone > 0 || !list_has("ready,linked", t.status) { return "" }
-    if t.status == "linked" && (t.message.starts_with("stays") || t.message.starts_with("ready to be removed")) { return "" }
+    if t.status == "linked" && (t.message.starts_with("stays") || t.message.starts_with("ready to be removed") || t.message.starts_with("done, and seeds")) { return "" }
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
     let .Some(p) = plan else { return "" }
     let root = library_for(t.kind, s)

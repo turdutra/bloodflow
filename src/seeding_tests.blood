@@ -59,7 +59,6 @@ test "seed, transcode, check, and only then remove" {
         s.url = "http://127.0.0.1:${fake_port(t)?}"
         s.tmdb_url = "${s.url}/3"
         s.rules = [rule("tracker", "good.example", "seed", 2.0, 0.0, false)]
-        s.keep_days = 0
         put_setting("torrents", std.json.encode(s))?
         let _ = check_torrents(f)?
         assert row("a1")?.tracker == "tr.good.example"
@@ -87,6 +86,7 @@ test "seed, transcode, check, and only then remove" {
         // Switched off: it only says what it would do.
         assert step_on("a1", s, f)?.contains("keeps torrents")
         s.remove = true
+        s.keep_days = 0
 
         // Another torrent uses the same file, under another name in qBittorrent.
         std.sys.write_text(t.join("extra.json")?, "{\"x1\":[\"Cross Seed\",[\"Film.One.2020.1080p-GRP/../Film.One.2020.1080p-GRP/film.one.mkv\"]]}")?
@@ -109,6 +109,13 @@ test "seed, transcode, check, and only then remove" {
         assert !std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete")
         qb_tag(s, false, "bf-keep", ["a1"], t.join("w")?)?
 
+        s.keep_days = -1
+        // It seeds on for as long as its original is in the trash, and then both go.
+        assert step_on("a1", s, f)? == "done, and seeds for 2 more days"
+        let _ = sql"UPDATE files SET finished = finished - 100000".exec()?
+        assert step_on("a1", s, f)? == "done, and seeds for less than a day more"
+        assert exists(film) && !std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete")
+        let _ = sql"UPDATE files SET finished = finished - 80000".exec()?
         assert step_on("a1", s, f)? == "transcoded, and removed from qBittorrent"
         assert std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete hashes=a1&deleteFiles=true")
         assert !exists(film)
@@ -118,7 +125,7 @@ test "seed, transcode, check, and only then remove" {
         assert activity()?[0].action == "removed torrent"
         assert row("a1")?.status == "removed"
 
-        // Its own trash rule: due at once, and only this original.
+        // Its original in the trash goes with it, and only this one.
         std.sys.write_text(std.path.join(f.trash, "someone else.mkv"), "x")?
         assert std.sys.Fs.list(f.trash)?.len() == 2
         assert empty_due(f)? == 1

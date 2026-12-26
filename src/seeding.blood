@@ -176,6 +176,21 @@ pub fn after_of(kind: str, s: TorrentSettings) -> str {
     if !s.remove { "keep" } else if s.drop_extras { "all" } else { "remove" }
 }
 
+/// How many days a torrent seeds on after its files are converted. While the original is in the trash, removing the
+/// download frees nothing, so both go together. A trash that is never emptied counts as two days.
+fn days_after(s: TorrentSettings) -> i64 needs { sql.Db } fails { sql.Error } {
+    if s.keep_days >= 0 { return s.keep_days }
+    let days = read_settings()?.trash_days
+    if days > 0 { days } else { 2 }
+}
+
+/// Seconds until a torrent whose library copies are done may go.
+fn seeds_on(links: Vec<MadeLink>, s: TorrentSettings) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let last: i64 = 0
+    for l in links { last = std.num.max(last, sql"SELECT finished FROM files WHERE path = ${l.target} AND status = 'done'".scalar_opt<i64>()? ?? 0) }
+    if last == 0 { 0 } else { std.num.max(last + days_after(s)? * DAY_S - now_s(), 0) }
+}
+
 /// Moves one linked torrent along. Returns what to show for it.
 pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
@@ -209,6 +224,9 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
         if !why.is_empty() { return "stays: $why" }
     }
 
+    let left = if after == "keep" { 0 } else { seeds_on(links, s)? }
+    if left > 0 { return if left > DAY_S { "done, and seeds for ${(left + DAY_S - 1) / DAY_S} more days" } else { "done, and seeds for less than a day more" } }
+
     let folder = std.path.join(f.temp, "remove")
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()
@@ -229,7 +247,8 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     }, folder, true)?
     if a.status != 200 && a.status != 204 { fail step_error("qBittorrent did not remove it: it answered ${a.status}") }
     note("BloodFlow", "removed torrent", t.name)?
-    plan_trash(links, s.keep_days, f)?
+    // Its days in the trash have passed already, unless the trash is never emptied.
+    if s.keep_days >= 0 || read_settings()?.trash_days > 0 { plan_trash(links, f)? }
     let hash = t.hash.clone()
     let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
     let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
@@ -238,11 +257,9 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
 
 fn set_stage(hash: str, stage: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET stage = $stage WHERE rowid = ${torrent_at(hash)?}".exec()? }
 
-/// Notes when the trash copies of a removed torrent may go. Without its own number of days they
-/// follow the general trash setting.
-fn plan_trash(links: Vec<MadeLink>, days: i64, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    if days < 0 { return }
-    let due = now_s() + days * 86_400
+/// Notes that the trash copies of a removed torrent may go now.
+fn plan_trash(links: Vec<MadeLink>, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let due = now_s()
     for e in (std.sys.Fs.list(f.trash) ?? []) {
         let path = std.path.join(f.trash, e.name)
         let .Some(id) = file_id(path) else { continue }
