@@ -125,16 +125,33 @@ pub fn torrent_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 @derive(std.Json) pub struct KnownName { name: str, torrents: u64 }
 
 /// What there is to choose from: the categories and tags of qBittorrent, and the trackers of its torrents.
-@derive(std.Json) pub struct KnownTorrents { labels: Vec<KnownName>, trackers: Vec<KnownName> }
+@derive(std.Json) pub struct KnownTorrents { categories: Vec<KnownName>, tags: Vec<KnownName>, trackers: Vec<KnownName> }
 
 pub fn known_torrents() -> KnownTorrents needs { sql.Db } fails { sql.Error } {
-    let (labels, trackers) = (Map.new<str, u64>(), Map.new<str, u64>())
-    for x in get_setting("qb_labels")?.split("\n") { if !x.trim().is_empty() && !x.starts_with("bf-") { labels.insert(x.trim(), 0) } }
+    let (categories, tags, trackers) = (Map.new<str, u64>(), Map.new<str, u64>(), Map.new<str, u64>())
+    let (listed, marks) = (get_setting("qb_categories")?, get_setting("qb_tags")?)
+    // An earlier version kept both in one list. Until the next full check, any of them may be either.
+    let mixed = listed.is_empty()
+    if mixed {
+        listed = get_setting("qb_labels")?
+        marks = listed.clone()
+    }
+    for x in listed.split("\n") { if !x.trim().is_empty() && !x.starts_with("bf-") { categories.insert(x.trim(), 0) } }
+    for x in marks.split("\n") { if !x.trim().is_empty() && !x.starts_with("bf-") { tags.insert(x.trim(), 0) } }
     for t in sql"SELECT labels, tracker FROM torrents WHERE origin = 'qb' AND status <> 'removed' AND gone = 0".query_as<LabelsAndTracker>()? {
-        for l in t.labels.split(",") { let n = l.trim(); if !n.is_empty() && !n.starts_with("bf-") { labels.insert(n.clone(), (labels.get_cloned(n) ?? 0) + 1) } }
+        // Its category comes first, if it has one.
+        let first = true
+        for l in t.labels.split(",") {
+            let n = l.trim()
+            let category = first && (mixed || categories.get_cloned(n).is_some())
+            first = false
+            if n.is_empty() || n.starts_with("bf-") { continue }
+            if category { categories.insert(n.clone(), (categories.get_cloned(n) ?? 0) + 1) }
+            if !category || mixed { tags.insert(n.clone(), (tags.get_cloned(n) ?? 0) + 1) }
+        }
         if !t.tracker.is_empty() { trackers.insert(t.tracker.clone(), (trackers.get_cloned(t.tracker) ?? 0) + 1) }
     }
-    KnownTorrents { labels: known_names(labels), trackers: known_names(trackers) }
+    KnownTorrents { categories: known_names(categories), tags: known_names(tags), trackers: known_names(trackers) }
 }
 
 fn known_names(all: Map<str, u64>) -> Vec<KnownName> {
@@ -144,13 +161,15 @@ fn known_names(all: Map<str, u64>) -> Vec<KnownName> {
 }
 
 /// Categories and tags that no finished torrent has yet are worth offering too.
-fn note_labels(s: TorrentSettings, folder: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
-    let names: Vec<str> = []
-    let categories: Map<str, std.json.Value> = try { std.json.decode<Map<str, std.json.Value>>(qb_get(s, "torrents/categories", folder)?)? } catch { _ => Map.new<str, std.json.Value>() }
-    for k in categories.keys() { names.push(k.clone()) }
-    let tags: Vec<str> = try { std.json.decode<Vec<str>>(qb_get(s, "torrents/tags", folder)?)? } catch { _ => [] }
-    for x in tags { names.push(x.clone()) }
-    if !names.is_empty() { put_setting("qb_labels", std.text.join(names, "\n"))? }
+fn note_labels(s: TorrentSettings, all: Vec<QbTorrent>, folder: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let categories = [x.clone() for x in get_setting("qb_categories")?.split("\n")]
+    try { categories = [k.clone() for k in std.json.decode<Map<str, std.json.Value>>(qb_get(s, "torrents/categories", folder)?)?.keys()] } catch { _ => () }
+    for t in all { if !categories.contains(t.category) { categories.push(t.category.clone()) } }
+    let tags = [x.clone() for x in get_setting("qb_tags")?.split("\n")]
+    try { tags = std.json.decode<Vec<str>>(qb_get(s, "torrents/tags", folder)?)? } catch { _ => () }
+    // Never empty, which would mean that nobody has looked yet.
+    put_setting("qb_categories", "\n${std.text.join([x.clone() for x in categories if !x.is_empty()], "\n")}")?
+    put_setting("qb_tags", std.text.join(tags, "\n"))?
 }
 
 /// Rows one page shows. The ones needing a person come first, and the search finds the others.
@@ -178,13 +197,18 @@ fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded".exec()?
 }
 
-/// Which destination a torrent has. Skip wins; without any label it is left alone.
+/// Which destination a torrent has: the one that takes its category, or else the one that takes the category above it,
+/// as in `movies/4k`. Tags do not count here, so a torrent can only go to one place. They can choose values, though
+/// (see `given_for`). Skip wins, and may be a tag.
 pub fn kind_of(category: str, tags: str, s: TorrentSettings) -> str {
     if labelled(category, tags, s.skip_labels) { return "skip" }
-    // A tag is put on one torrent on purpose, so it counts before the category.
     let all = shelves_of(s)
-    for x in all { if labelled("", tags, x.labels) { return x.id.clone() } }
-    for x in all { if labelled(category, "", x.labels) { return x.id.clone() } }
+    let at = category.clone()
+    while !at.is_empty() {
+        for x in all { if list_has(x.labels, at) { return x.id.clone() } }
+        let parts = at.split("/")
+        at = std.text.join([parts[i].clone() for i in 0..parts.len() - 1], "/")
+    }
     ""
 }
 
@@ -565,7 +589,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
             continue
         }
         if kind == "" || kind == "skip" {
-            row.message = if kind == "skip" { "labelled to be skipped" } else { "no library takes its category or tag" }
+            row.message = if kind == "skip" { "labelled to be skipped" } else { if t.category.is_empty() { "it has no category" } else { "no library takes its category" } }
             store(row)?
             continue
         }
@@ -591,7 +615,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         store(row)?
     }
     refresh_linked(linked, now)?
-    if fresh { note_labels(s, folder)? }
+    if fresh { note_labels(s, all, folder)? }
     note_gone(s, now, folder)?
     // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library.
     let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now AND hash NOT IN (SELECT hash FROM torrent_links)".exec()?

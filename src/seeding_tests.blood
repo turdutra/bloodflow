@@ -23,9 +23,14 @@ test "rules follow the tracker, then labels, and never guess" {
     assert !decide("public.com", "movies, bf-keep", 9.0, 999999, rules).met
     assert decide("tr.private.org", "bf-now", 0.0, 0, rules).met
     assert !decide("public.com", "bf-keep, bf-now", 9.0, 999999, rules).met
-    assert check_rules(rules).contains("rule 4")
+    // The one for every other tracker counts last, wherever it stands.
+    let most: Vec<SeedRule> = [rule("any", "", "seed", 0.0, 240.0, false), rule("tracker", "public.com", "now", 0.0, 0.0, false)]
+    assert decide("public.com", "", 0.0, 0, most).met && decide("x.y", "", 0.0, 240 * 3600, most).met && !decide("", "", 9.0, 239 * 3600, most).met
+    assert !decide("x.y", "bf-keep", 9.0, 999999, most).met
+    assert check_rules(most) == "" && check_rules([rule("any", "", "seed", 0.0, 0.0, false)]).contains("all trackers: set a ratio")
+    assert check_rules(rules).contains("music: set a ratio")
     assert check_rules([rule("tracker", "https://a.org/x", "seed", 1.0, 0.0, false)]).contains("whole address")
-    assert check_rules([rule("tracker", " , ", "seed", 1.0, 0.0, false)]).contains("which trackers")
+    assert check_rules([rule("tracker", " , ", "seed", 1.0, 0.0, false)]).contains("which tracker")
 }
 
 test "a tracker's key is never kept" {

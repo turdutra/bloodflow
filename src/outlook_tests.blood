@@ -32,7 +32,7 @@ test "destinations from before move into libraries, once" {
             // One in a folder of the library keeps to that folder, and one that named files the same way has joined.
             let mine = [x.clone() for x in s.shelves if x.library == id]
             assert mine.len() == 2 && mine[0].labels == "movies,more" && mine[1].naming == "kids/{title}" && mine[1].folder == "/one"
-            assert kind_of("more", "", s) == "d1" && kind_of("movies", "kids", s) == "d3" && kind_of("other", "", s) == ""
+            assert kind_of("more", "", s) == "d1" && kind_of("kids", "movies", s) == "d3" && kind_of("other", "", s) == ""
             assert rules_for("d1", s)[0].what == "example.org" && as_saved(id)?.kind == "films"
         }
         // Whether torrents are removed was one setting, and is each library's own now.

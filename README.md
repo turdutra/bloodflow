@@ -13,13 +13,13 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Your libraries, as you know them from Radarr and Jellyfin.** Films and series show their posters, photos and videos small pictures of themselves. Under each stands its resolution, the languages of sound and subtitles, and where it is on its way: seeding, waiting, converting, done.
 - **A new library asks before it starts.** Try three files first, start with everything, or only take what comes from now on. An original can be put back for as long as the trash keeps it.
 - **A flow for each kind of file.** One library can send videos through one flow and photos through another, and leave the rest alone.
-- **One flow, several libraries.** Write `{size}` in a step, and each library fills in its own number. A default in the flow counts where a library gives none. Typing `{` offers the variables there are, and the editor lists where each one is used. It can give other numbers to downloads with a certain qBittorrent category or tag, such as `4k`.
+- **One flow, several libraries.** Write `{size}` in a step, and each library fills in its own number. A default in the flow counts where a library gives none. Typing `{` offers the variables there are, and the editor lists where each one is used. It can give other numbers to downloads with a certain qBittorrent tag, such as `4k`.
 - **Paths you need not remember.** Wherever a folder or file on the server is asked for, a list opens: click through it, or type the first letters.
 - **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
 - **Colours are kept.** 10-bit and HDR films stay that way. Films whose colours exist only in Dolby Vision (profile 5) are refused with a clear reason, because converting would spoil them; the step "Only in Dolby Vision" lets a flow pass them by.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Libraries with pictures.** Posters or covers, languages as flags, the codec, and a tube of blood that shows how much of each file is left. Home shows only numbers: the files and space of a week or month, and how busy the server is.
-- **Torrents.** A library can take the finished downloads of a qBittorrent category or tag. They get clean names as hard links, and keep seeding for as long as you set for their tracker.
+- **Torrents.** A library can take the finished downloads of a qBittorrent category. They get clean names as hard links, and keep seeding for as long as you set for their tracker.
 - **Music, audiobooks and books** with covers, artists, authors and narrators. What the files do not say is looked up at MusicBrainz, Audible or Open Library, unless you switch that off. Nothing is written into your files.
 - **Tidying** an existing library of films, series, music or books, always with a preview, and with undo.
 - **Missing subtitles stand out.** Say which language you want, and films without it are marked. Choose them, and run any flow on just those.
@@ -32,9 +32,9 @@ A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own an
 
 ## Torrents
 
-Connect qBittorrent under **Settings > qBittorrent**. Then open the settings of a library, choose **Take torrents from qBittorrent**, and enter its category or tag; the ones you have are offered. Each category goes to one library, and a tag counts before a category. What no library takes is listed on the first page. Settings from earlier versions move into libraries by themselves.
+Connect qBittorrent under **Settings > qBittorrent**. Then open the settings of a library, choose **Take torrents from qBittorrent**, and choose its category; the ones you have are offered. Each category goes to one library. A tag does not change the library, but it can give a torrent other values there, such as another size. What no library takes is listed on the first page. Settings from earlier versions move into libraries by themselves.
 
-- **How long they seed** is set per tracker, in each library. A tracker without a limit keeps seeding, and what came from it is not converted until then. For one torrent, the tags `bf-keep` and `bf-now` in qBittorrent decide.
+- **How long they seed** is set in each library, for all trackers and for single ones that want something else. Without a limit torrents keep seeding, and what came from it is not converted until then. For one torrent, the tags `bf-keep` and `bf-now` in qBittorrent decide.
 - **After seeding and converting,** each library keeps the torrent or has qBittorrent remove it with its download. That happens only when the new file is in place and checked, and at the same time as the original leaves the trash: until then removing it would free no space, so it seeds on.
 - **Audiobooks, books and other downloads** get a library as well, without a flow if they should stay as they are.
 - **The library's folder must be on the same filesystem as the downloads**, or hard links cannot work.

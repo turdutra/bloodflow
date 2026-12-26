@@ -62,7 +62,7 @@ test "what someone typed is checked before it is kept" {
     assert check_shelves([plain_shelf("../{path}")]).contains("not a usable name")
     assert check_shelves([plain_shelf("{title}", "{a}{b}")]).contains("nothing between")
     assert check_shelves([plain_shelf("{title}", "{path} - {b}")]).contains("already stands")
-    assert check_shelves([Shelf { labels: " , ", ..plain_shelf("{title}") }]).contains("categories or tags")
+    assert check_shelves([Shelf { labels: " , ", ..plain_shelf("{title}") }]).contains("which categories")
     assert check_shelves([plain_shelf("{title}"), Shelf { id: "d2", ..plain_shelf("{title}") }]).contains("two destinations")
     let film = Shelf { how: "film", ..plain_shelf("{title} ({year}) {tmdb-{tmdb}}/{title}") }
     assert check_shelves([film.clone()]) == "" && check_shelves([Shelf { naming: "{name}", ..film.clone() }]).contains("needs {title}")

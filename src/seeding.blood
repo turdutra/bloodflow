@@ -3,10 +3,11 @@
 /// and only after everything the torrent brought has been checked in the library.
 namespace bloodflow
 
-/// How long to seed, by where a torrent came from. The first rule that matches counts.
+/// How long to seed, by where a torrent came from. The first rule that matches counts, and the one for any tracker
+/// only when no other does.
 @derive(std.Json)
 pub struct SeedRule {
-    /// tracker, or label for a category or tag.
+    /// tracker, any for every other torrent, or label for a category or tag.
     by: str = "tracker",
     /// Tracker names such as example.org, or labels, separated by commas.
     what: str = "",
@@ -64,9 +65,10 @@ fn short(x: f64) -> str {
 pub fn decide(tracker: str, labels: str, ratio: f64, seeded_s: i64, rules: Vec<SeedRule>) -> Verdict {
     let rule: Option<SeedRule> = .None
     for x in rules {
-        let hit = if x.by == "label" { label_matches(labels, x.what) } else { tracker_matches(tracker, x.what) }
+        let hit = if x.by == "any" { false } else if x.by == "label" { label_matches(labels, x.what) } else { tracker_matches(tracker, x.what) }
         if rule.is_none() && hit { rule = .Some(x.clone()) }
     }
+    if rule.is_none() { rule = rules.find({ x => x.by == "any" }) }
     let mode = if list_has(labels, "bf-keep") { "keep" } else if list_has(labels, "bf-now") { "now" } else if list_has(labels, "bf-seed") { "seed" } else if rule is .Some(x) { x.mode.clone() } else { "keep" }
     if mode == "keep" { return Verdict { mode, met: false, text: "keeps seeding" } }
     if mode == "now" { return Verdict { mode, met: true, text: "does not wait" } }
@@ -308,13 +310,13 @@ pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, s
 pub fn check_rules(rules: Vec<SeedRule>) -> str {
     for i in 0..rules.len() {
         let x = rules[i].clone()
-        let n = i + 1
-        if x.by != "tracker" && x.by != "label" { return "rule $n: choose tracker or label" }
-        if !list_has("keep,seed,now", x.mode) { return "rule $n: choose what to do" }
-        if x.what.replace(",", "").trim().is_empty() { return "rule $n: say which ${if x.by == "tracker" { "trackers" } else { "categories or tags" }}" }
-        if x.what.contains("/") && x.by == "tracker" { return "rule $n: give only the tracker's name, such as example.org, not its whole address" }
-        if x.ratio < 0.0 || x.hours < 0.0 { return "rule $n: a limit cannot be negative" }
-        if x.mode == "seed" && x.ratio <= 0.0 && x.hours <= 0.0 { return "rule $n: set a ratio or a number of hours" }
+        if !list_has("tracker,any,label", x.by) { return "seeding limit ${i + 1}: choose tracker or label" }
+        if x.by != "any" && x.what.replace(",", "").trim().is_empty() { return "seeding: say which ${if x.by == "tracker" { "tracker" } else { "category or tag" }} the limit is for, or remove it" }
+        let who = if x.by == "any" { "all trackers" } else { x.what.clone() }
+        if !list_has("keep,seed,now", x.mode) { return "seeding for $who: choose what to do" }
+        if x.what.contains("/") && x.by == "tracker" { return "seeding for $who: give only the tracker's name, such as example.org, not its whole address" }
+        if x.ratio < 0.0 || x.hours < 0.0 { return "seeding for $who: a limit cannot be negative" }
+        if x.mode == "seed" && x.ratio <= 0.0 && x.hours <= 0.0 { return "seeding for $who: set a ratio or a number of days" }
     }
     ""
 }

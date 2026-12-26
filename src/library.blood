@@ -81,7 +81,7 @@ pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
     let mine = own_shelves(l)
     let ids = Set.new<str>()
     for x in mine {
-        // Without a category or tag it takes no torrents, and only says how files are named.
+        // Without a category it takes no torrents, and only says how files are named.
         let wrong = check_shelves([Shelf { labels: if x.labels.replace(",", "").trim().is_empty() { "none" } else { x.labels.clone() }, ..x.clone() }])
         if !wrong.is_empty() { return wrong }
         if !ids.insert(x.id.clone()) { return "${l.name} could not be saved: remove one of its torrent settings and add it again" }
@@ -92,7 +92,7 @@ pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
             if o.id == l.id { continue }
             for y in own_shelves(o) {
                 if y.id == x.id { return "${l.name} could not be saved: remove its torrent settings and add them again" }
-                for w in x.labels.split(",") { if !w.trim().is_empty() && list_has(y.labels, w.trim()) { return "the library ${o.name} already takes torrents with '${w.trim()}'" } }
+                for w in x.labels.split(",") { if !w.trim().is_empty() && list_has(y.labels, w.trim()) { return "the library ${o.name} already takes the category ${w.trim()}, and a category can only go to one library" } }
             }
         }
     }

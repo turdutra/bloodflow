@@ -143,6 +143,9 @@ test "finished torrents are previewed, and nothing is changed" {
         put_setting("torrents", std.json.encode(s))?
         let before = capture("find", [dl.clone(), t.join("lib")?, "-printf", "%p %s %T@ %C@ %n %i\n"], 120)?
         assert check_torrents(f)? == 9
+        let known = known_torrents()?
+        assert std.text.join(["${x.name} ${x.torrents}" for x in known.categories], ", ") == "movies 6, movies/hd 1, software 1, tv 1"
+        assert std.text.join(["${x.name} ${x.torrents}" for x in known.tags], ", ") == "skip 1, x 1"
         assert capture("find", [dl.clone(), t.join("lib")?, "-printf", "%p %s %T@ %C@ %n %i\n"], 120)? == before
 
         let one = row("a1")?
@@ -186,7 +189,10 @@ test "finished torrents are previewed, and nothing is changed" {
 test "labels, paths and mounts" {
     let s = TorrentSettings { map_from: "/downloads", map_to: "/mnt/pool/media/downloads/", movies: "/m", shows: "/s" }
     assert kind_of("movies/4k", "", s) == "movie"
-    assert kind_of("", "a, TV", s) == "show"
+    // Only the category chooses the place; a tag can only keep a torrent out.
+    assert kind_of("", "a, TV", s) == "" && kind_of("movies", "tv", s) == "movie"
+    let nested = TorrentSettings { listed: true, shelves: [Shelf { id: "a", name: "A", labels: "movies" }, Shelf { id: "b", name: "B", labels: "movies/4k" }] }
+    assert kind_of("movies/4k", "", nested) == "b" && kind_of("Movies/4K/new", "", nested) == "b" && kind_of("movies/old", "", nested) == "a" && kind_of("moviesque", "", nested) == ""
     assert kind_of("movies", "skip", s) == "skip"
     assert kind_of("", "", s) == ""
     assert kind_of("books", "", s) == ""

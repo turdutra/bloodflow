@@ -6,7 +6,7 @@ pub struct Shelf {
     /// Stays the same when the name changes. Torrents remember it as their kind.
     id: str,
     name: str,
-    /// Categories or tags, separated by commas.
+    /// The categories of qBittorrent it takes, separated by commas.
     labels: str = "",
     folder: str = "",
     /// The library it delivers to, whose folder counts then; 0 for a folder of its own (see `with_libraries`).
@@ -249,7 +249,7 @@ pub fn check_shelves(all: Vec<Shelf>) -> str {
         if n.is_empty() { return "give every destination a name" }
         if !names.insert(lower(n)) { return "two destinations are called $n" }
         if !word_ok(x.id) || x.id == "skip" || !ids.insert(x.id.clone()) { return "$n could not be saved: remove it and add it again" }
-        if x.labels.replace(",", "").trim().is_empty() { return "$n: say which categories or tags belong there" }
+        if x.labels.replace(",", "").trim().is_empty() { return "$n: say which categories belong there" }
         if x.folder.trim().is_empty() { return "$n: choose where to deliver to" }
         if !list_has("film,series,name,$WORKS", x.how) { return "$n: choose where the title comes from" }
         if x.naming.trim().is_empty() { return "$n: say how files are named" }
