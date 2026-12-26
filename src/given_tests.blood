@@ -63,3 +63,61 @@ test "a film is large or small for its length" {
         assert step("video.per_minute", [("mb", "{most}")], mut r)? == 2
     }
 }
+
+/// Two flows for others to run, with defaults of their own.
+layer Sized: Flows {
+    fn find(name: str) -> Option<Flow> {
+        let say = chain([node("a", "input.file", []), node("b", "var.set", [("name", "said_$name"), ("value", "{size}")])])
+        for x in [("small", "480"), ("large", "2160")] { if x.0 == name { say.defaults.insert("size", x.1.clone()); return .Some(say) } }
+        .None
+    }
+}
+
+fn seen(file: str, given: str, f: Flow) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
+    let r = Run.new(file, "/x", "/tmp", "/tmp")
+    r.take(given)
+    let _ = run_flow(f, mut r)
+    r.lookup("seen") ?? "nothing"
+}
+
+test "a flow's own default counts until the library or a step gives a value" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, Sized } {
+        let flow = chain([node("a", "input.file", []), node("b", "logic.size", [("min_mb", "{least}")]), node("c", "var.set", [("name", "seen"), ("value", "{size} {least}")])])
+        flow.edges = [Edge { from: "a", out: 1, to: "b" }, Edge { from: "b", out: 2, to: "c" }]
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let file = t.join("a.txt")?
+        std.sys.Fs.write(file, std.bytes.of_str("x"))?
+        // Without any value the number stops the flow.
+        assert seen(file, "size = 720", flow) == "nothing"
+        flow.defaults.insert("least", "5")
+        flow.defaults.insert("size", " 1080 ")
+        assert seen(file, "", flow) == "1080 5"
+        assert seen(file, "size = 720", flow) == "720 5"
+        // Emptied in the library is the same as not given.
+        assert seen(file, "size =\nleast = 7", flow) == "1080 7"
+    }
+}
+
+test "flows run by another keep their defaults to themselves, and the outer one decides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor, Sized } {
+        let both = chain([node("a", "input.file", []), node("b", "flow.run", [("flow", "small")]), node("c", "flow.run", [("flow", "large")]), node("d", "var.set", [("name", "after"), ("value", "{size}")])])
+        let r = Run.new("/x/a.mkv", "/x", "/tmp", "/tmp")
+        assert run_flow(both, mut r) is .Completed
+        assert (r.lookup("said_small") ?? "") == "480" && (r.lookup("said_large") ?? "") == "2160" && (r.lookup("after") ?? "") == "{size}"
+        both.defaults.insert("size", "720")
+        let s = Run.new("/x/a.mkv", "/x", "/tmp", "/tmp")
+        assert run_flow(both, mut s) is .Completed
+        assert (s.lookup("said_small") ?? "") == "720" && (s.lookup("said_large") ?? "") == "720" && (s.lookup("after") ?? "") == "720"
+    }
+}
+
+test "defaults are kept with the flow, and older flows have none" {
+    let old = std.json.decode<Flow>("{\"nodes\":[],\"edges\":[]}")?
+    assert old.defaults.is_empty()
+    old.defaults.insert("size", "1080")
+    let back = std.json.decode<Flow>(std.json.encode(old))?
+    assert (back.defaults.get_cloned("size") ?? "") == "1080"
+    // They may name a folder or an address, so they are not sent to a language model.
+    assert without_secrets(back).defaults.is_empty()
+}

@@ -75,9 +75,9 @@ fn is_private(kind: str, field: Field) -> bool {
     field.input == "password" || list_has("headers,code,body", field.key) || (field.key == "url" && (kind.starts_with("notify.") || kind.starts_with("web."))) || (kind == "notify.email" && list_has("user,from,to", field.key)) || (kind == "web.nextcloud" && field.key == "user")
 }
 
-/// A copy of a flow that is safe to send away.
+/// A copy of a flow that is safe to send away. Defaults stay here: they may name folders or addresses.
 pub fn without_secrets(f: Flow) -> Flow {
-    let out = f.clone()
+    let out = Flow { defaults: Map.new<str, str>(), ..f.clone() }
     let all = catalog()
     for n in mut out.nodes {
         for e in all { if e.kind == n.kind { for x in e.fields { if is_private(n.kind, x) && !(n.config.get_cloned(x.key) ?? "").is_empty() { n.config.insert(x.key.clone(), KEPT.clone()) } } } }

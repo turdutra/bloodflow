@@ -17,8 +17,9 @@ pub struct Node {
 @derive(std.Json)
 pub struct Edge { from: str, out: i64, to: str }
 
+/// `defaults` are the values its variables have when neither the library nor a step gave one.
 @derive(std.Json)
-pub struct Flow { nodes: Vec<Node>, edges: Vec<Edge> }
+pub struct Flow { nodes: Vec<Node>, edges: Vec<Edge>, defaults: Map<str, str> = Map.new<str, str>() }
 
 pub fn Flow.find_node(f: Flow, id: str) -> Option<u64> {
     for i in 0..f.nodes.len() {

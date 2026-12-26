@@ -37,11 +37,17 @@ fn first_step(flow: Flow) -> str {
     ""
 }
 
+fn use_defaults(flow: Flow, mut r: Run) needs { Monitor } {
+    let said = r.fall_back(flow)
+    if !said.is_empty() { Monitor.log("defaults: $said") }
+}
+
 fn walk_flow(first: Flow, mut r: Run, mut steps: u64, depth: u64) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor, Flows } {
     if depth > MAX_DEPTH { return .Failed { reason: "flows are nested more than $MAX_DEPTH deep" } }
     let flow = first.clone()
     let at = first_step(flow)
     if at.is_empty() { return .Failed { reason: "the flow has no input step" } }
+    use_defaults(flow, mut r)
     loop {
         if Monitor.cancelled() { return .Cancelled }
         steps += 1
@@ -56,6 +62,7 @@ fn walk_flow(first: Flow, mut r: Run, mut steps: u64, depth: u64) -> Outcome nee
             flow = next
             at = first_step(flow)
             if at.is_empty() { return .Failed { reason: "the flow '$name' has no input step" } }
+            use_defaults(flow, mut r)
             continue
         }
         let out: i64 = try { one_step(n, mut r, mut steps, depth)? } catch {
@@ -85,7 +92,11 @@ fn one_step(n: Node, mut r: Run, mut steps: u64, depth: u64) -> i64 needs { std.
     if n.kind != "flow.run" { return perform(n, mut r)? }
     let name = n.opt("flow", "")
     let .Some(inner) = Flows.find(name) else { fail step_error("there is no flow called '$name'") }
-    match walk_flow(inner, mut r, mut steps, depth + 1) {
+    // Its defaults end with it, so the next flow can have others.
+    let mine = r.defaults.clone()
+    let end = walk_flow(inner, mut r, mut steps, depth + 1)
+    r.defaults = mine
+    match end {
         .Completed => if r.finished { 0 } else { 1 },
         .Failed { reason } => fail StepError { message: reason.clone() },
         .Cancelled => fail step_error("cancelled"),

@@ -111,7 +111,7 @@ pub fn with_defaults(n: Node) -> Node {
     full
 }
 
-/// Puts the library's values into the settings, and every {name} into the numbers. A number that is
+/// Puts the values of the library and the flow's defaults into the settings, and every {name} into the numbers. A number that is
 /// none stops the step: taken as 0, it could shrink a film to nothing.
 fn filled_in(given: Node, r: Run) -> Node fails { StepError } {
     let n = with_defaults(given)
@@ -121,11 +121,12 @@ fn filled_in(given: Node, r: Run) -> Node fails { StepError } {
             let v = n.config.get_cloned(field.key) ?? ""
             if list_has("text,folder,file,model,labels", field.input) && v.contains("{") {
                 for name in r.given { v = v.replace("{$name}", r.lookup(name) ?? "") }
+                for name in r.defaults.keys() { v = v.replace("{$name}", r.lookup(name) ?? "") }
                 n.config.insert(field.key.clone(), v)
             } else if field.input == "number" {
                 let x = r.expand(v).trim()
                 let value: f64 = std.num.parse_f64(x) ?? 1e18
-                if !(value > -1e15 && value < 1e15) { fail step_error("'${field.label}' needs a number, but is '$x'${if x.contains("{") { ". Give the library a value for it" } else { "" }}") }
+                if !(value > -1e15 && value < 1e15) { fail step_error("'${field.label}' needs a number, but is '$x'${if x.contains("{") { ". Give it a default in the flow, or a value in the library" } else { "" }}") }
                 n.config.insert(field.key.clone(), x)
             }
         }

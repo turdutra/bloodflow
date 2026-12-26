@@ -182,6 +182,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "tool.log_vars" => {
             r.vars.for_each({ k, v => Monitor.log("$k = $v") })
+            r.defaults.for_each({ k, v => if !r.vars.contains(k) { Monitor.log("$k = $v (default)") } })
             1
         },
         "tool.script" => script_step(n, mut r)?,

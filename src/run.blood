@@ -53,6 +53,8 @@ pub struct Run {
     seen: Option<(str, Probe)>,
     /// Names of the values the library gave.
     given: Vec<str>,
+    /// What the flows that are running use for a variable nobody gave a value.
+    defaults: Map<str, str>,
     /// A step has taken the working file somewhere, or a script may have.
     used: bool,
     /// A flow run by another one has ended both.
@@ -102,7 +104,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         guard: Guard { folders: [], except: [] },
         reads: [],
         later: 0,
-        seen: .None, given: [], used: false, finished: false,
+        seen: .None, given: [], defaults: Map.new<str, str>(), used: false, finished: false,
     }
 }
 
@@ -137,9 +139,11 @@ pub fn given_for(text: str, labels: str) -> (Vec<(str, str)>, str) {
         }
         if !good { return ([], "'$line' should look like: name = value, with letters, digits and _ in the name") }
         if list_has(TAKEN, name) { return ([], "{$name} already means something else in steps, so a value needs another name") }
-        if !counts { continue }
+        let value = line[at + 1..line.len()].clone().trim()
+        // Left empty means not given, so what stands above it or the flow's own default counts.
+        if !counts || value.is_empty() { continue }
         out.retain({ x => x.0 != name })
-        out.push((name, line[at + 1..line.len()].clone().trim()))
+        out.push((name, value))
     }
     (out, "")
 }
@@ -159,6 +163,19 @@ pub fn Run.take(mut r: Run, text: str, labels: str = "") {
         r.given.push(x.0.clone())
         r.vars.insert(x.0.clone(), x.1.clone())
     }
+}
+
+/// Adds a flow's defaults to the ones that count already: a flow that runs another one decides for both.
+/// Answers those that are new and in use, for the log.
+pub fn Run.fall_back(mut r: Run, flow: Flow) -> str {
+    let said: Vec<str> = []
+    for k in flow.defaults.keys() {
+        let v = (flow.defaults.get_cloned(k) ?? "").trim()
+        if v.is_empty() || r.defaults.contains(k) { continue }
+        if r.lookup(k).is_none() { said.push("$k = $v") }
+        r.defaults.insert(k.clone(), v)
+    }
+    std.text.join(said, ", ")
 }
 
 pub fn file_name(p: str) -> str { std.path.file_name(p) ?? p.clone() }
@@ -249,6 +266,6 @@ pub fn Run.lookup(r: Run, name: str) -> Option<str> {
         "folder.Orig.FullName" => .Some(parent_dir(r.original)),
         "library.Path" => .Some(r.library_root.clone()),
         "temp" => .Some(r.temp.clone()),
-        _ => r.vars.get_cloned(name),
+        _ => if r.vars.get_cloned(name) is .Some(v) { .Some(v) } else { r.defaults.get_cloned(name) },
     }
 }
