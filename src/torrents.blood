@@ -39,6 +39,10 @@ pub struct TorrentSettings {
     keep_days: i64 = -1,
     tmdb_token: str = "",
     tmdb_url: str = "https://api.themoviedb.org/3",
+    /// Where albums, books and audiobooks are looked up.
+    music_url: str = "https://musicbrainz.org/ws/2",
+    books_url: str = "https://openlibrary.org",
+    spoken_url: str = "https://api.audible.com/1.0",
 }
 
 /// What the page gets: the settings without secrets, and whether those are set.
@@ -70,9 +74,9 @@ struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = ""
 @derive(std.Json)
 struct QbFile { name: str, size: u64 = 0, priority: i64 = 1 }
 
-@derive(std.Json) struct FoundMovie { id: i64, title: str = "", original_title: str = "", release_date: str = "" }
+@derive(std.Json) struct FoundMovie { id: i64, title: str = "", original_title: str = "", release_date: str = "", poster_path: Option<str> = .None }
 @derive(std.Json) struct FoundMovies { results: Vec<FoundMovie> = [] }
-@derive(std.Json) struct FoundShow { id: i64, name: str = "", original_name: str = "", first_air_date: str = "" }
+@derive(std.Json) struct FoundShow { id: i64, name: str = "", original_name: str = "", first_air_date: str = "", poster_path: Option<str> = .None }
 @derive(std.Json) struct FoundShows { results: Vec<FoundShow> = [] }
 
 pub fn get_setting(name: str) -> str needs { sql.Db } fails { sql.Error } {
@@ -281,6 +285,13 @@ fn qb_login(s: TorrentSettings, folder: str) needs { std.sys.Fs, std.sys.Process
     if a.status != 200 && a.status != 204 { fail step_error("this does not look like qBittorrent: it answered ${a.status}") }
 }
 
+/// The address of a small poster, or nothing.
+fn tmdb_picture(path: Option<str>, s: TorrentSettings) -> str {
+    let p = path ?? ""
+    if !p.starts_with("/") { return "" }
+    if no_slash(s.tmdb_url) == "https://api.themoviedb.org/3" { "https://image.tmdb.org/t/p/w154$p" } else { "${no_slash(s.tmdb_url)}/images/w154$p" }
+}
+
 /// Everything TMDb suggests for a title, each with its original title.
 fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, folder: str) -> Vec<(Match, str)> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let year = if year_wanted == 0 { "" } else if tv { "&first_air_date_year=${year_wanted}" } else { "&year=${year_wanted}" }
@@ -288,8 +299,8 @@ fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, fol
     if a.status == 401 { fail step_error("TMDb refused the token") }
     if a.status != 200 { fail step_error("TMDb answered ${a.status}") }
     try {
-        if tv { [(Match { title: x.name.clone(), year: year_of(x.first_air_date), tmdb: "${x.id}" }, x.original_name.clone()) for x in std.json.decode<FoundShows>(a.body)?.results] }
-        else { [(Match { title: x.title.clone(), year: year_of(x.release_date), tmdb: "${x.id}" }, x.original_title.clone()) for x in std.json.decode<FoundMovies>(a.body)?.results] }
+        if tv { [(Match { title: x.name.clone(), year: year_of(x.first_air_date), tmdb: "${x.id}", cover: tmdb_picture(x.poster_path, s) }, x.original_name.clone()) for x in std.json.decode<FoundShows>(a.body)?.results] }
+        else { [(Match { title: x.title.clone(), year: year_of(x.release_date), tmdb: "${x.id}", cover: tmdb_picture(x.poster_path, s) }, x.original_title.clone()) for x in std.json.decode<FoundMovies>(a.body)?.results] }
     } catch { _ => fail step_error("TMDb's answer could not be read") }
 }
 
@@ -423,6 +434,8 @@ fn files_of(t: TorrentRow) -> Vec<TorrentFile> { try { std.json.decode<Vec<Torre
 
 fn plan_for(origin: str, x: Shelf, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>) -> Plan {
     if x.how == "name" { return plan_named(x, download, files, told, fixes) }
+    // What a person typed counts, and otherwise what was found out.
+    if list_has(WORKS, x.how) { return plan_named(x, download, files, .Some(if told is .Some(v) && !v.is_empty() { v.clone() } else { words_of_work(x.how, m) }), fixes) }
     let n = Naming { movie: x.naming.clone(), episode: x.naming.clone() }
     let tv = x.how == "series"
     if origin == "lib" { plan_tidy(files, tv, m, n, fixes) } else { plan_fixed(files, tv, m, n, fixes) }
@@ -481,6 +494,10 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     row.fixed = fix.is_some()
     let place = shelf(row.kind, s)
     let plan = if place is .Some(p) { plan_for(row.origin, p, row.name, files, m, told, marks) } else { Plan { links: [], left: [], doubt: "its destination is no longer in the settings; choose another one" } }
+    if place is .Some(p) && list_has(WORKS, p.how) {
+        let w = work_of_words(p.how, plan.values)
+        m = Match { title: if w.artist.is_empty() { w.title.clone() } else { "${w.artist} - ${w.title}" }, tmdb: m.tmdb.clone(), ..w.clone() }
+    }
     if place is .Some(p) && p.how == "name" { m = Match { title: plan.values.get_cloned("title") ?? row.name.clone(), year: std.num.parse_u64(plan.values.get_cloned("year") ?? "") ?? 0, tmdb: "" } }
     row.title = m.title.clone()
     row.year = m.year.to_i64()
@@ -520,7 +537,7 @@ fn refresh_one(row: TorrentRow, now: i64) needs { sql.Db } fails { sql.Error } {
 
 /// Fetches every finished torrent and stores a preview of each. Without `fresh`, the list of files is
 /// only asked for torrents that are new here; it hardly ever changes, and each question is a request.
-pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { StepError, sql.Error } {
     let s = settings_for_check()?
     let folder = std.path.join(f.temp, "torrents")
     std.sys.Fs.remove_tree(folder) ?? ()
@@ -565,7 +582,11 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         let fix = torrent_fix(t.hash)?
         // A corrected torrent needs no looking up.
         let how = if shelf(kind, s) is .Some(x) { x.how.clone() } else { "name" }
-        let (m, unsure) = if fix.is_some() || how == "name" { (Match { title: "", year: 0, tmdb: "" }, "") } else { identify(guess_torrent(t.name, how == "series"), how == "series", s, folder)? }
+        let (m, unsure) = if fix.is_some() || how == "name" { (Match { title: "", year: 0, tmdb: "" }, "") } else if list_has(WORKS, how) {
+            let got = identify_work(t.hash, how, t.name, row.folder, mut wanted, asks_online(kind, s)?, s, folder)?
+            row.files = std.json.encode(wanted)
+            got
+        } else { identify(guess_torrent(t.name, how == "series"), how == "series", s, folder)? }
         judge(mut row, wanted, s, fix, m, unsure)
         store(row)?
     }
@@ -665,14 +686,28 @@ pub fn sync_tags(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std
     }
 }
 
+/// Whether a destination's library may ask services about its files.
+fn asks_online(kind: str, s: TorrentSettings) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = shelf(kind, s) else { return false }
+    if libraries()?.find({ l => l.id == x.library }) is .Some(l) { l.online } else { true }
+}
+
+/// One thing a search found, with a small picture the page can show as it is.
+@derive(std.Json) struct SearchHit { found: Match, picture: str }
+
 /// What the page shows for a title search.
 @derive(std.Json)
-struct SearchAnswer { error: str, results: Vec<Match> }
+struct SearchAnswer { error: str, results: Vec<SearchHit> }
 
-pub fn run_search(ask: SearchAsk, s: TorrentSettings, f: Folders) -> str needs { std.sys.Fs, std.sys.Process } {
-    if s.tmdb_token.is_empty() { return std.json.encode(SearchAnswer { error: "Add a TMDb token in the torrent settings first.", results: [] }) }
+pub fn run_search(ask: SearchAsk, s: TorrentSettings, f: Folders) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if s.tmdb_token.is_empty() && !list_has(WORKS, ask.how) { return std.json.encode(SearchAnswer { error: "Add a TMDb token under Settings, qBittorrent first.", results: [] }) }
     let folder = std.path.join(f.temp, "search")
-    let out = try { SearchAnswer { error: "", results: [x.0.clone() for x in search_titles(ask.title, ask.year, ask.show, s, folder)?] } } catch { StepError { message } => SearchAnswer { error: message.clone(), results: [] } }
+    let out = try {
+        let found = if list_has(WORKS, ask.how) { find_works(ask.how, ask.title, ask.artist, s, folder)? } else { [x.0.clone() for x in search_titles(ask.title, ask.year, ask.how == "series", s, folder)?] }
+        let hits: Vec<SearchHit> = []
+        for m in found { if hits.len() < 8 { hits.push(SearchHit { picture: cover_data(m.cover, s, folder), found: m.clone() }) } }
+        SearchAnswer { error: "", results: hits }
+    } catch { StepError { message } => SearchAnswer { error: message.clone(), results: [] } }
     std.sys.Fs.remove_tree(folder) ?? ()
     std.json.encode(out)
 }

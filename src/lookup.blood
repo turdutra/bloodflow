@@ -1,0 +1,357 @@
+/// Albums, audiobooks and books: what their files say about themselves, and what MusicBrainz, Audible and Open Library
+/// know when that is not enough. None of the three needs a key. Audible's address is not an official one, so Open
+/// Library stands in for it when it does not answer.
+namespace bloodflow
+
+/// Destinations whose titles are looked up here. Films and series have TMDb.
+const WORKS: str = "music,audiobook,book"
+
+/// Words a name can use, besides those of the download itself.
+fn words_for(how: str) -> Vec<str> {
+    match how {
+        "music" => ["artist", "album", "year", "track", "title"],
+        "audiobook" => ["author", "title", "year", "series", "number", "narrator"],
+        "book" => ["author", "title", "year", "series", "number"],
+        _ => [],
+    }
+}
+
+/// The names a library uses unless someone writes their own.
+pub fn work_naming(how: str) -> str {
+    match how {
+        "music" => "{artist}/{album} ({year})/{track} {title}",
+        "audiobook" => "{author}/{title} ({year})/{name}",
+        _ => "{author}/{title} ({year})/{title}",
+    }
+}
+
+fn how_for(kind: str) -> str { match kind { "films" => "film", "series" => "series", "music" => "music", "audiobooks" => "audiobook", "books" => "book", _ => "name" } }
+
+/// What stands for the words of a name. For music the title of the album is `{album}`, and `{title}` is each song's.
+fn words_of_work(how: str, m: Match) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let year = if m.year == 0 { "" } else { "${m.year}" }
+    for x in [(if how == "music" { "artist" } else { "author" }, m.artist.clone()), (if how == "music" { "album" } else { "title" }, m.title.clone()), ("year", year), ("series", m.series.clone()), ("number", m.number.clone()), ("narrator", m.narrator.clone())] { if !x.1.trim().is_empty() { out.insert(x.0.clone(), x.1.trim()) } }
+    out
+}
+
+/// The way back, for what a person typed.
+fn work_of_words(how: str, words: Map<str, str>) -> Match {
+    let of = Map.new<str, str>()
+    words.for_each({ k, v => of.insert(k.clone(), v.trim()) })
+    Match { title: of.get_cloned(if how == "music" { "album" } else { "title" }) ?? "", year: std.num.parse_u64(of.get_cloned("year") ?? "") ?? 0, tmdb: "", artist: of.get_cloned(if how == "music" { "artist" } else { "author" }) ?? "", series: of.get_cloned("series") ?? "", number: of.get_cloned("number") ?? "", narrator: of.get_cloned("narrator") ?? "" }
+}
+
+// ---- what the files say ----
+
+@derive(std.Json) struct BookTags { title: str = "", author: str = "", year: str = "", series: str = "", number: str = "" }
+
+/// Reads an EPUB's own description, and can write its cover. Runs in the box: the file is someone else's.
+const READ_EPUB: str = "import sys,json,zipfile,posixpath,re\nimport xml.etree.ElementTree as E\nz=zipfile.ZipFile(sys.argv[1])\ndef get(n):\n  i=z.getinfo(n)\n  if i.file_size>30000000: raise SystemExit('too large')\n  return z.read(n)\nt=lambda e:e.tag.split('}')[-1]\nroot=next(e.get('full-path') for e in E.fromstring(get('META-INF/container.xml')).iter() if t(e)=='rootfile')\nd=E.fromstring(get(root));o={'title':'','author':'','year':'','series':'','number':''};cover='';items={}\nfor e in d.iter():\n  k=t(e);v=' '.join((e.text or '').split())\n  if k=='title' and not o['title']: o['title']=v\n  elif k=='creator' and v: o['author']+=(', ' if o['author'] else '')+v\n  elif k=='date' and not o['year']:\n    m=re.search(r'(1[4-9]|20)[0-9][0-9]',v);o['year']=m.group(0) if m else ''\n  elif k=='meta':\n    n=e.get('name') or '';c=e.get('content') or ''\n    if n=='calibre:series': o['series']=c\n    if n=='calibre:series_index': o['number']=re.sub(r'\\.0+$','',c)\n    if n=='cover': cover=c\n    if e.get('property')=='belongs-to-collection' and not o['series']: o['series']=v\n    if e.get('property')=='group-position' and not o['number']: o['number']=v\n  elif k=='item': items[e.get('id')]=(e.get('href') or '',e.get('properties') or '',e.get('media-type') or '')\nif len(sys.argv)>2:\n  p=[x for x in items.values() if 'cover-image' in x[1].split()] or ([items[cover]] if cover in items else []) or [x for i,x in items.items() if x[2].startswith('image/') and 'cover' in (str(i)+x[0]).lower()]\n  if not p: raise SystemExit('no cover')\n  from urllib.parse import unquote\n  open(sys.argv[2],'wb').write(get(posixpath.normpath(posixpath.join(posixpath.dirname(root),unquote(p[0][0])))))\nelse: print(json.dumps({k:v[:500] for k,v in o.items()}))\n"
+
+fn epub_tags(path: str) -> BookTags needs { std.sys.Fs, std.sys.Process } {
+    provide { QuietMonitor } { try { std.json.decode<BookTags>(boxed_text("python3", "python3", ["-I", "-c", READ_EPUB, path.clone()], reading(path), 60)?)? } catch { _ => BookTags {} } }
+}
+
+/// The names in the order people say them: `Herbert, Frank` is Frank Herbert.
+fn plain_person(name: str) -> str {
+    let parts = name.split(",")
+    if parts.len() == 2 && !parts[0].trim().contains(" ") && !parts[1].trim().is_empty() { "${parts[1].trim()} ${parts[0].trim()}" } else { name.trim() }
+}
+
+/// What a name such as `Author - Title (1965) [MP3]`, or a folder of an author, tells about a book or an album.
+fn guess_work(name: str, above: str) -> Match {
+    let clean = spaced(name)
+    // Remarks in brackets at the end are about the download.
+    while clean.ends_with("]") && clean.contains("[") { clean = clean[0..last_of(clean, '[')].clone().trim() }
+    for way in ["{artist} - {title} ({year})*", "{artist} - {year} - {title}", "{title} ({year})*", "{artist} - {title}"] {
+        if read_by(way, clean) is .Some(v) {
+            let (artist, title) = (v.get_cloned("artist") ?? "", v.get_cloned("title") ?? clean.clone())
+            // Calibre writes `Title - Author` into the folder of the author.
+            if !above.is_empty() && plain_title(title) == plain_title(above) { return Match { title: artist, year: std.num.parse_u64(v.get_cloned("year") ?? "") ?? 0, tmdb: "", artist: above.trim() } }
+            if artist.is_empty() && v.get_cloned("year").is_some() && title.contains(" - ") { continue }
+            return Match { title, year: std.num.parse_u64(v.get_cloned("year") ?? "") ?? 0, tmdb: "", artist: if artist.is_empty() { above.trim() } else { artist } }
+        }
+    }
+    Match { title: clean, year: 0, tmdb: "", artist: above.trim() }
+}
+
+fn last_of(s: str, c: u8) -> u64 {
+    let out: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == c { out = i } }
+    out
+}
+
+/// The tags of a sound file, with small letters. OGG keeps them with the sound.
+fn sound_tags(path: str) -> Map<str, str> needs { std.sys.Process } {
+    let tags = Map.new<str, str>()
+    try {
+        let p = probe(path)?
+        for s in p.streams { if s.codec_type == "audio" { if s.tags is .Some(t) { t.for_each({ k, v => tags.insert(lower(k), v.clone()) }) } } }
+        if p.format.tags is .Some(t) { t.for_each({ k, v => tags.insert(lower(k), v.clone()) }) }
+    } catch { StepError { .. } => {} }
+    tags
+}
+
+fn tag_in(tags: Map<str, str>, names: Vec<str>) -> str {
+    for n in names { if !(tags.get_cloned(n) ?? "").trim().is_empty() { return (tags.get_cloned(n) ?? "").trim() } }
+    ""
+}
+
+fn year_in(tags: Map<str, str>) -> u64 {
+    for n in ["originalyear", "originaldate", "date", "year"] {
+        let y = year_of((tags.get_cloned(n) ?? "").trim())
+        if y > 1000 && y < 2200 { return y }
+    }
+    0
+}
+
+/// `3/12` as 03, with the disc in front when there are several.
+fn track_in(tags: Map<str, str>) -> str {
+    let n = std.num.parse_u64(((tags.get_cloned("track") ?? "").split("/").get(0) ?? "").trim()) ?? 0
+    if n == 0 { return "" }
+    let disc = (tags.get_cloned("disc") ?? "").split("/")
+    let d = std.num.parse_u64((disc.get(0) ?? "").trim()) ?? 0
+    let discs = std.num.max(std.num.parse_u64((disc.get(1) ?? "").trim()) ?? 0, std.num.parse_u64((tags.get_cloned("disctotal") ?? "").trim()) ?? 0)
+    if d > 1 || (d == 1 && discs > 1) { "$d-${two(n)}" } else { two(n) }
+}
+
+/// Reads albums and books from their own files, and notes the number and title of each song.
+fn read_work(how: str, folder: str, mut files: Vec<TorrentFile>) -> Match needs { std.sys.Fs, std.sys.Process } {
+    let m = Match { title: "", year: 0, tmdb: "" }
+    let looked: u64 = 0
+    for f in mut files {
+        let path = std.path.join(folder, f.name)
+        let sort = sort_of(f.name)
+        if how == "book" {
+            if extension(f.name) != "epub" || !m.title.is_empty() { continue }
+            let b = epub_tags(path)
+            m = Match { title: b.title.clone(), year: std.num.parse_u64(b.year) ?? 0, tmdb: "", artist: plain_person(b.author), series: b.series.clone(), number: b.number.clone() }
+            continue
+        }
+        if sort != "sound" || looked >= 500 { continue }
+        looked += 1
+        let tags = sound_tags(path)
+        f.track = track_in(tags)
+        f.song = tag_in(tags, ["title"])
+        if m.title.is_empty() { m.title = tag_in(tags, ["album"]) }
+        if m.artist.is_empty() { m.artist = tag_in(tags, ["album_artist", "albumartist", "artist"]) }
+        if m.year == 0 { m.year = year_in(tags) }
+        if how == "audiobook" && m.narrator.is_empty() { m.narrator = tag_in(tags, ["narrator", "composer"]) }
+        if how == "audiobook" && m.series.is_empty() {
+            m.series = tag_in(tags, ["series", "mvnm"])
+            m.number = tag_in(tags, ["series-part", "mvin"])
+        }
+    }
+    m
+}
+
+// ---- asking the services ----
+
+@derive(std.Json) struct MbGroup { id: str, score: i64 = 0, title: str = "", @std.Json(rename: "first-release-date") date: Option<str> = .None, @std.Json(rename: "artist-credit") credit: Vec<MbArtist> = [] }
+@derive(std.Json) struct MbGroups { @std.Json(rename: "release-groups") groups: Vec<MbGroup> = [] }
+@derive(std.Json) struct OlBook { key: str = "", title: str = "", author_name: Vec<str> = [], first_publish_year: Option<u64> = .None, cover_i: Option<i64> = .None }
+@derive(std.Json) struct OlAnswer { docs: Vec<OlBook> = [] }
+@derive(std.Json) struct AuName { name: str = "" }
+@derive(std.Json) struct AuSeries { title: str = "", sequence: Option<str> = .None }
+@derive(std.Json) struct AuProduct { asin: str = "", title: str = "", authors: Option<Vec<AuName>> = .None, narrators: Option<Vec<AuName>> = .None, series: Option<Vec<AuSeries>> = .None, product_images: Option<Map<str, str>> = .None }
+@derive(std.Json) struct AuAnswer { products: Vec<AuProduct> = [] }
+
+fn names_in(all: Option<Vec<AuName>>, most: u64) -> str {
+    let out: Vec<str> = []
+    if all is .Some(v) { for x in v { if out.len() < most && !x.name.trim().is_empty() { out.push(x.name.trim()) } } }
+    std.text.join(out, ", ")
+}
+
+/// One question to a service. Too busy is a reason to come back later, not an answer.
+fn ask_service(name: str, url: str, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    // MusicBrainz turns away programs that do not say what they are.
+    let a = send_from(WebCall { method: "GET", url: url.clone(), headers: ["Accept: application/json", "User-Agent: BloodFlow/0.1 (self-hosted)"], body: "" }, folder, false)?
+    if a.status != 200 { fail step_error("$name answered ${a.status}") }
+    let WebAnswer { body, .. } = move a
+    body
+}
+
+/// Everything a service suggests. The best ones come first, as the service sees it.
+pub fn find_works(how: str, title: str, artist: str, s: TorrentSettings, folder: str) -> Vec<Match> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StepError } {
+    if plain_title(title).is_empty() { return [] }
+    if how == "music" {
+        let query = "releasegroup:${mb_quote(title)}${if artist.trim().is_empty() { "" } else { " AND artist:${mb_quote(artist)}" }}"
+        let url = "${no_slash(s.music_url)}/release-group?fmt=json&limit=8&query=${url_part(query)}"
+        let text = ""
+        for i in 0..4 {
+            // It allows one question a second, and is often too busy for the first.
+            defer std.tasks.sleep(std.time.millis(if text.is_empty() { 2500 } else { 1100 })) ?? ()
+            text = try { ask_service("MusicBrainz", url, folder)? } catch { StepError { message } => {
+                if i == 3 { fail StepError { message } }
+                ""
+            } }
+            if !text.is_empty() { break }
+        }
+        let all = try { std.json.decode<MbGroups>(text)?.groups } catch { _ => fail step_error("MusicBrainz's answer could not be read") }
+        let covers = if no_slash(s.music_url) == "https://musicbrainz.org/ws/2" { "https://coverartarchive.org/release-group" } else { "${no_slash(s.music_url)}/cover" }
+        return [Match { title: x.title.clone(), year: year_of(x.date.clone() ?? ""), tmdb: x.id.clone(), artist: std.text.join(["${y.name}${y.joinphrase}" for y in x.credit], ""), cover: "$covers/${url_part(x.id)}/front-250" } for x in all if x.score >= 60]
+    }
+    let books = try { find_books(title, artist, s, folder)? } catch { StepError { message } => {
+        if how == "book" { fail StepError { message } }
+        []
+    } }
+    if how == "book" { return books }
+    let spoken: Vec<Match> = []
+    try {
+        let by = if artist.trim().is_empty() { "" } else { "&author=${url_part(artist)}" }
+        for x in std.json.decode<AuAnswer>(ask_service("Audible", "${no_slash(s.spoken_url)}/catalog/products?title=${url_part(title)}$by&num_results=8&response_groups=contributors,media,series,product_attrs", folder)?)?.products {
+            if x.asin.is_empty() || x.title.is_empty() { continue }
+            let m = Match { title: x.title.clone(), year: 0, tmdb: x.asin.clone(), artist: names_in(x.authors, 3), narrator: names_in(x.narrators, 2) }
+            // A book can be in several, in any order. Its own series is the one where it comes early.
+            if x.series is .Some(all) {
+                let best: f64 = 1e9
+                for y in all {
+                    let n = std.num.parse_f64(y.sequence.clone() ?? "") ?? 1e8
+                    if n < best {
+                        best = n
+                        m.series = y.title.clone()
+                        m.number = y.sequence.clone() ?? ""
+                    }
+                }
+            }
+            if x.product_images is .Some(all) { for k in all.keys() { m.cover = all.get_cloned(k) ?? "" } }
+            // Audible knows when the recording came out. The year of a book is that of the book.
+            if sure_book(m, books) is .Some(b) { m.year = b.year }
+            spoken.push(m)
+        }
+    } catch { _ => {} }
+    if spoken.is_empty() { books } else { spoken }
+}
+
+fn find_books(title: str, artist: str, s: TorrentSettings, folder: str) -> Vec<Match> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let by = if artist.trim().is_empty() { "" } else { "&author=${url_part(artist)}" }
+    let text = ask_service("Open Library", "${no_slash(s.books_url)}/search.json?title=${url_part(title)}$by&limit=8&fields=key,title,author_name,first_publish_year,cover_i", folder)?
+    let all = try { std.json.decode<OlAnswer>(text)?.docs } catch { _ => fail step_error("Open Library's answer could not be read") }
+    let covers = if no_slash(s.books_url) == "https://openlibrary.org" { "https://covers.openlibrary.org/b/id" } else { "${no_slash(s.books_url)}/cover" }
+    [Match { title: x.title.clone(), year: x.first_publish_year ?? 0, tmdb: file_name(x.key), artist: std.text.join([x.author_name[i].clone() for i in 0..std.num.min(x.author_name.len(), 3)], ", "), cover: if x.cover_i is .Some(c) { "$covers/$c-M.jpg" } else { "" } } for x in all]
+}
+
+/// Whether two names mean the same person, or one list of people has someone of the other. `Herbert, Frank` counts.
+fn same_people(a: str, b: str) -> bool {
+    for x in people(a) { for y in people(b) { if x == y { return true } } }
+    false
+}
+
+fn people(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = [w.clone() for w in words(t.replace("&", " ")) if w != "and"]
+    let sorted = whole.clone()
+    sorted.sort()
+    out.push(std.text.join(sorted, " "))
+    for part in t.replace("&", ",").replace(";", ",").replace(" and ", ",").split(",") {
+        let w = words(part)
+        if w.len() < 2 { continue }
+        w.sort()
+        out.push(std.text.join(w, " "))
+    }
+    out
+}
+
+/// The part of a title before its subtitle.
+fn short_title(t: str) -> str {
+    let out = t.clone()
+    for c in [": ", "; ", " (", " - "] {
+        let at = out.find(c) ?? 0
+        if at > 0 { out = out[0..at].clone() }
+    }
+    out
+}
+
+/// Only the same title counts, and the same person when one is known. Without one, everything with that title has to
+/// be by the same person.
+pub fn sure_work(want: Match, found: Vec<Match>) -> Option<Match> {
+    let title = plain_title(want.title)
+    let same = [x.clone() for x in found if plain_title(x.title) == title]
+    if same.is_empty() { same = [x.clone() for x in found if plain_title(short_title(x.title)) == title || plain_title(x.title) == plain_title(short_title(want.title))] }
+    if !want.artist.trim().is_empty() { same = [x.clone() for x in same if same_people(x.artist, want.artist)] }
+    else { for x in same { if !same_people(x.artist, same[0].artist) { return .None } } }
+    if want.year > 0 { for x in same { if x.year == want.year { return .Some(x.clone()) } } }
+    same.get_cloned(0)
+}
+
+/// The same for books, of which there are many editions: the oldest one says when it was written.
+fn sure_book(want: Match, found: Vec<Match>) -> Option<Match> {
+    let .Some(first) = sure_work(want, found) else { return .None }
+    let out = first.clone()
+    if want.year > 0 { return .Some(out) }
+    for x in found {
+        let same = plain_title(short_title(x.title)) == plain_title(short_title(want.title)) && same_people(x.artist, first.artist)
+        if same && x.year > 0 && (out.year == 0 || x.year < out.year) { out = Match { cover: if x.cover.is_empty() { out.cover.clone() } else { x.cover.clone() }, ..x.clone() } }
+    }
+    .Some(out)
+}
+
+fn sure_for(how: str, want: Match, found: Vec<Match>) -> Option<Match> { if how == "book" { sure_book(want, found) } else { sure_work(want, found) } }
+
+/// Fills in what is missing from a sure match. What the files say stays.
+fn fill_in(own: Match, found: Match) -> Match {
+    let or = own.clone()
+    if or.artist.trim().is_empty() { or.artist = found.artist.clone() }
+    if or.year == 0 { or.year = found.year }
+    if or.series.is_empty() {
+        or.series = found.series.clone()
+        or.number = found.number.clone()
+    }
+    if or.narrator.is_empty() { or.narrator = found.narrator.clone() }
+    or.tmdb = found.tmdb.clone()
+    or.cover = found.cover.clone()
+    or
+}
+
+/// Pictures come only from where the services keep them, whatever an answer or a request says.
+fn cover_allowed(url: str, s: TorrentSettings) -> bool {
+    if url.contains(" ") || url.contains("\n") || url.contains("..") || url.len() > 500 { return false }
+    for base in ["https://coverartarchive.org/", "https://covers.openlibrary.org/", "https://m.media-amazon.com/images/", "https://image.tmdb.org/t/p/", "${no_slash(s.music_url)}/", "${no_slash(s.books_url)}/", "${no_slash(s.spoken_url)}/", "${no_slash(s.tmdb_url)}/images/"] { if url.starts_with(base) { return true } }
+    false
+}
+
+/// What a download holds, remembered for a month: reading hundreds of songs again at every check would take long.
+@derive(std.Json) struct KeptWork { work: Match, doubt: str, files: Vec<TorrentFile> }
+
+fn identify_work(key: str, how: str, name: str, folder: str, mut files: Vec<TorrentFile>, online: bool, s: TorrentSettings, tmp: str) -> (Match, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+    let place = "work|$how|$key"
+    let month = now_s() - 30 * DAY_S
+    if sql"SELECT value FROM lookups WHERE name = $place AND saved > $month".scalar_opt<str>()? is .Some(text) {
+        let kept: Option<KeptWork> = try { .Some(std.json.decode<KeptWork>(text)?) } catch { _ => .None }
+        if kept is .Some(k) { if k.files.len() == files.len() {
+            files = k.files.clone()
+            return (k.work.clone(), k.doubt.clone())
+        } }
+    }
+    let own = read_work(how, folder, mut files)
+    let said = !own.title.trim().is_empty() && !own.artist.trim().is_empty()
+    if !said {
+        let g = guess_work(if files.len() == 1 && files[0].name == name { stem(name) } else { name.clone() }, "")
+        if own.title.trim().is_empty() {
+            own.title = g.title.clone()
+            if own.year == 0 { own.year = g.year }
+        }
+        if own.artist.trim().is_empty() { own.artist = g.artist.clone() }
+    }
+    let service = match how { "music" => "MusicBrainz", "audiobook" => "Audible or Open Library", _ => "Open Library" }
+    let doubt = if said { "" } else { "its files do not say what they are, so the title is only a guess" }
+    let answered = true
+    if online {
+        let found = try { find_works(how, own.title, own.artist, s, tmp)? } catch { StepError { .. } => {
+            answered = false
+            []
+        } }
+        if sure_for(how, own, found) is .Some(m) {
+            own = fill_in(own, m)
+            doubt = ""
+        } else if !said && answered { doubt = "no sure match at $service" }
+    }
+    // A service that was busy is asked again at the next check.
+    if answered {
+        let text = std.json.encode(KeptWork { work: own.clone(), doubt: doubt.clone(), files: files.clone() })
+        let now = now_s()
+        let _ = sql"INSERT INTO lookups(name, value, saved) VALUES($place, $text, $now) ON CONFLICT(name) DO UPDATE SET value = excluded.value, saved = excluded.saved".exec()?
+    }
+    (own, doubt)
+}

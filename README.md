@@ -19,7 +19,8 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Colours are kept.** 10-bit and HDR films stay that way. Films whose colours exist only in Dolby Vision (profile 5) are refused with a clear reason, because converting would spoil them; the step "Only in Dolby Vision" lets a flow pass them by.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
 - **Torrents.** A library can take the finished downloads of a qBittorrent category or tag. They get clean names as hard links, and keep seeding for as long as you set for their tracker.
-- **Tidying** an existing library, always with a preview, and with undo.
+- **Music, audiobooks and books** with covers, artists, authors and narrators. What the files do not say is looked up at MusicBrainz, Audible or Open Library, unless you switch that off. Nothing is written into your files.
+- **Tidying** an existing library of films, series, music or books, always with a preview, and with undo.
 - **Missing subtitles stand out.** Say which language you want, and films without it are marked. Choose them, and run any flow on just those.
 - **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
@@ -35,7 +36,7 @@ Connect qBittorrent under **Settings > qBittorrent**. Then open the settings of 
 - **How long they seed** is set per tracker, in each library. A tracker without a limit keeps seeding, and what came from it is not converted until then. For one torrent, the tags `bf-keep` and `bf-now` in qBittorrent decide.
 - **Audiobooks, books and other downloads** get a library as well, without a flow if they should stay as they are.
 - **The library's folder must be on the same filesystem as the downloads**, or hard links cannot work.
-- **Names.** Films and series are looked up on TMDb, which needs a free key. Everything else keeps the name of its download, or is sorted by a pattern of yours, under **How the files are named**: with the pattern `{author} - {title} ({year})*` and the name `{author}/{title} ({year})/{path}`, the track `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. A name that fits none of your patterns waits for you.
+- **Names.** Films and series are looked up on TMDb, which needs a free key. Music and books are named by what their files say, or by MusicBrainz, Audible (not an official address, so it may stop working) and Open Library, which need none. Everything else keeps the name of its download, or is sorted by a pattern of yours, under **How the files are named**, where you choose **Use the name of the download**: with the pattern `{author} - {title} ({year})*` and the name `{author}/{title} ({year})/{path}`, the track `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. A name that fits none of your patterns waits for you.
 
 ## Install on TrueNAS or with Docker
 

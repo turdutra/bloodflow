@@ -39,6 +39,8 @@ pub struct Library {
     torrents: str = "[]",
     /// The subtitle language a person wants its films to have.
     want: str = "",
+    /// Titles and covers of music and books may be looked up at services on the internet.
+    online: bool = true,
     /// Nothing starts by itself until someone says so. A new library waits, so that they can try a few files first.
     waiting: bool = false,
 }
@@ -224,6 +226,15 @@ UPDATE items SET mtime = 0, grp = path;
 CREATE INDEX items_by_group ON items(library_id, grp, id);
 CREATE INDEX items_without_picture ON items(id) WHERE pic = 0;
 "# },
+        sql.Migration { version: 24, name: "albums and books", up: r#"
+ALTER TABLE libraries ADD COLUMN online INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE items ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN narrator TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN series TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN number TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN cover TEXT NOT NULL DEFAULT '';
+UPDATE items SET mtime = 0, pic = 0 WHERE library_id IN (SELECT id FROM libraries WHERE kind IN ('music', 'audiobooks', 'books'));
+"# },
     ]
 }
 
@@ -293,7 +304,7 @@ pub fn delete_flow(id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn libraries() -> Vec<Library> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting FROM libraries ORDER BY name COLLATE NOCASE".query_as<Library>()?
+    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online FROM libraries ORDER BY name COLLATE NOCASE".query_as<Library>()?
 }
 
 /// Saves a library in one go with what its setting for older files means for those it knows.
@@ -305,7 +316,7 @@ pub fn store_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
 
 pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
     if l.id == 0 {
-        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}, ${l.only_new}, ${l.only_new}, ${l.kind}, ${l.more}, ${l.torrents}, ${l.want}, ${l.waiting}) RETURNING id".returning_one<IdRow>()?.id
+        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}, ${l.only_new}, ${l.only_new}, ${l.kind}, ${l.more}, ${l.torrents}, ${l.want}, ${l.waiting}, ${l.online}) RETURNING id".returning_one<IdRow>()?.id
     }
     let look = false
     if libraries()?.find({ x => x.id == l.id }) is .Some(old) {
@@ -322,7 +333,7 @@ pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
             let _ = sql"UPDATE files SET back = 'queued' WHERE library_id = ${l.id} AND once <> 0 AND back = 'left'".exec()?
         }
     }
-    let _ = sql"UPDATE libraries SET name = ${l.name}, path = ${l.path}, flow_id = ${l.flow_id}, enabled = ${l.enabled}, extensions = ${l.extensions}, exclude = ${l.exclude}, settle_s = ${l.settle_s}, scan_s = ${l.scan_s}, priority = ${l.priority}, schedule = ${l.schedule}, folders = ${l.folders}, given = ${l.given}, only_new = ${l.only_new}, first_look = $look, kind = ${l.kind}, more = ${l.more}, torrents = ${l.torrents}, want = ${l.want}, waiting = ${l.waiting} WHERE id = ${l.id}".exec()?
+    let _ = sql"UPDATE libraries SET name = ${l.name}, path = ${l.path}, flow_id = ${l.flow_id}, enabled = ${l.enabled}, extensions = ${l.extensions}, exclude = ${l.exclude}, settle_s = ${l.settle_s}, scan_s = ${l.scan_s}, priority = ${l.priority}, schedule = ${l.schedule}, folders = ${l.folders}, given = ${l.given}, only_new = ${l.only_new}, first_look = $look, kind = ${l.kind}, more = ${l.more}, torrents = ${l.torrents}, want = ${l.want}, waiting = ${l.waiting}, online = ${l.online} WHERE id = ${l.id}".exec()?
     l.id
 }
 

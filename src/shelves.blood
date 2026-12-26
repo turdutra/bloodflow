@@ -11,7 +11,8 @@ pub struct Shelf {
     folder: str = "",
     /// The library it delivers to, whose folder counts then; 0 for a folder of its own (see `with_libraries`).
     library: i64 = 0,
-    /// Where the title comes from: film and series ask TMDb, name takes the download's own name.
+    /// Where the title comes from: film and series ask TMDb; music, audiobook and book read the files and then ask
+    /// (see lookup.blood); name takes the download's own name.
     how: str = "name",
     /// The path of each file below the folder.
     naming: str = "",
@@ -46,6 +47,8 @@ pub fn shelf_views(s: TorrentSettings) -> Vec<ShelfView> { [ShelfView { id: x.id
 
 /// The words a person may have to fill in for a download: those its patterns can read.
 fn fields_of(x: Shelf) -> Vec<str> {
+    if x.how == "music" { return ["artist", "album", "year"] }
+    if list_has(WORKS, x.how) { return words_for(x.how) }
     if x.how != "name" { return [] }
     let out: Vec<str> = []
     for line in x.read.lines() { for p in pieces(line) { if p.word && p.text != "*" && !out.contains(p.text) { out.push(p.text.clone()) } } }
@@ -199,8 +202,25 @@ pub fn plan_named(x: Shelf, download: str, files: Vec<TorrentFile>, told: Option
         clean.insert("path", if folder { f.name[top.len()..f.name.len()].clone() } else { f.name.clone() })
         clean.insert("file", file_name(f.name))
         clean.insert("name", stem(f.name))
+        let work = list_has(WORKS, x.how)
+        let main = !work || sort_of(f.name) == (if x.how == "book" { "book" } else { "sound" })
+        if x.how == "music" {
+            clean.insert("title", clean_name(if f.song.trim().is_empty() { stem(f.name) } else { f.song }))
+            // A name that begins with its number already has it.
+            clean.insert("track", if f.song.trim().is_empty() { "" } else { f.track.clone() })
+        }
+        // One file is the book; several keep their own names inside it.
+        if x.how == "audiobook" && main && [y.name.clone() for y in files if sort_of(y.name) == "sound"].len() == 1 { clean.insert("name", clean.get_cloned("title") ?? stem(f.name)) }
         let base = fill_words(x.naming, clean)
-        let to = if whole || extension(f.name).is_empty() { base } else { "$base.${extension(f.name)}" }
+        let to = if !main {
+            // Covers and booklets go along under their own names.
+            let dir = parent_dir("/$base")
+            if dir == "/" {
+                p.left.push(Left { file: f.name.clone(), why: if x.how == "book" { "not a book" } else { "not a sound file" } })
+                continue
+            }
+            "${dir[1..dir.len()].clone()}/${clean.get_cloned("path") ?? file_name(f.name)}"
+        } else if whole || extension(f.name).is_empty() { base } else { "$base.${extension(f.name)}" }
         if !sound_path(to) && p.doubt.is_empty() { p.doubt = "'$to' is not a usable name" }
         if !taken.insert(lower(to)) && p.doubt.is_empty() { p.doubt = "two files would both become $to${if whole { "" } else { ". Add {path} or {file} to the name of ${x.name}" }}" }
         p.links.push(Link { from: f.name.clone(), to })
@@ -228,12 +248,13 @@ pub fn check_shelves(all: Vec<Shelf>) -> str {
         if !word_ok(x.id) || x.id == "skip" || !ids.insert(x.id.clone()) { return "$n could not be saved: remove it and add it again" }
         if x.labels.replace(",", "").trim().is_empty() { return "$n: say which categories or tags belong there" }
         if x.folder.trim().is_empty() { return "$n: choose where to deliver to" }
-        if !list_has("film,series,name", x.how) { return "$n: choose where the title comes from" }
+        if !list_has("film,series,name,$WORKS", x.how) { return "$n: choose where the title comes from" }
         if x.naming.trim().is_empty() { return "$n: say how files are named" }
-        if x.how == "name" {
+        if x.how == "name" || list_has(WORKS, x.how) {
             let known = [w.trim() for w in OWN_WORDS.split(",")]
-            for w in fields_of(x) { known.push(w.clone()) }
-            known.push("title")
+            for w in fields_of(x) { if !known.contains(w) { known.push(w.clone()) } }
+            if x.how == "music" { known.push("track") }
+            if !known.contains("title") { known.push("title") }
             for line in x.read.lines() {
                 let last = false
                 for p in pieces(line) {
@@ -266,6 +287,13 @@ pub fn try_shelf(x: ShelfTry) -> str {
     let wrong = check_shelves([Shelf { name: if x.shelf.name.trim().is_empty() { "This destination" } else { x.shelf.name.clone() }, labels: "x", folder: "/x", ..x.shelf.clone() }])
     if !wrong.is_empty() { return wrong }
     let ext = x.shelf.files.split(",").get(0) ?? ""
+    if list_has(WORKS, x.shelf.how) {
+        // Its files are not here, so this goes by the name alone.
+        let m = guess_work(x.name, "")
+        let main = if x.shelf.how == "book" { "epub" } else if x.shelf.how == "audiobook" { "m4b" } else { "flac" }
+        let q = plan_named(x.shelf, x.name, [TorrentFile { name: "${x.name}/01 Song.$main", size: 1, track: "01", song: "Song" }], .Some(words_of_work(x.shelf.how, m)), [])
+        return if q.links.is_empty() { "Nothing would be linked." } else { q.links[0].to.clone() }
+    }
     let p = if x.shelf.how == "name" { plan_named(x.shelf, x.name, [TorrentFile { name: "${x.name}/Part 1.${if ext.trim().is_empty() { "ext" } else { ext.trim() }}", size: 1 }], .None, []) } else {
         let tv = x.shelf.how == "series"
         let g = guess_torrent(x.name, tv)

@@ -197,9 +197,9 @@ test "a doubtful torrent is searched for, corrected, linked, and the show is rem
         put_setting("torrents", std.json.encode(s))?
         let _ = check_torrents(f)?
         assert row("a8")?.status == "review"
-        let answer = run_search(SearchAsk { show: false, title: "Twin Film", year: 0 }, s, f)
+        let answer = run_search(SearchAsk { how: "film", title: "Twin Film", year: 0 }, s, f)
         assert answer.contains("1950")
-        assert run_search(SearchAsk { show: false, title: "x", year: 0 }, TorrentSettings { tmdb_token: "bad", ..s.clone() }, f).contains("refused the token")
+        assert run_search(SearchAsk { how: "film", title: "x", year: 0 }, TorrentSettings { tmdb_token: "bad", ..s.clone() }, f).contains("refused the token")
 
         let fix = TorrentFix { kind: "movie", title: " Twin Film ", year: 2001, tmdb: "32" }
         let p = preview_fix("a8", fix)? ?? Plan { links: [], left: [], doubt: "none" }

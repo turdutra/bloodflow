@@ -159,12 +159,21 @@ fn read_fix(req: http.Request) -> TorrentFix needs { sql.Db } fails { BadInput, 
 
 fn read_search(req: http.Request) -> TorrentFix needs { sql.Db } fails { BadInput, sql.Error } {
     let x = read_fix(req)?
-    if x.title.trim().is_empty() { fail bad("type a title to look for") }
+    let typed = x.title.trim()
+    if typed.is_empty() { for k in ["title", "album"] { typed = "$typed${x.values.get_cloned(k) ?? ""}" } }
+    if typed.trim().is_empty() { fail bad("type a title to look for") }
     x
 }
 
+/// The number of something at TMDb, MusicBrainz, Audible or Open Library.
+fn sound_id(id: str) -> bool {
+    if id.len() > 40 { return false }
+    for i in 0..id.len() { if !(letter_or_digit(id.byte(i)) || id.byte(i) == '-') { return false } }
+    true
+}
+
 @derive(std.Json) struct Start { how: str }
-@derive(std.Json) struct TitleAsk { title: str, year: u64 = 0, show: bool = false }
+@derive(std.Json) struct TitleAsk { title: str, year: u64 = 0, artist: str = "", how: str = "film" }
 
 fn done() -> http.Response { http.Response.no_content() }
 fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
@@ -297,7 +306,9 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         31 => {
             let x = read_search(req)?
-            Jobs.ask_search(SearchAsk { show: if shelf(x.kind, torrent_settings()?) is .Some(p) { p.how == "series" } else { false }, title: x.title.trim(), year: x.year })
+            let how = if shelf(x.kind, torrent_settings()?) is .Some(p) { p.how.clone() } else { "film" }
+            let w = work_of_words(how, x.values)
+            Jobs.ask_search(if list_has(WORKS, how) { SearchAsk { how, title: w.title.clone(), year: w.year, artist: w.artist.clone() } } else { SearchAsk { how, title: x.title.trim(), year: x.year } })
             done()
         },
         32 => {
@@ -356,7 +367,8 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
                 BadInput { message } => fail BadInput { message },
             }
             if m.title.len() > 300 || m.year > 2200 { fail bad("that is not a title") }
-            for i in 0..m.tmdb.len() { if !digit(m.tmdb.byte(i)) { fail bad("the TMDb id must be a number") } }
+            if !sound_id(m.tmdb) { fail bad("that is not the number of anything") }
+            if !m.cover.is_empty() && !cover_allowed(m.cover, torrent_settings()?) { fail bad("that cover is not from a known service") }
             if !correct_title(id_of(req)?, m)? { return http.Response.text(404, move "That is no longer in the library.") }
             if m.title.trim().is_empty() { Jobs.ask_look() }
             done()
@@ -383,7 +395,8 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
                 BadInput { message } => fail BadInput { message },
             }
             if m.title.trim().is_empty() { fail bad("type a title to look for") }
-            Jobs.ask_search(SearchAsk { show: m.show, title: m.title.trim(), year: m.year })
+            if !list_has("film,series,$WORKS", m.how) { fail bad("say what to look for") }
+            Jobs.ask_search(SearchAsk { how: m.how.clone(), title: m.title.trim(), year: m.year, artist: m.artist.trim() })
             done()
         },
         77 => http.Response.json(200, torrent_labels()?),
@@ -397,7 +410,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         34 => {
             let x = read_fix(req)?
-            let looked_up = shelf(x.kind, torrent_settings()?) is .Some(p) && p.how != "name"
+            let looked_up = shelf(x.kind, torrent_settings()?) is .Some(p) && (p.how == "film" || p.how == "series")
             if looked_up && x.title.trim().is_empty() { fail bad("give it a title") }
             if !save_fix(req.param(0) ?? "", x)? { fail bad("undo this torrent before correcting it") }
             if x.remember { Jobs.ask_torrent_check() }

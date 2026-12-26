@@ -8,7 +8,10 @@ const BOOKS: str = "epub,pdf,azw3,mobi,cbz,cbr,cb7,fb2,djvu"
 /// Files with the same `grp` are one picture on the page: the episodes of a series, the songs of an album, or the
 /// versions of a film.
 @derive(Eq, Show)
-pub struct ItemName { title: str, year: i64 = 0, artist: str = "", season: i64 = 0, episode: i64 = 0, tmdb: str = "", grp: str }
+pub struct ItemName { title: str, year: i64 = 0, artist: str = "", season: i64 = 0, episode: i64 = 0, tmdb: str = "", grp: str,
+    /// For music and books: the title of a song, who reads, and the series. `artist` is the author of a book, `season`
+    /// the disc and `episode` the track.
+    name: str = "", narrator: str = "", series: str = "", number: str = "" }
 
 /// video, image, sound, book or other.
 pub fn sort_of(path: str) -> str {
@@ -25,7 +28,7 @@ fn beside(dir: str) -> bool {
 }
 
 /// `CD 1` and `Disc 2`, which are parts of one album.
-fn disc(dir: str) -> bool {
+fn disc_folder(dir: str) -> bool {
     let t = lower(dir.trim())
     for x in ["cd", "disc", "disk", "part"] {
         if !t.starts_with(x) { continue }
@@ -47,9 +50,8 @@ pub fn name_item(kind: str, root: str, path: str, tags: Map<str, str>) -> ItemNa
     }
     match sort_of(path) {
         "video" => if kind == "series" { name_episode(dirs, path) } else if kind == "films" { name_film(dirs, path, loose) } else { ItemName { title: spaced(stem(path)), grp: path.clone() } },
-        "sound" => name_sound(dirs, path, tags),
-        // The same book as EPUB and PDF is one book.
-        "book" => ItemName { title: stem(path).replace("_", " "), grp: "${parent_dir(path)}/${plain_title(stem(path))}" },
+        "sound" => name_sound(kind, dirs, path, tags),
+        "book" => name_book(dirs, path, tags),
         _ => ItemName { title: file_name(path), grp: path.clone() },
     }
 }
@@ -86,23 +88,59 @@ fn name_episode(dirs: Vec<str>, path: str) -> ItemName {
     ItemName { title: g.title.clone(), year: g.year.to_i64(), tmdb: id, season: e.season.to_i64(), episode: e.first.to_i64(), grp: "${plain_title(g.title)}|${g.year}" }
 }
 
+/// Folders that only say whose things are inside, or nothing at all.
+fn above(dirs: Vec<str>) -> str { if dirs.is_empty() { "" } else { dirs[dirs.len() - 1].clone() } }
+
+/// A book by what it says itself, then by its name and the folder of its author. The same book as EPUB and PDF is one.
+fn name_book(dirs: Vec<str>, path: str, tags: Map<str, str>) -> ItemName {
+    // Calibre: Author/Title (12)/Title - Author.epub
+    let own = above(dirs)
+    let up = if dirs.len() > 1 { dirs[dirs.len() - 2].clone() } else { "" }
+    let g = guess_work(stem(path), if up.is_empty() { own.clone() } else { up.clone() })
+    let title = (tags.get_cloned("title") ?? "").trim()
+    let artist = plain_person(tags.get_cloned("artist") ?? "")
+    if title.is_empty() { title = g.title.clone() }
+    if artist.is_empty() { artist = if up.is_empty() && plain_title(guess_work(own, "").title) == plain_title(title) { "" } else { g.artist.clone() } }
+    let year = year_in(tags)
+    if year == 0 { year = if g.year > 0 { g.year } else { guess_work(own, "").year } }
+    if plain_title(title).is_empty() { return ItemName { title: stem(path), grp: path.clone() } }
+    ItemName { title, year: year.to_i64(), artist: artist.clone(), series: tags.get_cloned("series") ?? "", number: tags.get_cloned("number") ?? "", grp: "${plain_title(title)}|${plain_title(artist)}" }
+}
+
 /// Songs of an album, or the parts of an audiobook: by their folder, and by their tags when they lie loose.
-fn name_sound(dirs: Vec<str>, path: str, tags: Map<str, str>) -> ItemName {
-    let album = (tags.get_cloned("album") ?? "").trim()
-    let artist = (tags.get_cloned("album_artist") ?? tags.get_cloned("artist") ?? "").trim()
-    let date = tags.get_cloned("date") ?? tags.get_cloned("year") ?? ""
-    let year = if date.len() >= 4 { std.num.parse_i64(date[0..4].clone()) ?? 0 } else { 0 }
-    let track = (tags.get_cloned("track") ?? "").split("/").get(0) ?? ""
-    let number = std.num.parse_i64(track.trim()) ?? 0
+fn name_sound(kind: str, dirs: Vec<str>, path: str, tags: Map<str, str>) -> ItemName {
+    let album = tag_in(tags, ["album"])
+    let artist = tag_in(tags, ["album_artist", "albumartist", "artist"])
+    let track = std.num.parse_i64(((tags.get_cloned("track") ?? "").split("/").get(0) ?? "").trim()) ?? 0
+    let disc = std.num.parse_i64(((tags.get_cloned("disc") ?? "").split("/").get(0) ?? "").trim()) ?? 0
+    let n = ItemName { title: album.clone(), year: year_in(tags).to_i64(), artist: artist.clone(), season: if track_in(tags).contains("-") { disc } else { 0 }, episode: track, grp: "", name: tag_in(tags, ["title"]) }
+    if kind == "audiobooks" {
+        n.narrator = tag_in(tags, ["narrator", "composer"])
+        n.series = tag_in(tags, ["series", "mvnm"])
+        n.number = tag_in(tags, ["series-part", "mvin"])
+    }
     let all = dirs.clone()
     let folder = parent_dir(path)
-    while !all.is_empty() && disc(all[all.len() - 1]) {
+    while !all.is_empty() && disc_folder(all[all.len() - 1]) {
         let _ = all.pop() ?? ""
         folder = parent_dir(folder)
     }
     if all.is_empty() {
-        let title = if album.is_empty() { stem(path) } else { album.clone() }
-        return ItemName { title, year, artist: artist.clone(), episode: number, grp: if album.is_empty() { path.clone() } else { "${plain_title(album)}|${plain_title(artist)}" } }
+        let g = guess_work(stem(path), "")
+        if album.is_empty() {
+            n.title = g.title.clone()
+            if artist.is_empty() { n.artist = g.artist.clone() }
+            if n.year == 0 { n.year = g.year.to_i64() }
+        }
+        n.grp = if album.is_empty() { path.clone() } else { "${plain_title(album)}|${plain_title(artist)}" }
+        return n
     }
-    ItemName { title: if album.is_empty() { all[all.len() - 1].clone() } else { album }, year, artist, episode: number, grp: folder }
+    // A folder of an author with single books in it, or of one album.
+    let single = kind == "audiobooks" && extension(path) == "m4b" && !album.is_empty() && plain_title(guess_work(above(all), "").title) != plain_title(album)
+    let g = guess_work(above(all), if all.len() > 1 { all[all.len() - 2].clone() } else { "" })
+    if album.is_empty() { n.title = g.title.clone() }
+    if artist.is_empty() { n.artist = g.artist.clone() }
+    if n.year == 0 { n.year = g.year.to_i64() }
+    n.grp = if single { "${plain_title(album)}|${plain_title(artist)}" } else { folder }
+    n
 }

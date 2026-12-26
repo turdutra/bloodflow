@@ -6,7 +6,7 @@ namespace bloodflow
 /// subtitles stored as images, which cannot be translated. `ran` and what follows is the last flow someone chose for it.
 @derive(sql.Row, std.Json)
 pub struct Item { id: i64, path: str, library_id: i64, ext: str, size: i64, mtime: i64, lines: i64, width: i64, height: i64, codec: str, seconds: i64, audio: str, subs: str, pictures: str, problem: str,
-    title: str, year: i64, artist: str, season: i64, episode: i64, tmdb: str, grp: str, pic: i64,
+    title: str, year: i64, artist: str, season: i64, episode: i64, tmdb: str, grp: str, pic: i64, name: str, narrator: str, series: str, number: str, cover: str,
     ran: str, ran_status: str, ran_reason: str, ran_at: i64,
     /// Its place in the queue: 0 and empty when no library has taken it yet.
     file_id: i64, status: str, reason: str, before: i64, after: i64, finished: i64,
@@ -30,7 +30,7 @@ const ITEM_STAGE: str = "CASE WHEN f.status = 'processing' THEN 3 WHEN f.status 
 const ITEM_RANK: str = "CASE WHEN f.status = 'processing' THEN 1 WHEN f.status = 'failed' THEN 0 WHEN f.status = 'queued' THEN 2 WHEN t.hash IS NULL OR f.status = 'done' THEN 4 WHEN t.gone > 0 THEN 2 WHEN t.stage = '' THEN 3 WHEN instr(t.message, 'waiting for') > 0 THEN 2 ELSE 4 END"
 /// How something is done: 1 converted, 2 left as it was by its flow, 3 never been through one.
 const ITEM_SUB: str = "CASE WHEN f.status = 'done' AND f.size_after > 0 AND f.size_after <> f.size_before THEN 1 WHEN f.status = 'done' THEN 2 ELSE 3 END"
-const ITEM_COLS: str = "m.id, m.path, m.library_id, m.ext, m.size, m.mtime, m.lines, m.width, m.height, m.codec, m.seconds, m.audio, m.subs, m.pictures, m.problem, m.title, m.year, m.artist, m.season, m.episode, m.tmdb, m.grp, m.pic, m.ran, m.ran_status, m.ran_reason, m.ran_at, COALESCE(f.id, 0) AS file_id, COALESCE(f.status, '') AS status, COALESCE(f.reason, '') AS reason, COALESCE(f.size_before, 0) AS before, COALESCE(f.size_after, 0) AS after, COALESCE(f.finished, 0) AS finished, COALESCE(f.once, 0) AS once, COALESCE(f.used, '') AS used, COALESCE(f.kept, '') AS kept, COALESCE(t.hash, '') AS hash, COALESCE(t.message, '') AS told, COALESCE(t.labels, f.labels, '') AS labels"
+const ITEM_COLS: str = "m.id, m.path, m.library_id, m.ext, m.size, m.mtime, m.lines, m.width, m.height, m.codec, m.seconds, m.audio, m.subs, m.pictures, m.problem, m.title, m.year, m.artist, m.season, m.episode, m.tmdb, m.grp, m.pic, m.name, m.narrator, m.series, m.number, m.cover, m.ran, m.ran_status, m.ran_reason, m.ran_at, COALESCE(f.id, 0) AS file_id, COALESCE(f.status, '') AS status, COALESCE(f.reason, '') AS reason, COALESCE(f.size_before, 0) AS before, COALESCE(f.size_after, 0) AS after, COALESCE(f.finished, 0) AS finished, COALESCE(f.once, 0) AS once, COALESCE(f.used, '') AS used, COALESCE(f.kept, '') AS kept, COALESCE(t.hash, '') AS hash, COALESCE(t.message, '') AS told, COALESCE(t.labels, f.labels, '') AS labels"
 
 /// Empty and 0 mean any; `stage` of -1 is every stage. `want` is the subtitle language a person cares about, and
 /// `lacking` leaves only what lacks it. `sort` is name, new or size.
@@ -39,7 +39,7 @@ pub struct ItemFilter { library: i64 = 0, stage: i64 = -1, sub: i64 = 0, find: s
 
 /// One picture on the page: a film with its versions, a series with its episodes, an album, a photo.
 @derive(std.Json)
-pub struct Card { id: i64, title: str, year: i64, artist: str, sort: str, ext: str, pic: i64, stage: i64, sub: i64, files: u64, done: u64, lines: i64, audio: str, subs: str, pictures: str, seconds: i64, size: i64, before: i64, after: i64,
+pub struct Card { id: i64, title: str, year: i64, artist: str, sort: str, ext: str, pic: i64, stage: i64, sub: i64, files: u64, done: u64, lines: i64, audio: str, subs: str, pictures: str, seconds: i64, size: i64, before: i64, after: i64, codec: str, narrator: str, series: str, number: str,
     /// The file it speaks for: its place in the queue, why it failed, what its torrent does, and its number.
     file_id: i64, reason: str, told: str, once: i64, season: i64, episode: i64, name: str,
     lacks: bool, unread: bool }
@@ -117,11 +117,15 @@ fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool 
         ""
     } catch { StepError { message } => tail(message, 300) } }
     if sort == "sound" { audio = [] }
+    if sort == "book" && extension(path) == "epub" {
+        let b = epub_tags(path)
+        for x in [("title", b.title.clone()), ("artist", b.author.clone()), ("date", b.year.clone()), ("series", b.series.clone()), ("number", b.number.clone())] { if !x.1.trim().is_empty() { tags.insert(x.0.clone(), x.1.clone()) } }
+    }
     let n = if l.folders { ItemName { title: file_name(path), grp: path.clone() } } else { name_item(l.kind, no_slash(l.path), path, tags) }
     // Photos and clips that came together stay together.
     if n.grp == path && !l.folders { if album_of(path)? is .Some(a) { n = ItemName { title: a.name.clone(), grp: "torrent|${a.hash}", ..n.clone() } } }
-    if title_fix(l.id, n.grp)? is .Some(m) { n = ItemName { title: m.title.clone(), year: m.year.to_i64(), tmdb: m.tmdb.clone(), ..n.clone() } }
-    let _ = sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = excluded.year, artist = excluded.artist, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp".exec()?
+    if title_fix(l.id, n.grp)? is .Some(m) { n = ItemName { title: m.title.clone(), year: m.year.to_i64(), tmdb: m.tmdb.clone(), artist: if m.artist.is_empty() { n.artist.clone() } else { m.artist.clone() }, series: if m.series.is_empty() { n.series.clone() } else { m.series.clone() }, number: if m.number.is_empty() { n.number.clone() } else { m.number.clone() }, narrator: if m.narrator.is_empty() { n.narrator.clone() } else { m.narrator.clone() }, ..n.clone() } }
+    let _ = sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp, name, narrator, series, number) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}, ${n.name}, ${n.narrator}, ${n.series}, ${n.number}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = CASE WHEN excluded.year = 0 AND items.grp = excluded.grp THEN items.year ELSE excluded.year END, artist = CASE WHEN excluded.artist = '' AND items.grp = excluded.grp THEN items.artist ELSE excluded.artist END, narrator = CASE WHEN excluded.narrator = '' AND items.grp = excluded.grp THEN items.narrator ELSE excluded.narrator END, series = CASE WHEN excluded.series = '' AND items.grp = excluded.grp THEN items.series ELSE excluded.series END, number = CASE WHEN excluded.number = '' AND items.grp = excluded.grp THEN items.number ELSE excluded.number END, name = excluded.name, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp".exec()?
     true
 }
 
@@ -152,11 +156,11 @@ pub fn correct_title(id: i64, m: Match) -> bool needs { sql.Db, std.sys.Fs, std.
     let key = "item:${x.library_id}:${x.grp}"
     if m.title.trim().is_empty() {
         let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
-        let _ = sql"UPDATE items SET mtime = 0, pic = 0, tmdb = '' WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
+        let _ = sql"UPDATE items SET mtime = 0, pic = 0, tmdb = '', cover = '', year = 0, artist = '', narrator = '', series = '', number = '' WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
         return true
     }
     put_fix(key, std.json.encode(Match { title: m.title.trim(), ..m.clone() }))?
-    let _ = sql"UPDATE items SET title = ${m.title.trim()}, year = ${m.year.to_i64()}, tmdb = ${m.tmdb}, pic = 0 WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
+    let _ = sql"UPDATE items SET title = ${m.title.trim()}, year = ${m.year.to_i64()}, tmdb = ${m.tmdb}, cover = ${m.cover}, pic = 0, artist = CASE WHEN ${m.artist} = '' THEN artist ELSE ${m.artist} END, narrator = CASE WHEN ${m.narrator} = '' THEN narrator ELSE ${m.narrator} END, series = CASE WHEN ${m.series} = '' THEN series ELSE ${m.series} END, number = CASE WHEN ${m.number} = '' THEN number ELSE ${m.number} END WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
     true
 }
 
@@ -336,7 +340,7 @@ fn card_of(all: Vec<Item>, want: str) -> Card {
     }
     let x = all[lead].clone()
     let (audio, subs, pictures): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
-    let c = Card { id: all[first].id, title: x.title.clone(), year: x.year, artist: x.artist.clone(), sort: sort_of(x.path), ext: x.ext.clone(), pic: all[first].pic, stage: x.stage, sub: 3, files: all.len(), done: 0, lines: 0, audio: "", subs: "", pictures: "", seconds: 0, size: 0, before: 0, after: 0,
+    let c = Card { id: all[first].id, title: x.title.clone(), year: x.year, artist: x.artist.clone(), sort: sort_of(x.path), ext: x.ext.clone(), pic: all[first].pic, stage: x.stage, sub: 3, files: all.len(), done: 0, lines: 0, audio: "", subs: "", pictures: "", seconds: 0, size: 0, before: 0, after: 0, codec: x.codec.clone(), narrator: x.narrator.clone(), series: x.series.clone(), number: x.number.clone(),
         file_id: x.file_id, reason: x.reason.clone(), told: x.told.clone(), once: x.once, season: x.season, episode: x.episode, name: file_name(x.path), lacks: false, unread: false }
     for y in all {
         if y.stage == DONE { c.done += 1 }

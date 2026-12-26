@@ -109,7 +109,7 @@ fn only_sorts(root: str, name: str, tv: bool) -> bool needs { std.sys.Fs } {
         // Two loose films with a year each are sorted here as well; anything else beside a film belongs to it.
         if e.kind is .File && list_has(VIDEO, extension(e.name)) && (tv || guess_name(stem(e.name)).year == 0) { return false }
         if !(e.kind is .Dir) { continue }
-        if disc(e.name) || beside(e.name) || lower(e.name) == "bdmv" || lower(e.name) == "video_ts" || lower(e.name) == "specials" || (tv && find_season(e.name).is_some()) { return false }
+        if disc_folder(e.name) || beside(e.name) || lower(e.name) == "bdmv" || lower(e.name) == "video_ts" || lower(e.name) == "specials" || (tv && find_season(e.name).is_some()) { return false }
         folders += 1
     }
     folders > 0
@@ -139,6 +139,11 @@ fn told_title(s: TorrentSettings, kind: str, root: str, files: Vec<TorrentFile>)
 pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let s = torrent_settings()?
     let base = library_for(kind, s)
+    if shelf(kind, s) is .Some(x) { if list_has(WORKS, x.how) {
+        let bad_place = tidy_trouble(base)?
+        if !bad_place.is_empty() { fail StepError { message: bad_place } }
+        if libraries()?.find({ y => y.id == x.library }) is .Some(l) { return check_works(kind, l, base, s, f)? }
+    } }
     let how = if shelf(kind, s) is .Some(x) { x.how.clone() } else { "" }
     if how == "name" { fail step_error("only a library whose titles are looked up can be tidied") }
     let trouble = tidy_trouble(base)?
@@ -156,6 +161,63 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
     seen
 }
+
+/// Albums and books of a library, each with what lies in its folders. What they are is known from looking through it.
+fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+    let _ = look_through(l, f)?
+    let linked = linked_targets()?
+    let now = now_s()
+    let seen: u64 = 0
+    // Whose folder it is: with things of two albums in it, nothing else in it is touched.
+    let owner = Map.new<str, str>()
+    for x in sql"SELECT path AS a, grp AS b FROM items WHERE library_id = ${l.id}".query_as<Pair>()? {
+        let dir = parent_dir(x.a)
+        owner.insert(dir.clone(), if (owner.get_cloned(dir) ?? x.b.clone()) == x.b { x.b.clone() } else { "" })
+    }
+    for g in sql"SELECT DISTINCT grp AS a, '' AS b FROM items WHERE library_id = ${l.id}".query_as<Pair>()? {
+        if Jobs.stopping() { return seen }
+        seen += 1
+        if seen % 20 == 0 { Jobs.torrent_note("Looking through the library: $seen entries so far.") }
+        let all = items_in(l.id, [g.a.clone()])?
+        if all.is_empty() { continue }
+        let lead = all[0].clone()
+        for x in all { if lead.artist.is_empty() && !x.artist.is_empty() { lead = x.clone() } }
+        let row = TorrentRow { hash: "lib-$kind-${hex_name(g.a)}", name: "${if lead.artist.is_empty() { "" } else { "${lead.artist} - " }}${lead.title}", labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: base.clone(), origin: "lib" }
+        if !moves_of(row.hash)?.is_empty() {
+            let _ = sql"UPDATE torrents SET status = 'linked', checked = $now WHERE rowid = ${torrent_at(row.hash)?}".exec()?
+            continue
+        }
+        let files: Vec<TorrentFile> = []
+        let dirs: Vec<str> = []
+        let why = ""
+        for x in all {
+            let track = if x.episode == 0 { "" } else if x.season > 0 { "${x.season}-${two(x.episode.to_u64())}" } else { two(x.episode.to_u64()) }
+            files.push(TorrentFile { name: x.path[base.len() + 1..x.path.len()].clone(), size: x.size.to_u64(), track, song: x.name.clone() })
+            if linked.contains(x.path) { why = "this came from a torrent; undo that torrent to change it" }
+            let dir = parent_dir(x.path)
+            if dir != base && !dirs.contains(dir) && (owner.get_cloned(dir) ?? "") == g.a { dirs.push(dir) }
+        }
+        for dir in dirs { for e in (std.sys.Fs.list(dir) ?? []) {
+            let path = std.path.join(dir, e.name)
+            if e.kind is .File && !e.name.starts_with(".") && !all.any({ x => x.path == path }) { files.push(TorrentFile { name: path[base.len() + 1..path.len()].clone(), size: 1 }) }
+        } }
+        if !why.is_empty() {
+            row.status = "skipped"
+            row.message = why
+            store(row)?
+            continue
+        }
+        row.files = std.json.encode(files)
+        let m = Match { title: lead.title.clone(), year: lead.year.to_u64(), tmdb: lead.tmdb.clone(), artist: lead.artist.clone(), series: lead.series.clone(), number: lead.number.clone(), narrator: lead.narrator.clone() }
+        let unsure = if m.artist.trim().is_empty() { "it is not known who made it; open it in the library and correct its title" } else { "" }
+        judge(mut row, files, s, torrent_fix(row.hash)?, m, unsure)
+        store(row)?
+    }
+    let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
+    seen
+}
+
+@derive(sql.Row) struct Pair { a: str, b: str }
 
 fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, linked: Set<str>, s: TorrentSettings, now: i64, folder: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let seen: u64 = 0

@@ -4,6 +4,7 @@ namespace bloodflow
 
 /// Largest poster that is fetched.
 const PIC_BYTES: i64 = 12_582_912
+const BUSY_S: i64 = 900
 const PICTURES: Vec<str> = ["jpg", "jpeg", "png", "webp"]
 
 pub fn pic_path(f: Folders, id: i64, big: bool) -> str { std.path.join(f.data, "pics/$id${if big { "-big" } else { "" }}.jpg") }
@@ -27,13 +28,22 @@ pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
     std.sys.Fs.make_dir_all(std.path.join(f.data, "pics")) ?? ()
     let rest: Vec<i64> = []
     let empty_at: i64 = 0
+    let again_at = now_s() + BUSY_S
     while !Jobs.stopping() {
         if Jobs.take_pic() is .Some(x) {
             make_pic(x.0, x.1, f)
             continue
         }
-        if rest.is_empty() && now_s() - empty_at >= 10 {
-            rest = [r.id for r in (sql"SELECT m.id AS id FROM items m WHERE m.pic = 0 AND NOT EXISTS (SELECT 1 FROM items o WHERE o.library_id = m.library_id AND o.grp = m.grp AND o.id < m.id) ORDER BY m.id DESC LIMIT 50".query_as<RowId>() ?? [])]
+        if now_s() >= again_at {
+            // Services that were busy may have time now.
+            let _ = sql"UPDATE items SET pic = 0 WHERE pic = -2".exec() ?? 0
+            again_at = now_s() + BUSY_S
+        }
+        if rest.is_empty() && now_s() - empty_at >= 20 {
+            rest = try { without_picture(500)? } catch { e => {
+                std.sys.Stdio.eprintln("could not see which pictures are missing: ${std.text.show(e)}")
+                []
+            } }
             if rest.is_empty() { empty_at = now_s() }
         }
         let id = rest.pop() ?? 0
@@ -41,15 +51,28 @@ pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
     }
 }
 
-/// Makes one picture and notes it: its time, or -1 when there is nothing to show.
-pub fn make_pic(id: i64, big: bool, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// What has no picture yet, the oldest last. One file speaks for each film, series or album.
+fn without_picture(most: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    [r.id for r in sql"SELECT m.id AS id FROM (SELECT min(o.id) AS first FROM items o GROUP BY o.library_id, o.grp) g JOIN items m ON m.id = g.first WHERE m.pic = 0 ORDER BY m.id DESC LIMIT $most".query_as<RowId>()?]
+}
+
+/// Makes one picture and notes it: its time, or -1 when there is nothing to show, and -2 when that may change.
+pub fn make_pic(id: i64, big: bool, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let .Some(x) = item(id)? else { return }
         if !big && x.pic != 0 { return }
         let folder = std.path.join(f.temp, "pics")
         std.sys.Fs.remove_tree(folder) ?? ()
         defer std.sys.Fs.remove_tree(folder) ?? ()
-        let made = draw(x, big, folder)?
+        let busy = false
+        let made = try { draw(x, big, folder)? } catch {
+            // A service did not answer. It is asked again in a while.
+            StepError { .. } => {
+                busy = true
+                ""
+            },
+            _ => ?,
+        }
         if !made.is_empty() { std.sys.Fs.make_dir_all(std.path.join(f.data, "pics")) ?? () }
         let kept = !made.is_empty() && (try {
             replace_small(made, pic_path(f, id, big))?
@@ -57,7 +80,7 @@ pub fn make_pic(id: i64, big: bool, f: Folders) needs { sql.Db, std.sys.Fs, std.
         } catch { StepError { .. } => false })
         if big { return }
         // The wish may be repeated within a second, and the browser keeps what it has by this number.
-        let at = if kept { std.num.max(now_s(), x.pic + 1) } else { -1 }
+        let at = if kept { std.num.max(now_s(), x.pic + 1) } else if busy { -2 } else { -1 }
         let _ = sql"UPDATE items SET pic = $at WHERE id = $id".exec()?
     } catch { e => std.sys.Stdio.eprintln("could not make a picture: ${std.text.show(e)}") }
 }
@@ -79,7 +102,8 @@ const SQUARE: str = "scale=320:320:force_original_aspect_ratio=increase,crop=320
 const LARGE: str = "scale=1600:1600:force_original_aspect_ratio=decrease"
 
 /// The path of a finished JPEG in `folder`, or nothing.
-fn draw(x: Item, big: bool, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+fn draw(x: Item, big: bool, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { StepError, sql.Error } {
+    let s = torrent_settings()?
     let .Some(l) = libraries()?.find({ y => y.id == x.library_id }) else { return "" }
     let out = std.path.join(folder, "out.jpg")
     if l.folders {
@@ -113,11 +137,21 @@ fn draw(x: Item, big: bool, folder: str) -> str needs { sql.Db, std.sys.Fs, std.
             shrink(x.path, at, UPRIGHT, out)
         },
         "sound" | "book" => {
+            let how = if sort_of(x.path) == "book" { POSTER } else { SQUARE }
+            // One a person chose goes before the one in the file.
+            if title_fix(l.id, x.grp)? is .Some(m) && !m.cover.is_empty() {
+                let made = shrink(cover_from(m.cover, s, folder), 0.0, how, out)
+                if !made.is_empty() { return made }
+            }
             for p in cover_files(x.path, no_slash(l.path)) { if exists(p) {
-                let made = shrink(p, 0.0, if sort_of(x.path) == "book" { POSTER } else { SQUARE }, out)
+                let made = shrink(p, 0.0, how, out)
                 if !made.is_empty() { return made }
             } }
-            if sort_of(x.path) == "sound" { shrink(x.path, 0.0, SQUARE, out) } else { "" }
+            let own = if how == SQUARE { x.path.clone() } else { book_cover(x.path, folder) }
+            let made = if own.is_empty() { "" } else { shrink(own, 0.0, how, out) }
+            let known = look_up_work(l, x, !made.is_empty(), s, folder)?
+            if !made.is_empty() || known.is_empty() { return made }
+            shrink(cover_from(known, s, folder), 0.0, how, out)
         },
         _ => "",
     }
@@ -190,6 +224,54 @@ fn poster_from_tmdb(l: Library, x: Item, folder: str) -> str needs { sql.Db, std
         StepError { .. } => "",
         _ => ?,
     }
+}
+
+/// The first page of a book, or the cover it names.
+fn book_cover(path: str, folder: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let to = std.path.join(folder, "cover.jpg")
+    provide { QuietMonitor } {
+        try {
+            match extension(path) {
+                "epub" => { let _ = boxed_text("python3", "python3", ["-I", "-c", READ_EPUB, path.clone(), to.clone()], Place { folder: folder.clone(), reads: [path.clone()] }, 60)? },
+                "cbz" => { let _ = boxed_text("python3", "python3", ["-I", "-c", FIRST_PAGE, path.clone(), to.clone()], Place { folder: folder.clone(), reads: [path.clone()] }, 60)? },
+                "pdf" => { let _ = boxed_text("pdftoppm", "poppler-utils", ["-jpeg", "-r", "60", "-f", "1", "-l", "1", "-singlefile", path.clone(), std.path.join(folder, "cover")], Place { folder: folder.clone(), reads: [path.clone()] }, 60)? },
+                _ => return "",
+            }
+            if measure(to).0 > 0 { to } else { "" }
+        } catch { StepError { .. } => "" }
+    }
+}
+
+const FIRST_PAGE: str = "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1])\nn=sorted(i.filename for i in z.infolist() if i.filename.lower().endswith(('.jpg','.jpeg','.png','.webp')) and i.file_size<50000000 and '__MACOSX' not in i.filename)\nif not n: raise SystemExit('no pages')\nopen(sys.argv[2],'wb').write(z.read(n[0]))\n"
+
+/// Asks about an album or book once when its files lack something: who made it, or a cover. Answers where a cover is.
+fn look_up_work(l: Library, x: Item, has_cover: bool, s: TorrentSettings, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StepError, sql.Error } {
+    let how = how_for(l.kind)
+    if !l.online || !list_has(WORKS, how) || !x.tmdb.is_empty() { return x.cover.clone() }
+    if has_cover && !x.artist.is_empty() && (how != "audiobook" || !x.narrator.is_empty()) { return "" }
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
+    let own = Match { title: x.title.clone(), year: x.year.to_u64(), tmdb: "", artist: x.artist.clone(), series: x.series.clone(), number: x.number.clone(), narrator: x.narrator.clone() }
+    let .Some(found) = sure_for(how, own, find_works(how, x.title, x.artist, s, folder)?) else { return "" }
+    let m = fill_in(own, found)
+    let _ = sql"UPDATE items SET tmdb = ${m.tmdb}, cover = ${m.cover}, year = ${m.year.to_i64()}, artist = ${m.artist}, narrator = ${m.narrator}, series = ${m.series}, number = ${m.number} WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
+    m.cover.clone()
+}
+
+/// Fetches a cover, if it is where covers are kept.
+fn cover_from(url: str, s: TorrentSettings, folder: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if url.is_empty() || !cover_allowed(url, s) { return "" }
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    try { fetch_small(url, std.path.join(folder, "found.jpg"))? } catch { StepError { .. } => "" }
+}
+
+/// A very small cover as part of an answer: the page itself never talks to other servers.
+fn cover_data(url: str, s: TorrentSettings, folder: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let got = cover_from(url, s, folder)
+    if got.is_empty() { return "" }
+    let made = shrink(got, 0.0, "scale=110:-2", std.path.join(folder, "small.jpg"))
+    if made.is_empty() { return "" }
+    let raw = std.sys.Fs.read(made) ?? []
+    if raw.is_empty() || raw.len() > 60_000 { "" } else { "data:image/jpeg;base64,${b64_of(raw)}" }
 }
 
 /// Fetches a picture into a file.

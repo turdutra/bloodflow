@@ -2,15 +2,18 @@
 namespace bloodflow
 
 @derive(std.Json)
-pub struct TorrentFile { name: str, size: u64 }
+pub struct TorrentFile { name: str, size: u64,
+    /// The number and the title of a song, from its tags.
+    track: str = "", song: str = "" }
 
 /// A person's word about one file. `first` of 0 leaves the episode to be read from the name.
 @derive(std.Json)
 pub struct FileFix { file: str, skip: bool = false, season: u64 = 0, first: u64 = 0, last: u64 = 0 }
 
-/// What a torrent turned out to be. `tmdb` is empty when it was not looked up.
+/// What something turned out to be. `tmdb` is its number at the service that knew it, for films and series TMDb, and
+/// empty when it was not looked up. `artist` is the author of a book, and `cover` the address of a picture.
 @derive(std.Json, Eq, Show)
-pub struct Match { title: str, year: u64, tmdb: str }
+pub struct Match { title: str, year: u64, tmdb: str, artist: str = "", series: str = "", number: str = "", narrator: str = "", cover: str = "" }
 
 @derive(std.Json, Eq, Show)
 pub struct Link { from: str, to: str }

@@ -1,0 +1,148 @@
+/// Albums, audiobooks and books: read, looked up, named, tidied and shown. The services are stand-ins.
+namespace bloodflow
+
+fn guessed(name: str, above: str = "") -> str {
+    let m = guess_work(name, above)
+    "${m.artist}|${m.title}|${m.year}"
+}
+
+test "names of books and albums are read the way people write them" {
+    assert guessed("Frank Herbert - Dune (1965) [MP3 64kbps]") == "Frank Herbert|Dune|1965"
+    assert guessed("The.Example.-.1999.-.Blue.Album") == "The Example|Blue Album|1999"
+    assert guessed("Dune - Frank Herbert", "Frank Herbert") == "Frank Herbert|Dune|0"
+    assert guessed("Frank Herbert - Dune", "Frank Herbert") == "Frank Herbert|Dune|0"
+    assert guessed("Dune (1965)", "Frank Herbert") == "Frank Herbert|Dune|1965" && guessed("Dune") == "|Dune|0"
+    assert plain_person("Herbert, Frank") == "Frank Herbert" && plain_person("Frank Herbert, Kevin Anderson") == "Frank Herbert, Kevin Anderson"
+    assert same_people("Herbert, Frank", "frank herbert") && same_people("Frank Herbert & Kevin Anderson", "Kevin Anderson") && !same_people("Frank Herbert", "Brian Herbert")
+}
+
+test "only the right title by the right person counts" {
+    let all: Vec<Match> = [Match { title: "Dune: Deluxe Edition", year: 2019, tmdb: "3", artist: "Frank Herbert" }, Match { title: "Dune", year: 1965, tmdb: "1", artist: "Frank Herbert" }, Match { title: "Dune", year: 2000, tmdb: "2", artist: "Someone Else" }]
+    assert (sure_work(Match { title: "dune", year: 0, tmdb: "", artist: "Herbert, Frank" }, all.clone()) ?? all[0].clone()).tmdb == "1"
+    // Two people wrote a book of this name, and nobody said which it is.
+    assert sure_work(Match { title: "Dune", year: 0, tmdb: "" }, all.clone()).is_none()
+    assert sure_work(Match { title: "Dune", year: 0, tmdb: "", artist: "Nobody" }, all.clone()).is_none()
+    assert (sure_work(Match { title: "Dune", year: 0, tmdb: "", artist: "Frank Herbert" }, [all[0].clone()]) ?? all[1].clone()).tmdb == "3"
+    // Of many editions the oldest counts, and a year someone knows counts before that.
+    let books: Vec<Match> = [Match { title: "Frankenstein", year: 2017, tmdb: "a", artist: "Mary Shelley", cover: "x" }, Match { title: "Frankenstein; or, The Modern Prometheus", year: 1818, tmdb: "b", artist: "Mary Wollstonecraft Shelley, Mary Shelley" }, Match { title: "Frankenstein", year: 1700, tmdb: "c", artist: "Another Person" }]
+    let old = sure_book(Match { title: "Frankenstein", year: 0, tmdb: "", artist: "Mary Shelley" }, books) ?? all[0].clone()
+    assert old.tmdb == "b" && old.year == 1818 && old.cover == "x" && (sure_book(Match { title: "Frankenstein", year: 2017, tmdb: "", artist: "Mary Shelley" }, books) ?? all[0].clone()).tmdb == "a"
+    let s = TorrentSettings {}
+    assert cover_allowed("https://covers.openlibrary.org/b/id/5-M.jpg", s) && !cover_allowed("http://192.168.1.1/x.jpg", s) && !cover_allowed("https://covers.openlibrary.org/../x", s) && !cover_allowed("file:///etc/passwd", s)
+}
+
+test "albums and books get proper names" {
+    let album = Shelf { id: "m", name: "Music", labels: "x", folder: "/m", how: "music", naming: work_naming("music") }
+    let files: Vec<TorrentFile> = [TorrentFile { name: "Rip/01.flac", size: 9, track: "01", song: "First: Song" }, TorrentFile { name: "Rip/02 Second.flac", size: 9 }, TorrentFile { name: "Rip/Scans/back.jpg", size: 1 }]
+    let p = plan_named(album, "Rip", files, .Some(words_of_work("music", Match { title: "Blue Album", year: 1999, tmdb: "", artist: "The Example" })), [])
+    assert p.doubt == "" && std.text.join([l.to.clone() for l in p.links], ", ") == "The Example/Blue Album (1999)/01 First - Song.flac, The Example/Blue Album (1999)/02 Second.flac, The Example/Blue Album (1999)/Scans/back.jpg"
+    let spoken = Shelf { how: "audiobook", naming: "{author}/{series}/{number} {title} ({year})/{name}", ..album.clone() }
+    let dune = words_of_work("audiobook", Match { title: "Dune", year: 1965, tmdb: "", artist: "Frank Herbert", series: "Dune", number: "1" })
+    assert plan_named(spoken, "x", [TorrentFile { name: "x/dn.m4b", size: 9 }, TorrentFile { name: "x/cover.jpg", size: 1 }], .Some(dune.clone()), []).links[0].to == "Frank Herbert/Dune/1 Dune (1965)/Dune.m4b"
+    assert plan_named(Shelf { naming: work_naming("audiobook"), ..spoken.clone() }, "x", [TorrentFile { name: "x/part 1.mp3", size: 9 }, TorrentFile { name: "x/part 2.mp3", size: 9 }], .Some(dune.clone()), []).links[1].to == "Frank Herbert/Dune (1965)/part 2.mp3"
+    let book = Shelf { how: "book", naming: work_naming("book"), ..album.clone() }
+    // Without a year its brackets go, and what lies beside the book goes along.
+    let q = plan_named(book, "x", [TorrentFile { name: "d.epub", size: 9 }, TorrentFile { name: "metadata.opf", size: 1 }], .Some(words_of_work("book", Match { title: "Dune", year: 0, tmdb: "", artist: "Frank Herbert" })), [])
+    assert q.links[0].to == "Frank Herbert/Dune/Dune.epub" && q.links[1].to == "Frank Herbert/Dune/metadata.opf"
+    for x in [album.clone(), spoken.clone(), book.clone()] { assert check_shelves([x.clone()]) == "" }
+    assert check_shelves([Shelf { naming: "{author}/{title}", ..album.clone() }]).contains("{author} is not known")
+}
+
+/// A short song or part with these tags, and a cover inside when asked.
+fn make_song(path: str, tags: Vec<str>, cover: bool = false) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    std.sys.Fs.make_dir_all(parent_dir(path)) ?? ()
+    let a: Vec<str> = ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1"]
+    if cover { for x in ["-f", "lavfi", "-i", "color=red:size=400x400:duration=0.04:rate=25", "-map", "0:a", "-map", "1:v", "-c:v", "mjpeg", "-disposition:v", "attached_pic", "-frames:v", "1"] { a.push(x.clone()) } }
+    for t in tags { for x in ["-metadata", t.clone()] { a.push(x.clone()) } }
+    a.push(path.clone())
+    let _ = capture("ffmpeg", a, 60)?
+}
+
+const MAKE_EPUB: str = "import sys,zipfile,zlib,struct\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('mimetype','application/epub+zip')\nz.writestr('META-INF/container.xml','<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/c.opf\"/></rootfiles></container>')\nz.writestr('OEBPS/c.opf','<package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><metadata><dc:title>'+sys.argv[2]+'</dc:title><dc:creator>'+sys.argv[3]+'</dc:creator><dc:date>1965-08-01</dc:date><meta name=\"calibre:series\" content=\"Dune\"/><meta name=\"calibre:series_index\" content=\"1.0\"/><meta name=\"cover\" content=\"c\"/></metadata><manifest><item id=\"c\" href=\"img/a%20b.png\" media-type=\"image/png\"/></manifest></package>')\nk=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))\nz.writestr('OEBPS/img/a b.png',b'\\x89PNG\\r\\n\\x1a\\n'+k(b'IHDR',struct.pack('>IIBBBBB',200,300,8,2,0,0,0))+k(b'IDAT',zlib.compress((b'\\0'+b'\\x20\\x20\\xd0'*200)*300))+k(b'IEND',b''))\nz.close()\n"
+
+fn stand_ins(t: std.r#test.TempDir) -> (TorrentSettings, Folders) needs { sql.Db, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, sql.Error } {
+    let (s, f) = fake_setup(t)?
+    for _ in 0..100 { if !exists(t.join("port")?) { std.tasks.sleep(std.time.millis(100)) ?? () } }
+    let at = "http://127.0.0.1:${std.sys.Fs.read_text(t.join("port")?) ?? ""}"
+    let all = TorrentSettings { url: at.clone(), tmdb_url: "$at/3", music_url: "$at/mb", books_url: "$at/ol", spoken_url: "$at/au", movies: "", shows: "", listed: true, ..s.clone() }
+    put_setting("torrents", std.json.encode(all))?
+    (all, f)
+}
+
+test "libraries of music and books show who made what, with covers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f) = stand_ins(t)?
+        for i in 1..3 { make_song(t.join("music/rip/0$i.flac")?, ["title=Song $i", "album=Blue Album", "artist=The Example", "track=$i/2", "date=1999"], i == 1)? }
+        make_song(t.join("music/The Example - Blue Album (Live).mp3")?, [])?
+        make_song(t.join("spoken/Frank Herbert/Dune (1965)/a.mp3")?, [])?
+        make_song(t.join("spoken/Frank Herbert/Dune (1965)/b.mp3")?, [])?
+        std.sys.Fs.make_dir_all(t.join("books/x")?)?
+        let _ = capture("python3", ["-I", "-c", MAKE_EPUB, t.join("books/x/d.epub")?, "Dune", "Herbert, Frank"], 30)?
+        write_file(t.join("books/Twice.pdf")?, "x")?
+        let music = save_library(Library { name: "music", path: t.join("music")?, flow_id: 0, settle_s: 0, kind: "music", extensions: "flac,mp3" })?
+        let spoken = save_library(Library { name: "spoken", path: t.join("spoken")?, flow_id: 0, settle_s: 0, kind: "audiobooks", extensions: "mp3,m4b" })?
+        let books = save_library(Library { name: "books", path: t.join("books")?, flow_id: 0, settle_s: 0, kind: "books", extensions: "epub,pdf" })?
+        for l in libraries()? { let _ = look_through(l, f)? }
+        for l in [music, spoken, books] { for c in library_page(ItemFilter { library: l }, false)?.cards { make_pic(c.id, false, f) } }
+        let seen: Vec<str> = []
+        for l in [music, spoken, books] { for c in library_page(ItemFilter { library: l }, false)?.cards { seen.push("${c.artist}|${c.title}|${c.year}|${c.files}|${c.narrator}|${c.series}|${c.pic > 0}") } }
+        assert std.text.join(seen, "\n") == "The Example|Blue Album|1999|2|||true\nThe Example|Blue Album (Live)|2001|1|||true\nFrank Herbert|Dune|1965|2|Some Reader|Dune|true\nFrank Herbert|Dune|1965|1||Dune|true\n|Twice|0|1|||false"
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        // The album that says everything itself was asked about by nobody.
+        assert log.split("ASK /mb/").len() == 2 && log.contains("ASK /ol/search.json?title=Twice")
+        // With looking up switched off, nothing is asked.
+        let _ = save_library(Library { online: false, ..as_saved(books)? })?
+        let _ = sql"UPDATE items SET pic = 0, tmdb = '' WHERE library_id = $books".exec()?
+        for c in library_page(ItemFilter { library: books }, false)?.cards { make_pic(c.id, false, f) }
+        assert std.sys.Fs.read_text(t.join("log")?)? == log
+
+        // Tidying gives them their folders, and takes it all back.
+        let _ = check_library("lib$music", f)?
+        for x in previews("lib")? { assert x.status == "ready" && link_torrent(x.hash, torrent_settings()?)? }
+        assert exists(t.join("music/The Example/Blue Album (1999)/01 Song 1.flac")?) && exists(t.join("music/The Example/Blue Album (Live) (2001)/The Example - Blue Album (Live).mp3")?)
+        for x in previews("lib")? { assert undo_torrent(x.hash, torrent_settings()?)? }
+        assert exists(t.join("music/rip/01.flac")?) && exists(t.join("music/The Example - Blue Album (Live).mp3")?)
+    }
+}
+
+test "downloads of music and books are read, looked up, and wait when nothing is sure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f) = stand_ins(t)?
+        make_song(t.join("downloads/rip/a.flac")?, ["title=Song", "album=Blue Album", "artist=The Example", "track=1"])?
+        make_song(t.join("downloads/Frank.Herbert.-.Dune/x.mp3")?, [])?
+        make_song(t.join("downloads/mystery/x.mp3")?, [])?
+        std.sys.write_text(t.join("extra.json")?, "{\"b1\":[\"rip\",[\"rip/a.flac\"],\"music\"],\"b2\":[\"Frank.Herbert.-.Dune\",[\"Frank.Herbert.-.Dune/x.mp3\"],\"spoken\"],\"b3\":[\"mystery\",[\"mystery/x.mp3\"],\"spoken\"]}")?
+        for d in ["music", "spoken"] { std.sys.Fs.make_dir_all(t.join("lib/$d")?)? }
+        let a: Vec<Shelf> = [Shelf { id: "dm", name: "", labels: "music", how: "music", naming: work_naming("music") }]
+        let b: Vec<Shelf> = [Shelf { id: "ds", name: "", labels: "spoken", how: "audiobook", naming: work_naming("audiobook") }]
+        let _ = save_library(Library { name: "music", path: t.join("lib/music")?, flow_id: 0, kind: "music", torrents: std.json.encode(a) })?
+        let _ = save_library(Library { name: "spoken", path: t.join("lib/spoken")?, flow_id: 0, kind: "audiobooks", torrents: std.json.encode(b) })?
+        // Busy: what the files say is enough for the album, and the others wait without being given up.
+        std.sys.write_text(t.join("busy")?, "x")?
+        let _ = check_torrents(f)?
+        assert row("b1")?.status == "ready" && row("b1")?.title == "The Example - Blue Album"
+        std.sys.Fs.remove(t.join("busy")?)?
+        let _ = check_torrents(f)?
+        assert row("b1")?.plan.contains("The Example/Blue Album (1999)/01 Song.flac")
+        assert row("b2")?.status == "ready" && row("b2")?.plan.contains("Frank Herbert/Dune (1965)/Dune.mp3")
+        assert row("b3")?.status == "review" && row("b3")?.message.contains("no sure match")
+        // A person says what it is.
+        let words = Map.new<str, str>()
+        for x in [("author", "Frank Herbert"), ("title", "Dune Messiah"), ("year", "1969")] { words.insert(x.0.clone(), x.1.clone()) }
+        assert save_fix("b3", TorrentFix { kind: "ds", title: "", values: words })? && row("b3")?.status == "ready"
+        for h in ["b1", "b2", "b3"] { assert link_torrent(h, torrent_settings()?)? }
+        assert exists(t.join("lib/spoken/Frank Herbert/Dune Messiah (1969)/Dune Messiah.mp3")?)
+        // A search brings small covers along, so that the page needs no other server.
+        let said = run_search(SearchAsk { how: "audiobook", title: "Dune", year: 0 }, torrent_settings()?, f)
+        assert said.contains("Some Reader") && said.contains("data:image/jpeg;base64,")
+        assert run_search(SearchAsk { how: "book", title: "Twice", year: 0 }, torrent_settings()?, f).contains("B Two")
+    }
+}

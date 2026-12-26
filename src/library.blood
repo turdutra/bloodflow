@@ -67,10 +67,11 @@ pub fn check_parts(l: Library) -> str {
 /// The torrents that come to a library, as destinations.
 pub fn own_shelves(l: Library) -> Vec<Shelf> {
     let all: Vec<Shelf> = try { std.json.decode<Vec<Shelf>>(l.torrents)? } catch { _ => [] }
-    // Without torrents, films and series still have a way of being named, for tidying.
-    if all.is_empty() && l.id != 0 && (l.kind == "films" || l.kind == "series") {
+    // Without torrents, whatever has titles still has a way of being named, for tidying.
+    let how = how_for(l.kind)
+    if all.is_empty() && l.id != 0 && how != "name" {
         let n = naming("jellyfin", "", "")
-        all = [if l.kind == "films" { Shelf { id: "lib${l.id}", name: "", how: "film", naming: n.movie.clone() } } else { Shelf { id: "lib${l.id}", name: "", how: "series", naming: n.episode.clone() } }]
+        all = [Shelf { id: "lib${l.id}", name: "", how: how.clone(), naming: if how == "film" { n.movie.clone() } else if how == "series" { n.episode.clone() } else { work_naming(how) } }]
     }
     [Shelf { name: l.name.clone(), folder: no_slash(l.path), library: l.id, ..x.clone() } for x in all]
 }

@@ -155,8 +155,9 @@ fn image_crop(r: Run, light: bool, w: u64, h: u64) -> Option<str> needs { std.sy
     if cw < 16 || ch < 16 || (cw + 2 >= w && ch + 2 >= h) { .None } else { .Some(found) }
 }
 
-fn b64(text: str) -> str {
-    let raw = std.bytes.of_str(text)
+fn b64(text: str) -> str { b64_of(std.bytes.of_str(text)) }
+
+fn b64_of(raw: [u8]) -> str {
     let out = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(raw.len(), .Standard))
     let _ = std.enc.base64_encode_into(raw, .Standard, mut out.slice_mut(0, out.len()))
     out.to_str() ?? ""

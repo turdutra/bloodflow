@@ -4,8 +4,8 @@ namespace bloodflow
 @derive(std.Json)
 pub struct Job { file_id: i64, path: str, step: str, percent: f64, cancel: bool }
 
-/// A title to look for on TMDb.
-pub struct SearchAsk { show: bool, title: str, year: u64 }
+/// A title to look for: a film or series on TMDb, or an album, audiobook or book.
+pub struct SearchAsk { how: str, title: str, year: u64, artist: str = "" }
 
 /// A request to run a task, with what caused it.
 pub struct TaskAsk { id: i64, file: str, reason: str, body: str }

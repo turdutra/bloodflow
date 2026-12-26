@@ -50,7 +50,22 @@ class H(http.server.BaseHTTPRequestHandler):
         if p.path=='/3/movie/11': return self.send(200,dict(poster_path='/one.png',release_date='2020-05-01'))
         if p.path=='/3/tv/61': return self.send(200,dict(poster_path='/../../etc/passwd',first_air_date='2015-02-02'))
         self.send(404,{})
+    def works(self,p,q):
+        ab=lambda *a: [dict(id=i,score=100,title=t,**{'first-release-date':d,'artist-credit':[dict(name=n,joinphrase='')]}) for i,t,n,d in a]
+        if p=='/mb/release-group':
+            if os.path.exists(out+'/busy'): return self.send(503,'busy')
+            return self.send(200,{'release-groups':ab(('mb-1','Blue Album','The Example','1999-04-01'),('mb-2','Blue Album (Live)','The Example','2001')) if 'Blue Album' in q['query'] else []})
+        if p=='/ol/search.json':
+            B=[dict(key='/works/OL1W',title='Dune',author_name=['Frank Herbert'],first_publish_year=1965,cover_i=5),dict(key='/works/OL2W',title='Dune Messiah',author_name=['Frank Herbert'],first_publish_year=1969),dict(key='/works/OL3W',title='Twice',author_name=['A One'],first_publish_year=1990),dict(key='/works/OL4W',title='Twice',author_name=['B Two'],first_publish_year=1991)]
+            return self.send(200,dict(docs=[x for x in B if q['title'].lower() in x['title'].lower()]))
+        if p=='/au/catalog/products':
+            return self.send(200,dict(products=[dict(asin='B00DUNE',title='Dune',authors=[dict(name='Frank Herbert')],narrators=[dict(name='Some Reader')],series=[dict(title='The Long List',sequence='12'),dict(title='Dune',sequence='1')],product_images={'500':'http://127.0.0.1:%d/au/cover.png'%s.server_port})] if q['title'].lower()=='dune' else []))
     def do_GET(self):
+        p=u.urlparse(self.path)
+        if p.path[:4] in('/mb/','/ol/','/au/') and 'cover' not in p.path:
+            open(out+'/log','a').write('ASK '+self.path+'\n')
+            return self.works(p.path,dict(u.parse_qsl(p.query)))
+        if '/cover' in p.path: self.path='/3/images/w342/one.png'
         # The pictures' own server knows no key.
         if self.path=='/3/images/w342/one.png':
             open(out+'/log','a').write('GET picture '+str(self.headers.get('authorization'))+'\n')
