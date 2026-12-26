@@ -53,8 +53,8 @@ test "every address is closed to strangers and to roles below its own" {
 }
 
 test "a role table with no gaps" {
-    // What a viewer may reach never changes anything, apart from their own login.
-    for r in route_list() { if role_for(r.2) == VIEWER && r.0 is .Post { assert r.2 == 41 || r.2 == 48 } }
+    // What a viewer may reach never changes anything, apart from their own login. 86 only asks for small pictures.
+    for r in route_list() { if role_for(r.2) == VIEWER && r.0 is .Post { assert r.2 == 41 || r.2 == 48 || r.2 == 86 } }
     assert role_for(9999) == ADMIN
 }
 

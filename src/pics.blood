@@ -1,0 +1,212 @@
+/// Small pictures of what is in the libraries: posters, covers, frames and photos. Each is made once, on its own
+/// loop so that the page never waits for one, and kept beside the database.
+namespace bloodflow
+
+/// Largest poster that is fetched.
+const PIC_BYTES: i64 = 12_582_912
+const PICTURES: Vec<str> = ["jpg", "jpeg", "png", "webp"]
+
+pub fn pic_path(f: Folders, id: i64, big: bool) -> str { std.path.join(f.data, "pics/$id${if big { "-big" } else { "" }}.jpg") }
+
+@derive(sql.Row, std.Json) pub struct PicState { id: i64, pic: i64 }
+
+/// What the page asks for: which pictures are there, and to make the others next.
+@derive(std.Json) pub struct PicWish { ids: Vec<i64>, big: bool = false }
+
+pub fn pic_states(w: PicWish, f: Folders) -> Vec<PicState> needs { sql.Db, std.sys.Fs, Jobs } fails { sql.Error } {
+    if w.ids.is_empty() || w.ids.len() > 500 { return [] }
+    let out = sql"SELECT id, pic FROM items WHERE id IN ${sql.list(w.ids)}".query_as<PicState>()?
+    if w.big { for x in mut out { if !exists(pic_path(f, x.id, true)) { x.pic = 0 } else if x.pic <= 0 { x.pic = 1 } } }
+    let missing = [x.id for x in out if x.pic == 0]
+    if !missing.is_empty() { Jobs.want_pics(missing, w.big) }
+    out
+}
+
+/// Makes the wished ones first, and then the others one after another.
+pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    std.sys.Fs.make_dir_all(std.path.join(f.data, "pics")) ?? ()
+    let rest: Vec<i64> = []
+    let empty_at: i64 = 0
+    while !Jobs.stopping() {
+        if Jobs.take_pic() is .Some(x) {
+            make_pic(x.0, x.1, f)
+            continue
+        }
+        if rest.is_empty() && now_s() - empty_at >= 10 {
+            rest = [r.id for r in (sql"SELECT m.id AS id FROM items m WHERE m.pic = 0 AND NOT EXISTS (SELECT 1 FROM items o WHERE o.library_id = m.library_id AND o.grp = m.grp AND o.id < m.id) ORDER BY m.id DESC LIMIT 50".query_as<RowId>() ?? [])]
+            if rest.is_empty() { empty_at = now_s() }
+        }
+        let id = rest.pop() ?? 0
+        if id != 0 { make_pic(id, false, f) } else { pause_s(1) }
+    }
+}
+
+/// Makes one picture and notes it: its time, or -1 when there is nothing to show.
+pub fn make_pic(id: i64, big: bool, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let .Some(x) = item(id)? else { return }
+        if !big && x.pic != 0 { return }
+        let folder = std.path.join(f.temp, "pics")
+        std.sys.Fs.remove_tree(folder) ?? ()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let made = draw(x, big, folder)?
+        if !made.is_empty() { std.sys.Fs.make_dir_all(std.path.join(f.data, "pics")) ?? () }
+        let kept = !made.is_empty() && (try {
+            replace_small(made, pic_path(f, id, big))?
+            true
+        } catch { StepError { .. } => false })
+        if big { return }
+        // The wish may be repeated within a second, and the browser keeps what it has by this number.
+        let at = if kept { std.num.max(now_s(), x.pic + 1) } else { -1 }
+        let _ = sql"UPDATE items SET pic = $at WHERE id = $id".exec()?
+    } catch { e => std.sys.Stdio.eprintln("could not make a picture: ${std.text.show(e)}") }
+}
+
+fn replace_small(from: str, to: str) needs { std.sys.Fs } fails { StepError } {
+    let part = "$to.part"
+    try {
+        std.sys.Fs.remove(part) ?? ()
+        let _ = std.sys.Fs.copy_file_with(from, part, std.sys.CopyOptions {})?
+        std.sys.Fs.rename(part, to)?
+    } catch { e => fail io_step(e, "could not keep a picture") }
+}
+
+const POSTER: str = "scale=342:-2"
+/// Cut to the shape of a poster, for films without one.
+const UPRIGHT: str = "scale=342:514:force_original_aspect_ratio=increase,crop=342:514"
+const WIDE: str = "scale=416:234:force_original_aspect_ratio=increase,crop=416:234"
+const SQUARE: str = "scale=320:320:force_original_aspect_ratio=increase,crop=320:320"
+const LARGE: str = "scale=1600:1600:force_original_aspect_ratio=decrease"
+
+/// The path of a finished JPEG in `folder`, or nothing.
+fn draw(x: Item, big: bool, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let .Some(l) = libraries()?.find({ y => y.id == x.library_id }) else { return "" }
+    let out = std.path.join(folder, "out.jpg")
+    if l.folders {
+        let inside_it = [e.name.clone() for e in (std.sys.Fs.list(x.path) ?? []) if e.kind is .File && list_has("jpg,jpeg,png,webp", extension(e.name))]
+        inside_it.sort()
+        return if inside_it.is_empty() { "" } else { shrink(std.path.join(x.path, inside_it[0]), 0.0, SQUARE, out) }
+    }
+    match sort_of(x.path) {
+        "image" => {
+            // The first look into a photo tells how large it is.
+            if x.width == 0 { if (try { probe(x.path)?.picture() } catch { StepError { .. } => .None }) is .Some(p) {
+                let (w, h) = p.shown()
+                let _ = sql"UPDATE items SET width = ${w.to_i64()}, height = ${h.to_i64()} WHERE id = ${x.id}".exec()?
+            } }
+            shrink(x.path, 0.0, if big { LARGE } else { SQUARE }, out)
+        },
+        "video" => {
+            // Titles and dark openings are over by then.
+            let at = x.seconds.to_f64() * 0.2
+            if l.kind != "films" && l.kind != "series" { return shrink(x.path, at, if big { LARGE } else { WIDE }, out) }
+            if big { return "" }
+            for p in poster_files(l, x) { if exists(p) {
+                let made = shrink(p, 0.0, POSTER, out)
+                if !made.is_empty() { return made }
+            } }
+            let got = poster_from_tmdb(l, x, folder)?
+            if !got.is_empty() {
+                let made = shrink(got, 0.0, POSTER, out)
+                if !made.is_empty() { return made }
+            }
+            shrink(x.path, at, UPRIGHT, out)
+        },
+        "sound" | "book" => {
+            for p in cover_files(x.path, no_slash(l.path)) { if exists(p) {
+                let made = shrink(p, 0.0, if sort_of(x.path) == "book" { POSTER } else { SQUARE }, out)
+                if !made.is_empty() { return made }
+            } }
+            if sort_of(x.path) == "sound" { shrink(x.path, 0.0, SQUARE, out) } else { "" }
+        },
+        _ => "",
+    }
+}
+
+/// Pictures the arr programs, Kodi and Jellyfin keep beside a film, or in the folder of a series.
+fn poster_files(l: Library, x: Item) -> Vec<str> {
+    let root = no_slash(l.path)
+    let dir = parent_dir(x.path)
+    let out: Vec<str> = []
+    if l.kind == "series" {
+        while dir != root && (lower(file_name(dir)) == "specials" || (find_season(file_name(dir)) is .Some(s) && s.1 == 0)) { dir = parent_dir(dir) }
+    } else {
+        for e in PICTURES { out.push(std.path.join(dir, "${stem(x.path)}-poster.$e")) }
+        if beside(file_name(dir)) { dir = parent_dir(dir) }
+    }
+    // A picture in the library's own folder is not that of one film.
+    if dir == root || !inside(dir, root) { return out }
+    for n in ["poster", "folder", "cover", "movie"] { for e in PICTURES { out.push(std.path.join(dir, "$n.$e")) } }
+    out
+}
+
+fn cover_files(path: str, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in PICTURES { out.push(std.path.join(parent_dir(path), "${stem(path)}.$e")) }
+    for dir in [parent_dir(path), parent_dir(parent_dir(path))] {
+        if dir == root || !inside(dir, root) { break }
+        for n in ["cover", "folder", "front", "album"] { for e in PICTURES { out.push(std.path.join(dir, "$n.$e")) } }
+    }
+    out
+}
+
+/// One frame, made small. Other people's files are only opened in the box.
+fn shrink(from: str, at: f64, how: str, out: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    provide { QuietMonitor } {
+        let a: Vec<str> = if at > 0.0 { ["-ss", seconds_text(at)] } else { [] }
+        for y in ["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i", from.clone(), "-map", "0:v:0", "-frames:v", "1", "-vf", "$how,format=yuvj420p", "-map_metadata", "-1", "-q:v", "4", out.clone()] { a.push(y.clone()) }
+        try {
+            let _ = ffmpeg(a, 0.0, Place { folder: parent_dir(out), reads: [from.clone()] })?
+            if measure(out).0 > 0 { out.clone() } else { "" }
+        } catch { StepError { .. } => "" }
+    }
+}
+
+@derive(std.Json) struct TmdbDetails { poster_path: Option<str> = .None, release_date: str = "", first_air_date: str = "" }
+
+/// Fetches a poster from TMDb, if there is a key for it. Only a sure match counts.
+fn poster_from_tmdb(l: Library, x: Item, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let s = torrent_settings()?
+    if s.tmdb_token.is_empty() || plain_title(x.title).is_empty() { return "" }
+    let tv = l.kind == "series"
+    try {
+        std.sys.Fs.make_dir_all(folder) ?? ()
+        let id = x.tmdb.clone()
+        if id.is_empty() {
+            let (m, _) = identify(Guess { title: x.title.clone(), year: x.year.to_u64(), season: 0, episode: 0 }, tv, s, folder)?
+            id = m.tmdb.clone()
+            if id.is_empty() { return "" }
+        }
+        let a = send_from(WebCall { method: "GET", url: "${no_slash(s.tmdb_url)}/${if tv { "tv" } else { "movie" }}/${url_part(id)}", headers: ["Accept: application/json", "Authorization: Bearer ${s.tmdb_token}"], body: "" }, folder, false)?
+        if a.status != 200 { return "" }
+        let d = try { std.json.decode<TmdbDetails>(a.body)? } catch { _ => return "" }
+        let year = year_of(if tv { d.first_air_date } else { d.release_date }).to_i64()
+        let _ = sql"UPDATE items SET tmdb = $id, year = CASE WHEN year = 0 THEN $year ELSE year END WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
+        let path = d.poster_path ?? ""
+        if !path.starts_with("/") || path.contains("..") || path.contains(" ") || path.contains("\n") { return "" }
+        let base = if no_slash(s.tmdb_url) == "https://api.themoviedb.org/3" { "https://image.tmdb.org/t/p" } else { "${no_slash(s.tmdb_url)}/images" }
+        fetch_small("$base/w342$path", std.path.join(folder, "poster.jpg"))?
+    } catch {
+        StepError { .. } => "",
+        _ => ?,
+    }
+}
+
+/// Fetches a picture into a file.
+fn fetch_small(url: str, to: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let _ = capture("curl", ["-q", "-sS", "-f", "-L", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-redirs", "3", "--max-filesize", "$PIC_BYTES", "--max-time", "60", "-o", to.clone(), "--", url.clone()], 70)?
+    if measure(to).0 > 0 && measure(to).0 <= PIC_BYTES { to.clone() } else { "" }
+}
+
+/// Removes pictures of what is gone, and large ones nobody has looked at for a week.
+pub fn drop_pics(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let dir = std.path.join(f.data, "pics")
+    for e in (std.sys.Fs.list(dir) ?? []) {
+        let name = stem(e.name)
+        let big = name.ends_with("-big")
+        let id = std.num.parse_i64(if big { name[0..name.len() - 4].clone() } else { name }) ?? 0
+        let at = std.path.join(dir, e.name)
+        let old = big && now_s() - measure(at).1 > 7 * DAY_S
+        if old || id == 0 || sql"SELECT 1 FROM items WHERE id = $id".scalar_opt<i64>()?.is_none() { std.sys.Fs.remove(at) ?? () }
+    }
+}

@@ -1,30 +1,6 @@
 /// What will happen to a torrent next, in words: which library takes its files, with which flow and values.
 namespace bloodflow
 
-/// Destinations that deliver to a library take their folder from it, so that the two always agree.
-pub fn with_libraries(s: TorrentSettings) -> TorrentSettings needs { sql.Db } fails { sql.Error } {
-    if !s.shelves.any({ x => x.library != 0 }) { return s.clone() }
-    let libs = libraries()?
-    let out: Vec<Shelf> = []
-    for x in s.shelves {
-        if x.library != 0 && libs.find({ l => l.id == x.library }) is .Some(l) { out.push(Shelf { folder: no_slash(l.path), ..x.clone() }) }
-        // The library is gone: the folder it had last is kept.
-        else { out.push(Shelf { library: 0, ..x.clone() }) }
-    }
-    TorrentSettings { shelves: out, ..s.clone() }
-}
-
-/// Before a library is removed: destinations that delivered to it keep its folder.
-pub fn let_go_of_library(id: i64) needs { sql.Db } fails { sql.Error } {
-    if get_setting("torrents")?.is_empty() { return }
-    let s = torrent_settings()?
-    if !s.shelves.any({ x => x.library == id }) { return }
-    s.shelves = [Shelf { library: if x.library == id { 0 } else { x.library }, ..x.clone() } for x in s.shelves]
-    put_setting("torrents", std.json.encode(s))?
-}
-
-fn takes(l: Library, path: str) -> bool { l.enabled && inside(path, no_slash(l.path)) && (l.extensions.is_empty() || list_has(l.extensions, extension(path))) }
-
 /// Empty when its message says it all, or when nothing more will happen.
 pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<FlowRow>) -> str {
     if t.origin != "qb" || t.gone > 0 || !list_has("ready,linked", t.status) { return "" }
@@ -35,17 +11,19 @@ pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<F
     if root.is_empty() || p.links.is_empty() { return "" }
     let paths = [std.path.join(root, l.to) for l in p.links]
     let film = paths.find({ x => list_has(VIDEO, extension(x)) })
-    let path = if film is .Some(x) { x.clone() } else if paths.find({ x => libs.any({ l => takes(l, x) }) }) is .Some(x) { x.clone() } else { return "" }
+    let path = if film is .Some(x) { x.clone() } else if paths.find({ x => libs.any({ l => covers(l, x) }) }) is .Some(x) { x.clone() } else { return "" }
     let near = [l.clone() for l in libs if inside(path, no_slash(l.path))]
-    let .Some(l) = near.find({ x => takes(x, path) }) else {
+    let .Some(l) = near.find({ x => x.enabled && covers(x, path) }) else {
         if near.is_empty() { return "It is not converted, because no library watches $root." }
         return if near.find({ x => x.enabled }) is .Some(x) { "It is not converted, because the library ${x.name} does not take .${extension(path)} files." } else { "It is not converted, because the library ${near[0].name} is off." }
     }
-    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, s.rules)
-    if !v.met && v.text.starts_with("keeps seeding") { return "It keeps seeding, so ${l.name} does not convert it. The rules under After linking, in the torrent settings, decide this." }
-    let .Some(flow) = all.find({ x => x.id == l.flow_id }) else { return "It is not converted, because the library ${l.name} has no flow." }
-    let (told, _) = given_for(l.given, t.labels)
-    let rule = given_rule(l.given, t.labels)
+    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
+    let part = part_for(l, path) ?? Part {}
+    if part.flow == 0 { return "${l.name} keeps it as it is." }
+    if !v.met && v.text.starts_with("keeps seeding") { return "It keeps seeding, so ${l.name} does not convert it. The seeding limits of that library decide this." }
+    let .Some(flow) = all.find({ x => x.id == part.flow }) else { return "It is not converted, because the flow of ${l.name} is gone." }
+    let (told, _) = given_for(part.given, t.labels)
+    let rule = given_rule(part.given, t.labels)
     let values = if told.is_empty() { "" } else { " with ${std.text.join(["${x.0} ${x.1}" for x in told], ", ")}" }
     let first = if t.status == "ready" { if v.met { "Once linked, " } else { "Once linked and seeded, " } } else if v.met { "" } else { "After seeding, " }
     "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if s.remove { " Then the torrent is removed." } else { "" }}"

@@ -1,0 +1,528 @@
+/// What is in the libraries: films, episodes, videos, photos, songs and books, with what a person wants to know about
+/// each, and where each one stands on its way. With it they find what lacks something and send just that through a flow.
+namespace bloodflow
+
+/// `audio`, `subs` and `pictures` are language codes such as `en,pt`; `und` is one nobody named. `pictures` are
+/// subtitles stored as images, which cannot be translated. `ran` and what follows is the last flow someone chose for it.
+@derive(sql.Row, std.Json)
+pub struct Item { id: i64, path: str, library_id: i64, ext: str, size: i64, mtime: i64, lines: i64, width: i64, height: i64, codec: str, seconds: i64, audio: str, subs: str, pictures: str, problem: str,
+    title: str, year: i64, artist: str, season: i64, episode: i64, tmdb: str, grp: str, pic: i64,
+    ran: str, ran_status: str, ran_reason: str, ran_at: i64,
+    /// Its place in the queue: 0 and empty when no library has taken it yet.
+    file_id: i64, status: str, reason: str, before: i64, after: i64, finished: i64,
+    /// The flow someone asked for, while it waits or runs.
+    once: i64, used: str, kept: str,
+    /// Its torrent, and what that one is doing.
+    hash: str, told: str, labels: str,
+    stage: i64, sub: i64 }
+
+/// The stages of a file. Failed ones need a person, like torrents whose title is not clear.
+const NEEDS: i64 = 0
+const SEEDS: i64 = 1
+const WAITS: i64 = 2
+const RUNS: i64 = 3
+const DONE: i64 = 4
+
+const ITEM_FROM: str = "items m LEFT JOIN files f ON f.path = m.path LEFT JOIN torrent_links k ON k.id = (SELECT min(z.id) FROM torrent_links z WHERE z.target = m.path) LEFT JOIN torrents t ON t.hash = k.hash AND t.status = 'linked'"
+/// Where a file stands, by the numbers above.
+const ITEM_STAGE: str = "CASE WHEN f.status = 'processing' THEN 3 WHEN f.status = 'failed' THEN 0 WHEN f.status = 'queued' THEN 2 WHEN t.hash IS NULL OR f.status = 'done' THEN 4 WHEN t.gone > 0 THEN 2 WHEN t.stage = '' THEN 1 WHEN instr(t.message, 'waiting for') > 0 THEN 2 ELSE 4 END"
+/// Which one of its files a poster speaks for: a failure first, then what runs, waits and seeds.
+const ITEM_RANK: str = "CASE WHEN f.status = 'processing' THEN 1 WHEN f.status = 'failed' THEN 0 WHEN f.status = 'queued' THEN 2 WHEN t.hash IS NULL OR f.status = 'done' THEN 4 WHEN t.gone > 0 THEN 2 WHEN t.stage = '' THEN 3 WHEN instr(t.message, 'waiting for') > 0 THEN 2 ELSE 4 END"
+/// How something is done: 1 converted, 2 left as it was by its flow, 3 never been through one.
+const ITEM_SUB: str = "CASE WHEN f.status = 'done' AND f.size_after > 0 AND f.size_after <> f.size_before THEN 1 WHEN f.status = 'done' THEN 2 ELSE 3 END"
+const ITEM_COLS: str = "m.id, m.path, m.library_id, m.ext, m.size, m.mtime, m.lines, m.width, m.height, m.codec, m.seconds, m.audio, m.subs, m.pictures, m.problem, m.title, m.year, m.artist, m.season, m.episode, m.tmdb, m.grp, m.pic, m.ran, m.ran_status, m.ran_reason, m.ran_at, COALESCE(f.id, 0) AS file_id, COALESCE(f.status, '') AS status, COALESCE(f.reason, '') AS reason, COALESCE(f.size_before, 0) AS before, COALESCE(f.size_after, 0) AS after, COALESCE(f.finished, 0) AS finished, COALESCE(f.once, 0) AS once, COALESCE(f.used, '') AS used, COALESCE(f.kept, '') AS kept, COALESCE(t.hash, '') AS hash, COALESCE(t.message, '') AS told, COALESCE(t.labels, f.labels, '') AS labels"
+
+/// Empty and 0 mean any; `stage` of -1 is every stage. `want` is the subtitle language a person cares about, and
+/// `lacking` leaves only what lacks it. `sort` is name, new or size.
+@derive(std.Json)
+pub struct ItemFilter { library: i64 = 0, stage: i64 = -1, sub: i64 = 0, find: str = "", want: str = "", lacking: bool = false, audio: str = "", lines: i64 = 0, sort: str = "name", from: i64 = 0 }
+
+/// One picture on the page: a film with its versions, a series with its episodes, an album, a photo.
+@derive(std.Json)
+pub struct Card { id: i64, title: str, year: i64, artist: str, sort: str, ext: str, pic: i64, stage: i64, sub: i64, files: u64, done: u64, lines: i64, audio: str, subs: str, pictures: str, seconds: i64, size: i64, before: i64, after: i64,
+    /// The file it speaks for: its place in the queue, why it failed, what its torrent does, and its number.
+    file_id: i64, reason: str, told: str, once: i64, season: i64, episode: i64, name: str,
+    lacks: bool, unread: bool }
+
+@derive(std.Json)
+pub struct LibraryPage { cards: Vec<Card>, found: u64, total: u64, stages: Vec<u64>, subs: Vec<u64>, lacking: u64, audio: Vec<str>, lines: Vec<i64>, looking: bool, asked: i64,
+    /// Files that wait for this library to be started, and the kinds of files that are in none of its lists.
+    ready: i64, outside: str,
+    /// Torrents for this library that are not in it yet.
+    torrents: Vec<TorrentRow> }
+
+/// Pictures one part of the page shows. More come as someone scrolls.
+const PAGE_CARDS: i64 = 120
+const LOOK_EVERY_S: i64 = 600
+
+// ---- looking into a file ----
+
+/// The two letters of a language, whatever the file calls it.
+fn short_code(tag: str) -> str {
+    let two = two_letters(language_codes(tag))
+    if two != "und" { return two }
+    let own = lower(tag.trim())
+    if (own.len() == 2 || own.len() == 3) && plain(own) && own != "unk" { own } else { "und" }
+}
+
+fn two_letters(codes: str) -> str {
+    for c in codes.split(",") { if c.len() == 2 { return c.clone() } }
+    "und"
+}
+
+fn add_code(mut all: Vec<str>, code: str) { if !all.contains(code) { all.push(code.clone()) } }
+
+/// The usual name of a size: a wide 1920x800 film counts as 1080.
+pub fn lines_of(w: i64, h: i64) -> i64 {
+    let side = std.num.max(std.num.min(w, h), std.num.max(w, h) * 9 / 16)
+    if side >= 1800 { 2160 } else if side >= 1260 { 1440 } else if side >= 900 { 1080 } else if side >= 650 { 720 } else if side > 0 { 576 } else { 0 }
+}
+
+@derive(sql.Row) struct Looked { size: i64, mtime: i64, sides: str }
+
+/// Notes what one file holds, unless nothing changed since. `sides` are the subtitle files beside it. Photos are
+/// not opened here: with tens of thousands of them, that waits until their small picture is made.
+fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let (size, mtime) = if l.folders { folder_state(path) } else { measure(path) }
+    if size == 0 { return false }
+    let beside = std.text.join(sides, "/")
+    if !again && sql"SELECT size, mtime, sides FROM items WHERE path = $path".query_opt<Looked>()? is .Some(x) { if x.size == size && x.mtime == mtime && x.sides == beside { return false } }
+    let audio: Vec<str> = []
+    let subs: Vec<str> = []
+    let pictures: Vec<str> = []
+    let tags = Map.new<str, str>()
+    for x in side_subtitles(path, sides) { add_code(mut subs, two_letters(x.codes)) }
+    let (w, h, seconds, codec): (i64, i64, i64, str) = (0, 0, 0, "")
+    let sort = sort_of(path)
+    let problem = if l.folders || (sort != "video" && sort != "sound") { "" } else { try {
+        let p = probe(path)?
+        seconds = p.seconds().to_i64()
+        if p.picture() is .Some(v) {
+            let (a, b) = v.shown()
+            w = a.to_i64()
+            h = b.to_i64()
+            codec = v.codec_name.clone()
+        }
+        for s in p.streams {
+            let code = short_code(s.tag("language"))
+            if s.codec_type == "audio" {
+                add_code(mut audio, code)
+                if codec.is_empty() { codec = s.codec_name.clone() }
+                // OGG and Opus keep an album's name with the sound.
+                if s.tags is .Some(t) { t.for_each({ k, v => tags.insert(lower(k), v.clone()) }) }
+            }
+            if s.codec_type == "subtitle" && !forced_track(s) { if image_subtitle(s.codec_name) { add_code(mut pictures, code) } else { add_code(mut subs, code) } }
+        }
+        if p.format.tags is .Some(t) { t.for_each({ k, v => tags.insert(lower(k), v.clone()) }) }
+        ""
+    } catch { StepError { message } => tail(message, 300) } }
+    if sort == "sound" { audio = [] }
+    let n = if l.folders { ItemName { title: file_name(path), grp: path.clone() } } else { name_item(l.kind, no_slash(l.path), path, tags) }
+    // Photos and clips that came together stay together.
+    if n.grp == path && !l.folders { if album_of(path)? is .Some(a) { n = ItemName { title: a.name.clone(), grp: "torrent|${a.hash}", ..n.clone() } } }
+    if title_fix(l.id, n.grp)? is .Some(m) { n = ItemName { title: m.title.clone(), year: m.year.to_i64(), tmdb: m.tmdb.clone(), ..n.clone() } }
+    let _ = sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = excluded.year, artist = excluded.artist, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp".exec()?
+    true
+}
+
+@derive(sql.Row) struct Album { hash: str, name: str }
+
+/// The torrent a file was linked from, if it brought more than this one.
+fn album_of(path: str) -> Option<Album> needs { sql.Db } fails { sql.Error } {
+    let .Some(a) = sql"SELECT k.hash AS hash, t.name AS name FROM torrent_links k JOIN torrents t ON t.hash = k.hash WHERE k.target = $path LIMIT 1".query_opt<Album>()? else { return .None }
+    if sql"SELECT count(*) FROM torrent_links WHERE hash = ${a.hash}".scalar<i64>()? > 1 { .Some(a) } else { .None }
+}
+
+/// A folder that is one item counts as large as it is, or as 1 when it is empty of files.
+fn folder_state(path: str) -> (i64, i64) needs { std.sys.Fs } {
+    let (size, mtime) = measure(path)
+    (std.num.max(size, 1), mtime)
+}
+
+/// A title someone corrected.
+fn title_fix(library: i64, grp: str) -> Option<Match> needs { sql.Db } fails { sql.Error } {
+    let text = get_fix("item:$library:$grp")?
+    if text.is_empty() { return .None }
+    try { .Some(std.json.decode<Match>(text)?) } catch { _ => .None }
+}
+
+/// Gives an item and everything grouped with it another title. An empty title takes the correction back.
+pub fn correct_title(id: i64, m: Match) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let .Some(x) = item(id)? else { return false }
+    let key = "item:${x.library_id}:${x.grp}"
+    if m.title.trim().is_empty() {
+        let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
+        let _ = sql"UPDATE items SET mtime = 0, pic = 0, tmdb = '' WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
+        return true
+    }
+    put_fix(key, std.json.encode(Match { title: m.title.trim(), ..m.clone() }))?
+    let _ = sql"UPDATE items SET title = ${m.title.trim()}, year = ${m.year.to_i64()}, tmdb = ${m.tmdb}, pic = 0 WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
+    true
+}
+
+/// Goes through a library and looks into what is new or changed. Returns how many that were.
+pub fn look_through(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    let fresh = false
+    look_into(l, f, mut fresh)?
+}
+
+/// The same. `fresh` tells whether some files were passed over because they may still be copied.
+fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    if !in_reach(l.path) { return 0 }
+    let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
+    let parts = parts_of(l)
+    let n: u64 = 0
+    let outside = Map.new<str, u64>()
+    let dirs: Vec<str> = [no_slash(l.path)]
+    while !dirs.is_empty() && !Jobs.stopping() {
+        let dir = dirs.pop() ?? ""
+        if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(dir, x) }) { continue }
+        let here = if l.folders { folders_in(dir) } else { files_and_folders(dir, mut dirs) }
+        let texts = [file_name(x) for x in here if list_has(SIDE_TEXTS, extension(x))]
+        for path in here {
+            if Jobs.stopping() { break }
+            if skip is .Some(m) { if regex.is_match(m, path) { continue } }
+            if !l.folders && !shown(l.kind, parts, path) {
+                if worth_a_word(l.kind, path) { outside.insert(extension(path), (outside.get_cloned(extension(path)) ?? 0) + 1) }
+                continue
+            }
+            // Still being copied.
+            if now_s() - measure(path).1 < l.settle_s {
+                fresh = true
+                continue
+            }
+            if look_at(l, path, sides_of(path, texts))? { n += 1 }
+        }
+    }
+    if Jobs.stopping() { return n }
+    forget_items(l)?
+    let left = outside.keys()
+    left.sort()
+    put_setting("outside:${l.id}", std.text.join(["$x ${outside.get_cloned(x) ?? 0}" for x in left], ","))?
+    n
+}
+
+/// Whether a file is something to show. A list without extensions takes every file, but the texts and posters beside
+/// a film are not things of their own.
+fn shown(kind: str, parts: Vec<Part>, path: str) -> bool {
+    let .Some(p) = part_in(parts, path) else { return false }
+    if !p.extensions.trim().is_empty() || kind == "other" { return true }
+    let sort = sort_of(path)
+    sort != "other" && !(sort == "image" && list_has("films,series,music,audiobooks,books", kind))
+}
+
+/// Whether a person may have expected a file in one of the lists. Posters beside films are not worth a word.
+fn worth_a_word(kind: str, path: str) -> bool {
+    let sort = sort_of(path)
+    if sort == "other" { return false }
+    if sort == "image" { return list_has("photos,videos,other", kind) }
+    true
+}
+
+@derive(sql.Row) struct ItemPath { id: i64, path: str }
+
+/// What is gone, or what the library does not cover any more.
+fn forget_items(l: Library) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let parts = parts_of(l)
+    let root = no_slash(l.path)
+    let last: i64 = 0
+    loop {
+        let rows = sql"SELECT id, path FROM items WHERE id > $last AND library_id = ${l.id} ORDER BY id LIMIT 500".query_as<ItemPath>()?
+        if rows.is_empty() { return }
+        for x in rows {
+            last = x.id
+            let covered = inside(x.path, root) && (l.folders || shown(l.kind, parts, x.path))
+            if !covered || !exists(x.path) { let _ = sql"DELETE FROM items WHERE id = ${x.id}".exec()? }
+        }
+    }
+}
+
+/// Keeps the lists up to date, on its own so that it holds up nothing.
+pub fn items_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    let next: i64 = 0
+    while !Jobs.stopping() {
+        if Jobs.take_look() || now_s() >= next {
+            Jobs.looking(true)
+            // What someone just added is short to go through, and they are waiting for it.
+            let soon = LOOK_EVERY_S
+            for l in new_first(libraries() ?? []) {
+                let fresh = false
+                try { let _ = look_into(l, f, mut fresh)? } catch { e => std.sys.Stdio.eprintln("could not look through ${l.name}: ${std.text.show(e)}") }
+                if fresh { soon = std.num.clamp(l.settle_s + 2, 5, soon) }
+            }
+            Jobs.looking(false)
+            next = now_s() + soon
+        }
+        pause_s(1)
+    }
+}
+
+fn new_first(all: Vec<Library>) -> Vec<Library> {
+    let out = all.clone()
+    out.sort_by({ a, b => b.id.cmp(a.id) })
+    out
+}
+
+/// After any run: the file may have another name, size or subtitle. `flow` is the one someone asked for, or empty.
+pub fn item_ran(file: FileRow, x: RunResult, flow: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    if x.at != file.path && x.seen > 0 {
+        let _ = sql"DELETE FROM items WHERE path = ${x.at}".exec()?
+        let _ = sql"UPDATE items SET path = ${x.at} WHERE path = ${file.path}".exec()?
+    }
+    let home = libraries()?.find({ l => l.id == file.library_id })
+    if home is .Some(l) { if x.seen > 0 && (l.folders || shown(l.kind, parts_of(l), x.at)) {
+        let _ = look_at(l, x.at, if l.folders { [] } else { sides_of(x.at, [e.name.clone() for e in (std.sys.Fs.list(parent_dir(x.at)) ?? []) if e.kind is .File]) })?
+    } }
+    if flow.is_empty() || x.status == "queued" { return }
+    let _ = sql"UPDATE items SET ran = $flow, ran_status = ${x.status}, ran_reason = ${x.reason}, ran_at = ${now_s()} WHERE path = ${x.at}".exec()?
+}
+
+// ---- finding ----
+
+@derive(sql.Row) struct RowId { id: i64 }
+@derive(sql.Row) struct Text { text: str }
+@derive(sql.Row) struct Group { rank: i64, sub: i64, lacks: i64, n: i64 }
+@derive(sql.Row) struct AudioLines { audio: str, lines: i64 }
+
+fn stage_of(rank: i64) -> i64 { match rank { 0 => NEEDS, 1 => RUNS, 2 => WAITS, 3 => SEEDS, _ => DONE } }
+
+/// The rank whose stage this is.
+fn rank_of(stage: i64) -> i64 { match stage { 0 => 0, 1 => 3, 2 => 2, 3 => 1, _ => 4 } }
+
+fn order_of(sort: str) -> str { match sort { "new" => "max(mtime) DESC, grp", "size" => "sum(size) DESC, grp", _ => "min(title) COLLATE NOCASE, min(year), grp" } }
+
+/// The groups that fit, in the order asked for: a part of them, or all when `most` is -1. The database does the sorting
+/// out: carrying every row of a large library here took longer than finding them.
+fn groups(x: ItemFilter, most: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let order = sql.unsafe_raw(order_of(x.sort))
+    let skip = std.num.max(x.from, 0)
+    // Without a stage nothing has to be looked up elsewhere, which with 50,000 files is the slow part.
+    if x.stage < 0 && x.sub == 0 {
+        return [r.text.clone() for r in sql"SELECT grp AS text FROM (SELECT m.grp AS grp, m.title AS title, m.year AS year, m.mtime AS mtime, m.size AS size, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM items m WHERE m.library_id = ${x.library} AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp HAVING NOT ${x.lacking} OR max(lacks) > 0 ORDER BY $order LIMIT $most OFFSET $skip".query_as<Text>()?]
+    }
+    let (from, rank, sub) = (sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_RANK), sql.unsafe_raw(ITEM_SUB))
+    [r.text.clone() for r in sql"SELECT grp AS text FROM (SELECT m.grp AS grp, m.title AS title, m.year AS year, m.mtime AS mtime, m.size AS size, $rank AS rank, $sub AS sub, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM $from WHERE m.library_id = ${x.library} AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp HAVING (${x.stage} < 0 OR min(rank) = ${rank_of(x.stage)}) AND (${x.sub} = 0 OR min(sub) = ${x.sub}) AND (NOT ${x.lacking} OR max(lacks) > 0) ORDER BY $order LIMIT $most OFFSET $skip".query_as<Text>()?]
+}
+
+/// How many groups there are of each kind, whatever stage was chosen.
+fn tally(x: ItemFilter) -> Vec<Group> needs { sql.Db } fails { sql.Error } {
+    let (from, rank, sub) = (sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_RANK), sql.unsafe_raw(ITEM_SUB))
+    sql"SELECT rank, sub, lacks, count(*) AS n FROM (SELECT min(rank) AS rank, min(sub) AS sub, max(lacks) AS lacks FROM (SELECT m.grp AS grp, $rank AS rank, $sub AS sub, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM $from WHERE m.library_id = ${x.library} AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp) GROUP BY rank, sub, lacks".query_as<Group>()?
+}
+
+fn fits(g: Group, x: ItemFilter) -> bool { (x.stage < 0 || stage_of(g.rank) == x.stage) && (x.sub == 0 || g.sub == x.sub) && (!x.lacking || g.lacks > 0) }
+
+/// Everything in some groups of a library, as it lies in seasons and albums.
+fn items_in(library: i64, all: Vec<str>) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+    if all.is_empty() { return [] }
+    let (cols, from, stage, sub) = (sql.unsafe_raw(ITEM_COLS), sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_STAGE), sql.unsafe_raw(ITEM_SUB))
+    sql"SELECT $cols, $stage AS stage, $sub AS sub FROM $from WHERE m.library_id = $library AND m.grp IN ${sql.list(all)} ORDER BY m.season, m.episode, m.path COLLATE NOCASE".query_as<Item>()?
+}
+
+pub fn item(id: i64) -> Option<Item> needs { sql.Db } fails { sql.Error } {
+    let (cols, from, stage, sub) = (sql.unsafe_raw(ITEM_COLS), sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_STAGE), sql.unsafe_raw(ITEM_SUB))
+    sql"SELECT $cols, $stage AS stage, $sub AS sub FROM $from WHERE m.id = $id".query_opt<Item>()?
+}
+
+fn urgency(stage: i64) -> i64 { match stage { 0 => 0, 3 => 1, 2 => 2, 1 => 3, _ => 4 } }
+
+/// What a picture says for the files behind it.
+fn card_of(all: Vec<Item>, want: str) -> Card {
+    let lead: u64 = 0
+    let first: u64 = 0
+    for i in 0..all.len() {
+        if urgency(all[i].stage) < urgency(all[lead].stage) { lead = i }
+        if all[i].id < all[first].id { first = i }
+    }
+    let x = all[lead].clone()
+    let (audio, subs, pictures): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let c = Card { id: all[first].id, title: x.title.clone(), year: x.year, artist: x.artist.clone(), sort: sort_of(x.path), ext: x.ext.clone(), pic: all[first].pic, stage: x.stage, sub: 3, files: all.len(), done: 0, lines: 0, audio: "", subs: "", pictures: "", seconds: 0, size: 0, before: 0, after: 0,
+        file_id: x.file_id, reason: x.reason.clone(), told: x.told.clone(), once: x.once, season: x.season, episode: x.episode, name: file_name(x.path), lacks: false, unread: false }
+    for y in all {
+        if y.stage == DONE { c.done += 1 }
+        c.sub = std.num.min(c.sub, y.sub)
+        c.lines = std.num.max(c.lines, y.lines)
+        c.seconds += y.seconds
+        c.size += y.size
+        if y.status == "done" {
+            c.before += y.before
+            c.after += y.after
+        }
+        for z in y.audio.split(",") { if !z.is_empty() { add_code(mut audio, z) } }
+        for z in y.subs.split(",") { if !z.is_empty() { add_code(mut subs, z) } }
+        for z in y.pictures.split(",") { if !z.is_empty() { add_code(mut pictures, z) } }
+        if !want.is_empty() && y.lines > 0 && !list_has("${y.subs},${y.pictures}", want) { c.lacks = true }
+        if !y.problem.is_empty() { c.unread = true }
+    }
+    c.audio = std.text.join(audio, ",")
+    c.subs = std.text.join(subs, ",")
+    c.pictures = std.text.join(pictures, ",")
+    c
+}
+
+pub fn library_page(x: ItemFilter, looking: bool) -> LibraryPage needs { sql.Db } fails { sql.Error } {
+    let wanted = groups(x, PAGE_CARDS)?
+    let by = Map.new<str, Vec<Item>>()
+    for y in items_in(x.library, wanted)? {
+        let mine = by.get_cloned(y.grp) ?? []
+        mine.push(y.clone())
+        by.insert(y.grp.clone(), mine)
+    }
+    let cards: Vec<Card> = []
+    for g in wanted { if by.get_cloned(g) is .Some(mine) { cards.push(card_of(mine, x.want)) } }
+    let page = LibraryPage { cards, found: 0, total: 0, stages: [0, 0, 0, 0, 0], subs: [0, 0, 0, 0], lacking: 0, audio: [], lines: [], looking, asked: 0, ready: 0, outside: "", torrents: [] }
+    // Further down the page only needs more pictures.
+    if x.from > 0 { return page }
+    for g in tally(x)? {
+        let (s, n) = (stage_of(g.rank), g.n.to_u64())
+        page.total += n
+        page.stages[s.to_u64()] += n
+        if s == DONE { page.subs[g.sub.to_u64()] += n }
+        if g.lacks > 0 { page.lacking += n }
+        if fits(g, x) { page.found += n }
+    }
+    for t in sql"SELECT DISTINCT audio, lines FROM items WHERE library_id = ${x.library}".query_as<AudioLines>()? {
+        for c in t.audio.split(",") { if !c.is_empty() { add_code(mut page.audio, c) } }
+        if t.lines > 0 && !page.lines.contains(t.lines) { page.lines.push(t.lines) }
+    }
+    page.audio.sort()
+    page.lines.sort_by({ a, b => b.cmp(a) })
+    page.asked = sql"SELECT count(*) FROM files WHERE once <> 0 AND library_id = ${x.library}".scalar<i64>()?
+    page.ready = sql"SELECT count(*) FROM files WHERE status = 'queued' AND library_id = ${x.library}".scalar<i64>()?
+    page.outside = get_setting("outside:${x.library}")?
+    page.torrents = arriving(x.library, x.find)?
+    page
+}
+
+/// Torrents that are meant for a library and need a person, or a click, to get there.
+pub fn arriving(library: i64, find: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
+    let s = torrent_settings()?
+    let kinds = [x.id.clone() for x in s.shelves if x.library == library]
+    if kinds.is_empty() { return [] }
+    let rows = sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = 'qb' AND kind IN ${sql.list(kinds)} AND status IN ('review', 'problem', 'ready') AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 ELSE 2 END, name LIMIT 300".query_as<TorrentRow>()?
+    // Linked by themselves in a moment.
+    [t.clone() for t in rows if t.status != "ready" || !s.auto_link || t.hold]
+}
+
+@derive(std.Json) pub struct Stale { file_id: i64, text: str }
+
+/// One picture opened: its files, its torrents, and what has changed since they were converted.
+@derive(std.Json)
+pub struct ItemView { card: Card, items: Vec<Item>, torrents: Vec<TorrentRow>, stale: Vec<Stale>, fixed: bool }
+
+/// With `alone`, only this one of the files behind a picture.
+pub fn item_view(id: i64, alone: bool = false) -> Option<ItemView> needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = item(id)? else { return .None }
+    let all = [y.clone() for y in items_in(x.library_id, [x.grp.clone()])? if !alone || y.id == id]
+    let home = libraries()?.find({ l => l.id == x.library_id })
+    let hashes: Vec<str> = []
+    let stale: Vec<Stale> = []
+    for y in all {
+        if !y.hash.is_empty() && !hashes.contains(y.hash) { hashes.push(y.hash.clone()) }
+        if home is .Some(l) { if part_for(l, y.path) is .Some(p) {
+            let now = values_text(given_for(p.given, y.labels).0)
+            if y.status == "done" && !y.used.is_empty() && y.used != now { stale.push(Stale { file_id: y.file_id, text: "It was converted with ${in_words(y.used)}. ${if y.labels.is_empty() { "Its library" } else { "Its library or tag" }} now asks for ${in_words(now)}." }) }
+        } }
+    }
+    let torrents: Vec<TorrentRow> = []
+    for h in hashes { if torrent(h)? is .Some(t) { torrents.push(TorrentRow { files: "[]", ..t.clone() }) } }
+    .Some(ItemView { card: card_of(all, if home is .Some(l) { l.want.clone() } else { "" }), items: all, torrents: with_outlook(torrents)?, stale, fixed: title_fix(x.library_id, x.grp)?.is_some() })
+}
+
+/// The values of a run, to compare them later. A dash stands for none, so that it differs from a run nobody noted.
+pub fn values_text(all: Vec<(str, str)>) -> str { if all.is_empty() { "-" } else { std.text.join(["${x.0} = ${x.1}" for x in all], "\n") } }
+
+fn in_words(t: str) -> str { if t == "-" { "the flow's own values" } else { t.replace(" = ", " ").replace("\n", ", ") } }
+
+// ---- a flow of someone's choice ----
+
+/// `ids` are pictures, and mean every file behind them; with `single` they mean just that file. With `all`, everything
+/// that fits the filter is meant instead. Flow 0 is the library's own, once more.
+@derive(std.Json)
+pub struct ItemAsk { flow: i64, ids: Vec<i64> = [], single: bool = false, all: bool = false, filter: ItemFilter = ItemFilter {} }
+
+/// Puts files in the queue for one run of a flow. Their own place in it is kept in `back`: a file that still has
+/// to go through its library's flow does so afterwards. Returns how many are waiting now.
+pub fn ask_items(a: ItemAsk) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    if a.all {
+        let good = groups(ItemFilter { from: 0, ..a.filter.clone() }, -1)?
+        let at: u64 = 0
+        while at < good.len() {
+            let part = [good[i].clone() for i in at..std.num.min(good.len(), at + 500)]
+            for r in sql"SELECT id FROM items WHERE library_id = ${a.filter.library} AND grp IN ${sql.list(part)}".query_as<RowId>()? { ids.push(r.id) }
+            at += 500
+        }
+    } else if a.single { ids = a.ids.clone() } else {
+        for i in a.ids { for r in sql"SELECT b.id AS id FROM items a JOIN items b ON b.library_id = a.library_id AND b.grp = a.grp WHERE a.id = $i".query_as<RowId>()? { if !ids.contains(r.id) { ids.push(r.id) } } }
+    }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { ask_each(a.flow, ids)? }
+    })?
+}
+
+@derive(sql.Row) struct AskedFile { path: str, library_id: i64, size: i64, mtime: i64 }
+
+fn ask_each(flow: i64, ids: Vec<i64>) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let n: i64 = 0
+    for id in ids {
+        let .Some(m) = sql"SELECT path, library_id, size, mtime FROM items WHERE id = $id".query_opt<AskedFile>()? else { continue }
+        if flow == 0 {
+            // One that no library has taken yet is still seeding, or waits for its scan.
+            n += sql"UPDATE files SET status = 'queued', reason = '', hold = 0, crashes = 0 WHERE path = ${m.path} AND once = 0 AND status IN ('done', 'failed', 'cancelled', 'left')".exec()?
+            continue
+        }
+        // Unknown to its library: it is still seeding, or the library is off. It stays that way.
+        let made = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, added, once, back) VALUES(${m.library_id}, ${m.path}, 'queued', ${m.size}, ${m.mtime}, ${m.size}, $now, $flow, 'aside') ON CONFLICT(path) DO NOTHING".exec()?
+        n += made
+        if made > 0 { continue }
+        n += sql"UPDATE files SET back = CASE WHEN once = 0 THEN status ELSE back END, once = $flow, status = 'queued', hold = 0, crashes = 0 WHERE path = ${m.path} AND status <> 'processing'".exec()?
+    }
+    n.to_u64()
+}
+
+/// Takes files that wait for such a run out of the queue again: those of one picture, or all of a library.
+pub fn unask_items(id: i64, library: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if id == 0 { return sql"UPDATE files SET status = back, once = 0, back = '' WHERE once <> 0 AND status = 'queued' AND library_id = $library".exec()? }
+    sql"UPDATE files SET status = back, once = 0, back = '' WHERE once <> 0 AND status = 'queued' AND path IN (SELECT b.path FROM items a JOIN items b ON b.library_id = a.library_id AND b.grp = a.grp WHERE a.id = $id)".exec()?
+}
+
+/// After such a run everything is as it was, but for what the flow did to the file.
+fn finish_once(id: i64, x: RunResult) needs { sql.Db } fails { sql.Error } {
+    if x.seen > 0 {
+        if sql"SELECT id FROM files WHERE path = ${x.at}".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
+        let _ = sql"UPDATE files SET path = ${x.at}, size_seen = ${x.seen}, mtime_seen = ${x.mtime}, size_after = CASE WHEN back = 'done' THEN ${x.size} ELSE size_after END, size_before = CASE WHEN back IN ('queued', 'left', 'aside') THEN ${x.size} ELSE size_before END WHERE id = $id".exec()?
+    }
+    let _ = sql"UPDATE files SET status = back, once = 0, back = '', hold = 0, crashes = 0 WHERE id = $id".exec()?
+}
+
+// ---- starting a new library ----
+
+/// Lets a library that waits begin: `all`, only a few to `try`, or only what is `new` from now on.
+pub fn start_library(id: i64, how: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let .Some(l) = libraries()?.find({ x => x.id == id }) else { return 0 }
+    if how == "try" { return sql"UPDATE files SET next = 1 WHERE id IN (SELECT id FROM files WHERE library_id = $id AND status = 'queued' AND next = 0 ORDER BY id LIMIT 3)".exec()? }
+    if how == "new" { let _ = save_library(Library { only_new: true, waiting: false, ..l.clone() })? } else { let _ = sql"UPDATE libraries SET waiting = 0 WHERE id = $id".exec()? }
+    1
+}
+
+/// A library as the menu shows it: with how many things in it need a person.
+@derive(std.Json) pub struct LibraryNote { id: i64, name: str, kind: str, needs: i64 }
+@derive(sql.Row) struct FailedIn { library_id: i64, files: i64 }
+
+pub fn library_notes(torrents_too: bool) -> Vec<LibraryNote> needs { sql.Db } fails { sql.Error } {
+    let failed = Map.new<i64, i64>()
+    for x in sql"SELECT library_id, count(*) AS files FROM files WHERE status = 'failed' GROUP BY library_id".query_as<FailedIn>()? { failed.insert(x.library_id, x.files) }
+    let out: Vec<LibraryNote> = []
+    for l in libraries()? { out.push(LibraryNote { id: l.id, name: l.name.clone(), kind: l.kind.clone(), needs: (failed.get_cloned(l.id) ?? 0) + (if torrents_too { arriving(l.id)?.len().to_i64() } else { 0 }) }) }
+    out
+}
+
+/// What was converted last, for the first page.
+pub fn just_done(most: i64) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+    let (cols, from, stage, sub) = (sql.unsafe_raw(ITEM_COLS), sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_STAGE), sql.unsafe_raw(ITEM_SUB))
+    let ids = [r.id for r in sql"SELECT m.id AS id FROM (SELECT path, finished, id FROM files WHERE status = 'done' ORDER BY finished DESC, id DESC LIMIT 40) f JOIN items m ON m.path = f.path ORDER BY f.finished DESC, f.id DESC LIMIT $most".query_as<RowId>()?]
+    if ids.is_empty() { return [] }
+    sql"SELECT $cols, $stage AS stage, $sub AS sub FROM $from WHERE m.id IN ${sql.list(ids)} ORDER BY f.finished DESC, f.id DESC".query_as<Item>()?
+}

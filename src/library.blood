@@ -1,0 +1,200 @@
+/// What a library does with what it holds: a flow for each kind of file, and the torrents that come to it.
+namespace bloodflow
+
+/// The flow for some of a library's files, by their extensions, with the values it gets. Flow 0 is none: these files
+/// are shown, and linked when they come from a torrent, but never converted.
+/// The first part is in the library's own columns, the others in `more`.
+@derive(std.Json)
+pub struct Part { extensions: str = "", flow: i64 = 0, given: str = "" }
+
+/// What can be in a library. It decides how it looks, and where titles and pictures come from.
+pub const KINDS: str = "films,series,videos,photos,music,audiobooks,books,other"
+
+pub fn parts_of(l: Library) -> Vec<Part> {
+    let out: Vec<Part> = [Part { extensions: l.extensions.clone(), flow: l.flow_id, given: l.given.clone() }]
+    let rest: Vec<Part> = try { std.json.decode<Vec<Part>>(l.more)? } catch { _ => [] }
+    for x in rest { out.push(x.clone()) }
+    out
+}
+
+/// The part a file belongs to. A part without extensions takes whatever no other one names.
+pub fn part_in(parts: Vec<Part>, path: str) -> Option<Part> {
+    let ext = extension(path)
+    for p in parts { if !p.extensions.trim().is_empty() && list_has(p.extensions, ext) { return .Some(p.clone()) } }
+    for p in parts { if p.extensions.trim().is_empty() { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn part_for(l: Library, path: str) -> Option<Part> {
+    let all = parts_of(l)
+    // Its items are folders, which have no extension.
+    if l.folders { return .Some(all[0].clone()) }
+    part_in(all, path)
+}
+
+/// Whether a library shows this file at all.
+pub fn covers(l: Library, path: str) -> bool { inside(path, no_slash(l.path)) && part_for(l, path).is_some() }
+
+/// Whether a library sends this file through a flow.
+pub fn converts(l: Library, path: str) -> bool { l.enabled && inside(path, no_slash(l.path)) && (if part_for(l, path) is .Some(p) { p.flow != 0 } else { false }) }
+
+/// What is wrong with the lists of a library, if anything.
+pub fn check_parts(l: Library) -> str {
+    let sound = try {
+        let _ = std.json.decode<Vec<Part>>(l.more)?
+        let _ = std.json.decode<Vec<Shelf>>(l.torrents)?
+        true
+    } catch { _ => false }
+    if !sound { return "the lists of this library could not be read" }
+    let parts = parts_of(l)
+    let seen = Map.new<str, u64>()
+    for i in 0..parts.len() {
+        let (_, unclear) = given_values(parts[i].given)
+        if !unclear.is_empty() { return unclear }
+        if parts.len() > 1 && parts[i].extensions.replace(",", "").trim().is_empty() { return "each list of files needs its extensions, such as mkv, mp4" }
+        for x in parts[i].extensions.split(",") {
+            let e = lower(x.trim())
+            if e.is_empty() { continue }
+            if seen.get_cloned(e) is .Some(j) { if j != i { return ".$e is in two lists; a file can only go through one flow" } }
+            seen.insert(e, i)
+        }
+    }
+    ""
+}
+
+// ---- torrents of a library ----
+
+/// The torrents that come to a library, as destinations.
+pub fn own_shelves(l: Library) -> Vec<Shelf> {
+    let all: Vec<Shelf> = try { std.json.decode<Vec<Shelf>>(l.torrents)? } catch { _ => [] }
+    // Without torrents, films and series still have a way of being named, for tidying.
+    if all.is_empty() && l.id != 0 && (l.kind == "films" || l.kind == "series") {
+        let n = naming("jellyfin", "", "")
+        all = [if l.kind == "films" { Shelf { id: "lib${l.id}", name: "", how: "film", naming: n.movie.clone() } } else { Shelf { id: "lib${l.id}", name: "", how: "series", naming: n.episode.clone() } }]
+    }
+    [Shelf { name: l.name.clone(), folder: no_slash(l.path), library: l.id, ..x.clone() } for x in all]
+}
+
+/// What is wrong with the torrents a library asks for, if anything.
+pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
+    let mine = own_shelves(l)
+    let ids = Set.new<str>()
+    for x in mine {
+        // Without a category or tag it takes no torrents, and only says how files are named.
+        let wrong = check_shelves([Shelf { labels: if x.labels.replace(",", "").trim().is_empty() { "none" } else { x.labels.clone() }, ..x.clone() }])
+        if !wrong.is_empty() { return wrong }
+        if !ids.insert(x.id.clone()) { return "${l.name} could not be saved: remove one of its torrent settings and add it again" }
+        let limits = check_rules(x.rules)
+        if !limits.is_empty() { return limits }
+        for o in others {
+            if o.id == l.id { continue }
+            for y in own_shelves(o) {
+                if y.id == x.id { return "${l.name} could not be saved: remove its torrent settings and add them again" }
+                for w in x.labels.split(",") { if !w.trim().is_empty() && list_has(y.labels, w.trim()) { return "the library ${o.name} already takes torrents with '${w.trim()}'" } }
+            }
+        }
+    }
+    ""
+}
+
+/// The settings as they are stored, without the torrents of the libraries.
+fn stored_settings() -> TorrentSettings needs { sql.Db } fails { sql.Error } {
+    let text = get_setting("torrents")?
+    if text.is_empty() { return TorrentSettings {} }
+    try { std.json.decode<TorrentSettings>(text)? } catch { _ => TorrentSettings {} }
+}
+
+/// Where torrents go: to the libraries that ask for them. Destinations from before that count until `move_shelves` has
+/// given each a library.
+pub fn with_libraries(s: TorrentSettings) -> TorrentSettings needs { sql.Db } fails { sql.Error } {
+    let libs = libraries()?
+    let out: Vec<Shelf> = []
+    for l in libs { for x in own_shelves(l) { out.push(x.clone()) } }
+    let old = shelves_of(s)
+    if out.is_empty() && !old.any({ x => x.library != 0 }) { return s.clone() }
+    for x in old {
+        if x.library != 0 && libs.find({ l => l.id == x.library }) is .Some(l) { out.push(Shelf { folder: no_slash(l.path), ..x.clone() }) }
+        else { out.push(Shelf { library: 0, ..x.clone() }) }
+    }
+    TorrentSettings { shelves: out, listed: true, ..s.clone() }
+}
+
+/// How long the torrents of a destination seed.
+pub fn rules_for(kind: str, s: TorrentSettings) -> Vec<SeedRule> {
+    if shelf(kind, s) is .Some(x) { if !x.rules.is_empty() { return x.rules.clone() } }
+    s.rules.clone()
+}
+
+fn kind_for(how: str, files: str) -> str {
+    if how == "film" { return "films" }
+    if how == "series" { return "series" }
+    kind_by(files)
+}
+
+/// What a library most likely holds, from its extensions.
+pub fn kind_by(files: str) -> str {
+    let (video, image, book, spoken, sound): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for x in files.split(",") {
+        let e = lower(x.trim())
+        if list_has(VIDEO, e) { video += 1 }
+        if list_has(IMAGES, e) { image += 1 }
+        if list_has(BOOKS, e) { book += 1 }
+        if e == "m4b" { spoken += 1 }
+        if list_has(SOUNDS, e) { sound += 1 }
+    }
+    if video > 0 { "films" } else if spoken > 0 { "audiobooks" } else if image > 0 && image >= sound { "photos" } else if sound > 0 { "music" } else if book > 0 { "books" } else { "other" }
+}
+
+/// Gives every destination from the old torrent settings its library, and every library a kind. Runs at each start and
+/// after a restore; once done, there is nothing left to move.
+pub fn move_shelves() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { move_all()? }
+    })?
+}
+
+fn move_all() needs { sql.Db } fails { sql.Error } {
+    let s = stored_settings()?
+    let old = shelves_of(s)
+    for x in old {
+        let libs = libraries()?
+        let folder = no_slash(x.folder)
+        let home = libs.find({ l => x.library != 0 && l.id == x.library })
+        if home.is_none() { home = libs.find({ l => no_slash(l.path) == folder }) }
+        // A folder inside a library stays where it is: its name goes in front of the names it gives.
+        if home.is_none() { home = libs.find({ l => !l.folders && inside(folder, no_slash(l.path)) }) }
+        let moved = Shelf { library: 0, folder: "", rules: if x.rules.is_empty() { s.rules.clone() } else { x.rules.clone() }, ..x.clone() }
+        if home is .Some(l) {
+            let root = no_slash(l.path)
+            if x.library == 0 && folder != root { moved.naming = "${folder[root.len() + 1..folder.len()].clone()}/${x.naming}" }
+            let all = own_shelves(l)
+            // Two destinations that name files the same way are one now.
+            let joined = false
+            for y in mut all { if !joined && y.how == moved.how && y.naming == moved.naming && y.read == moved.read && y.files == moved.files {
+                let _ = sql"UPDATE torrents SET kind = ${y.id} WHERE kind = ${moved.id}".exec()?
+                y.labels = "${y.labels},${moved.labels}"
+                joined = true
+            } }
+            if !joined { all.push(moved) }
+            put_shelves(l.id, all)?
+            let _ = sql"UPDATE libraries SET kind = ${kind_for(x.how, l.extensions)} WHERE id = ${l.id} AND kind = ''".exec()?
+        } else {
+            let name = x.name.clone()
+            let n: u64 = 2
+            while libs.any({ l => l.name == name }) {
+                name = "${x.name} $n"
+                n += 1
+            }
+            let id = save_library(Library { name, path: folder, flow_id: 0, extensions: x.files.clone(), kind: kind_for(x.how, x.files) })?
+            put_shelves(id, [moved])?
+        }
+    }
+    for l in libraries()? { if l.kind.is_empty() { let _ = sql"UPDATE libraries SET kind = ${kind_by(l.extensions)} WHERE id = ${l.id}".exec()? } }
+    if old.is_empty() { return }
+    put_setting("torrents", std.json.encode(TorrentSettings { shelves: [], listed: true, movies: "", shows: "", rules: [], ..s }))?
+}
+
+fn put_shelves(id: i64, all: Vec<Shelf>) needs { sql.Db } fails { sql.Error } {
+    let text = std.json.encode([Shelf { library: 0, folder: "", ..x.clone() } for x in all])
+    let _ = sql"UPDATE libraries SET torrents = $text WHERE id = $id".exec()?
+}

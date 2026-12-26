@@ -210,7 +210,9 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "file.replace" => {
             r.may_change(r.original)?
-            r.working = replace_original(r.working, r.original, r.trash, r.working.starts_with("${r.temp}/"))?
+            let (at, kept) = replace_kept(r.working, r.original, r.trash, r.working.starts_with("${r.temp}/"))?
+            r.working = at
+            if !kept.is_empty() { r.kept = kept }
             1
         },
         "file.reset" => {

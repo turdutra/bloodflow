@@ -10,9 +10,12 @@ struct State { running: Vec<Job>, counts: Vec<StatusCount>, saved: Savings, paus
 
 /// What the first page shows beside the running files.
 @derive(std.Json)
-struct HomeView { recent: Vec<FileRow>, failed: Vec<FileRow>, torrents: Vec<StatusCount>,
+struct HomeView { recent: Vec<Item>, failed: Vec<FileRow>,
     /// Failures since the time the page asks about.
-    fresh: i64 }
+    fresh: i64,
+    libraries: Vec<LibraryNote>,
+    /// Finished torrents that no library asks for.
+    untaken: i64 }
 
 /// Lets a browser install the page as an app.
 const MANIFEST: str = r##"{"name":"BloodFlow","short_name":"BloodFlow","id":"/","start_url":"/","scope":"/","display":"standalone","background_color":"#0a0506","theme_color":"#0a0506","description":"Sends media files through flows you draw","icons":[{"src":"/icon/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/icon/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/icon/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##
@@ -60,7 +63,7 @@ fn read_flow(req: http.Request) -> FlowRow fails { BadInput } {
     row
 }
 
-fn read_library(req: http.Request) -> Library needs { std.sys.Fs } fails { BadInput } {
+fn read_library(req: http.Request) -> Library needs { sql.Db, std.sys.Fs } fails { BadInput, sql.Error } {
     let l = try { std.json.decode<Library>(body_text(req)?)? } catch {
         std.json.Bad { .. } => fail bad("the library could not be read"),
         BadInput { message } => fail BadInput { message },
@@ -71,8 +74,15 @@ fn read_library(req: http.Request) -> Library needs { std.sys.Fs } fails { BadIn
     if l.settle_s < 0 || l.scan_s < 1 { fail bad("the times must be positive") }
     let wrong = check_schedule(l.schedule)
     if !wrong.is_empty() { fail BadInput { message: wrong } }
-    let (_, unclear) = given_values(l.given)
+    if l.kind.is_empty() { l.kind = kind_by(l.extensions) }
+    if !list_has(KINDS, l.kind) { fail bad("choose what is in the library") }
+    if l.want.len() > 3 || !plain(l.want) { fail bad("choose a language for the subtitles") }
+    let unclear = check_parts(l)
     if !unclear.is_empty() { fail BadInput { message: unclear } }
+    let known = flows()?
+    for p in parts_of(l) { if p.flow != 0 && !known.any({ x => x.id == p.flow }) { fail bad("a flow of this library was deleted; choose another one") } }
+    let wrong_torrents = check_torrents_of(l, libraries()?)
+    if !wrong_torrents.is_empty() { fail BadInput { message: wrong_torrents } }
     if !l.exclude.is_empty() {
         let _ = try { regex.Matcher.compile(l.exclude, regex.CompileOptions {})? } catch { _ => fail bad("the ignore pattern is not a valid regular expression") }
     }
@@ -126,19 +136,12 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { sql.Db, s
         std.json.Bad { .. } => fail bad("the settings could not be read"),
         BadInput { message } => fail BadInput { message },
     }
-    s = with_libraries(s)?
     s.url = s.url.trim()
     if !qb_address_ok(s.url) { fail bad("Enter the full qBittorrent address including http:// or https:// and a host.") }
     if s.minutes < 1 { fail bad("it can check at most once a minute") }
-    let unclear = check_shelves(s.shelves)
-    if !unclear.is_empty() { fail BadInput { message: unclear } }
-    let folders = [x.folder.clone() for x in s.shelves]
-    folders.push(s.map_to.clone())
-    for folder in folders {
-        if !folder.is_empty() && (!folder.starts_with("/") || !exists(folder)) { fail bad("the folder $folder does not exist on this server. Give its full path, as BloodFlow sees it, such as /media/library/books") }
-    }
-    let wrong = check_rules(s.rules)
-    if !wrong.is_empty() { fail BadInput { message: wrong } }
+    // Where torrents go and how long they seed is up to the libraries.
+    s = TorrentSettings { shelves: [], listed: true, movies: "", shows: "", rules: [], ..s }
+    if !s.map_to.is_empty() && (!s.map_to.starts_with("/") || !exists(s.map_to)) { fail bad("the folder ${s.map_to} does not exist on this server. Give its full path, as BloodFlow sees it, such as /media/downloads") }
     if s.keep_days < -1 || s.keep_days > 36500 { fail bad("the days must be between 0 and 36500, or -1") }
     s
 }
@@ -160,6 +163,9 @@ fn read_search(req: http.Request) -> TorrentFix needs { sql.Db } fails { BadInpu
     x
 }
 
+@derive(std.Json) struct Start { how: str }
+@derive(std.Json) struct TitleAsk { title: str, year: u64 = 0, show: bool = false }
+
 fn done() -> http.Response { http.Response.no_content() }
 fn hit(changed: bool) -> http.Response { if changed { done() } else { http.Response.text(409, move "That is not possible right now.") } }
 
@@ -175,8 +181,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         67 => http.Response.json(200, about()?),
         70 => {
             let since = std.num.parse_i64(asked(req, "since")) ?? 0
-            let waiting: Vec<StatusCount> = if who.role >= OPERATOR { sql"SELECT status, count(*) AS files FROM torrents WHERE origin = 'qb' GROUP BY status".query_as<StatusCount>()? } else { [] }
-            http.Response.json(200, HomeView { recent: files("done", "", 5)?, failed: files("failed", "", 1)?, torrents: waiting, fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()? })
+            http.Response.json(200, HomeView { recent: just_done(6)?, failed: files("failed", "", 1)?, fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()?, libraries: library_notes(who.role >= OPERATOR)?, untaken: if who.role >= OPERATOR { sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'skipped' AND kind = ''".scalar<i64>()? } else { 0 } })
         },
         71 => {
             let .Some(x) = file_row(id_of(req)?)? else { return http.Response.text(404, move "That file is no longer in the list.") }
@@ -197,7 +202,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         5 => {
             let id = id_of(req)?
-            if libraries()?.any({ l => l.flow_id == id }) { fail bad("a library still uses this flow") }
+            for l in libraries()? { if parts_of(l).any({ p => p.flow == id }) { fail BadInput { message: "the library ${l.name} still uses this flow" } } }
             let name = if flows()?.find({ x => x.id == id }) is .Some(x) { x.name.clone() } else { "" }
             let users = [x.name.clone() for x in flow_callers(name)? if x.id != id]
             if !users.is_empty() { fail BadInput { message: "these flows still run it: ${std.text.join(users, ", ")}" } }
@@ -273,10 +278,13 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             Jobs.ask_torrent_check()
             done()
         },
-        27 => http.Response.json(200, view_settings(torrent_settings()?)),
+        27 => http.Response.json(200, view_settings(stored_settings()?)),
         28 => {
-            let s = merge_settings(read_torrent_settings(req)?, torrent_settings()?)
+            let old = stored_settings()?
+            let s = merge_settings(read_torrent_settings(req)?, old)
             put_setting("torrents", std.json.encode(s))?
+            // With a key, films that had to do with a frame may get their poster.
+            if s.tmdb_token != old.tmdb_token { let _ = sql"UPDATE items SET pic = 0 WHERE tmdb = '' AND library_id IN (SELECT id FROM libraries WHERE kind IN ('films', 'series'))".exec()? }
             done()
         },
         29 | 30 => {
@@ -301,24 +309,81 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             http.Response.json(200, p)
         },
         74 => http.Response.json(200, shelf_views(torrent_settings()?)),
-        80 => http.Response.json(200, film_page(FilmFilter { find: find_of(req), library: std.num.parse_i64(asked(req, "library")) ?? 0, want: asked(req, "want"), lacking: asked(req, "lacking") == "true", audio: asked(req, "audio"), lines: std.num.parse_i64(asked(req, "lines")) ?? 0 }, Jobs.is_looking())?),
+        80 => {
+            let x = ItemFilter {
+                library: id_of(req)?, stage: std.num.parse_i64(asked(req, "stage")) ?? -1, sub: std.num.parse_i64(asked(req, "sub")) ?? 0, find: find_of(req), want: asked(req, "want"), lacking: asked(req, "lacking") == "true",
+                audio: asked(req, "audio"), lines: std.num.parse_i64(asked(req, "lines")) ?? 0, sort: asked(req, "sort"), from: std.num.parse_i64(asked(req, "from")) ?? 0,
+            }
+            let page = library_page(x, Jobs.is_looking())?
+            http.Response.json(200, LibraryPage { torrents: if who.role >= OPERATOR { with_outlook(page.torrents)? } else { [] }, ..page })
+        },
         81 => {
-            let .Some(x) = one_film(id_of(req)?)? else { return http.Response.text(404, move "That film is gone.") }
+            let .Some(x) = item_view(id_of(req)?, asked(req, "alone") == "1")? else { return http.Response.text(404, move "That is no longer in the library.") }
+            // The trash may have been emptied since.
+            for y in mut x.items { if !y.kept.is_empty() && !(try { exists(std.json.decode<KeptOriginal>(y.kept)?.at) } catch { _ => false }) { y.kept = "" } }
             http.Response.json(200, x)
         },
         82 => {
-            let ask = try { std.json.decode<FilmAsk>(body_text(req)?)? } catch {
-                std.json.Bad { .. } => fail bad("the films could not be read"),
+            let ask = try { std.json.decode<ItemAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the choice could not be read"),
                 BadInput { message } => fail BadInput { message },
             }
-            if flow_doc(ask.flow)?.is_none() { fail bad("choose a flow") }
-            let n = ask_films(ask)?
-            if n == 0 { fail bad("none of these films can run now") }
+            if ask.flow != 0 && flow_doc(ask.flow)?.is_none() { fail bad("choose a flow") }
+            let n = ask_items(ask)?
+            if n == 0 { fail bad(if ask.flow == 0 { "none of these can run now. What still seeds goes through the flow of its library afterwards" } else { "none of these can run now" }) }
             http.Response.json(200, n)
         },
-        83 => http.Response.json(200, unask_films(id_of(req)?)?),
+        83 => http.Response.json(200, unask_items(id_of(req)?, std.num.parse_i64(asked(req, "library")) ?? 0)?),
         84 => {
             Jobs.ask_look()
+            done()
+        },
+        85 => {
+            let picture = std.sys.Fs.read(pic_path(f, id_of(req)?, asked(req, "big") == "1")) ?? []
+            if picture.is_empty() { return http.Response.text(404, move "There is no such picture.") }
+            http.Response.bytes(200, picture).with_content_type("image/jpeg").with_header("x-content-type-options", "nosniff").with_header("cache-control", "private, max-age=31536000, immutable")
+        },
+        86 => {
+            let w = try { std.json.decode<PicWish>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the wish could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            http.Response.json(200, pic_states(w, f)?)
+        },
+        87 => {
+            let m = try { std.json.decode<Match>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the title could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if m.title.len() > 300 || m.year > 2200 { fail bad("that is not a title") }
+            for i in 0..m.tmdb.len() { if !digit(m.tmdb.byte(i)) { fail bad("the TMDb id must be a number") } }
+            if !correct_title(id_of(req)?, m)? { return http.Response.text(404, move "That is no longer in the library.") }
+            if m.title.trim().is_empty() { Jobs.ask_look() }
+            done()
+        },
+        88 => hit(set_next(id_of(req)?)? > 0),
+        89 => {
+            let .Some(x) = file_row(id_of(req)?)? else { return http.Response.text(404, move "That file is no longer in the list.") }
+            if x.kept.is_empty() || x.status == "processing" || x.status == "queued" { return hit(false) }
+            Jobs.ask_back(x.id)
+            done()
+        },
+        90 => {
+            let how = try { std.json.decode<Start>(body_text(req)?)?.how } catch { _ => fail bad("say how to start") }
+            if !list_has("all,try,new", how) { fail bad("say how to start") }
+            let n = start_library(id_of(req)?, how)?
+            // For `new`, what is there is noted at once, before anything else can arrive.
+            Jobs.ask_scan()
+            http.Response.json(200, n)
+        },
+        91 => http.Response.json(200, known_torrents()?),
+        92 => {
+            let m = try { std.json.decode<TitleAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the title could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if m.title.trim().is_empty() { fail bad("type a title to look for") }
+            Jobs.ask_search(SearchAsk { show: m.show, title: m.title.trim(), year: m.year })
             done()
         },
         77 => http.Response.json(200, torrent_labels()?),
@@ -347,7 +412,11 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let .Some(x) = torrent_fix(req.param(0) ?? "")? else { return http.Response.text(404, move "This torrent has no correction.") }
             http.Response.json(200, x)
         },
-        37 => http.Response.json(200, torrent_page("lib", find_of(req), Jobs.torrent_status(), asked(req, "show"))?),
+        37 => {
+            let of = std.num.parse_i64(asked(req, "library")) ?? 0
+            let kinds = std.text.join([x.id.clone() for x in torrent_settings()?.shelves if of == 0 || x.library == of], ",")
+            http.Response.json(200, torrent_page("lib", find_of(req), Jobs.torrent_status(), asked(req, "show"), if of == 0 { "" } else if kinds.is_empty() { "none" } else { kinds })?)
+        },
         69 => {
             let .Some(x) = torrent(req.param(0) ?? "")? else { return http.Response.text(404, move "That torrent is gone.") }
             http.Response.json(200, with_outlook([x])?[0])
@@ -629,11 +698,19 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/torrents/shelves", 74),
         (.Post, "/api/torrents/try", 75),
         (.Get, "/api/paths", 76),
-        (.Get, "/api/films", 80),
-        (.Get, "/api/films/{id}/row", 81),
-        (.Post, "/api/films/run", 82),
-        (.Post, "/api/films/{id}/unask", 83),
-        (.Post, "/api/films/look", 84),
+        (.Get, "/api/libraries/{id}/items", 80),
+        (.Post, "/api/libraries/{id}/start", 90),
+        (.Get, "/api/items/{id}/row", 81),
+        (.Post, "/api/items/run", 82),
+        (.Post, "/api/items/{id}/unask", 83),
+        (.Post, "/api/items/look", 84),
+        (.Post, "/api/items/search", 92),
+        (.Post, "/api/items/{id}/title", 87),
+        (.Get, "/api/pics/{id}", 85),
+        (.Post, "/api/pics", 86),
+        (.Post, "/api/files/{id}/next", 88),
+        (.Post, "/api/files/{id}/original", 89),
+        (.Get, "/api/torrents/known", 91),
         (.Get, "/api/torrents/labels", 77),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),

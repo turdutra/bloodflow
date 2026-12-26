@@ -97,7 +97,12 @@ pub fn would_lose(p: Plan) -> Vec<str> {
 
 /// Whether a library file has to go through a flow before its torrent may go. Films always do. A book or a
 /// song only if some library takes it; otherwise the library name simply keeps the same data.
-fn needs_flow(path: str) -> bool needs { sql.Db } fails { sql.Error } { list_has(VIDEO, extension(path)) || no_library_for(path)?.is_empty() }
+fn needs_flow(path: str) -> bool needs { sql.Db } fails { sql.Error } { list_has(VIDEO, extension(path)) && !only_linked(path)? || no_library_for(path)?.is_empty() }
+
+/// Whether its library keeps this file as it is. Then the library's name is all it needs.
+fn only_linked(path: str) -> bool needs { sql.Db } fails { sql.Error } {
+    libraries()?.any({ l => inside(path, no_slash(l.path)) && part_for(l, path) is .Some(p) && p.flow == 0 })
+}
 
 /// How far the library copies are: empty when all are done, otherwise what is still missing.
 fn waiting_for(hash: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -120,7 +125,7 @@ fn waiting_for(hash: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error 
 /// Whether some library sends this file through a flow, or why none does.
 fn no_library_for(path: str) -> str needs { sql.Db } fails { sql.Error } {
     for l in libraries()? {
-        if l.enabled && inside(path, no_slash(l.path)) && (l.extensions.is_empty() || list_has(l.extensions, extension(path))) { return "" }
+        if converts(l, path) { return "" }
     }
     "no library in BloodFlow processes ${parent_dir(path)}, so there is nothing to transcode it"
 }
@@ -166,7 +171,7 @@ fn shared_with(hash: str, all: Vec<QbTorrent>, s: TorrentSettings, folder: str) 
 
 /// Moves one linked torrent along. Returns what to show for it.
 pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
-    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, s.rules)
+    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
     if !v.met {
         // A tag or rule that changed its mind stops files that have not been transcoded yet.
         if !t.stage.is_empty() { set_stage(t.hash, "")? }
@@ -175,7 +180,7 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     let links = made_links(t.hash)?
     if links.is_empty() { return "stays: its files were in the library already, so BloodFlow did not make the links" }
     if t.stage.is_empty() {
-        for l in links { if list_has(VIDEO, extension(l.target)) {
+        for l in links { if list_has(VIDEO, extension(l.target)) && !only_linked(l.target)? {
             let why = no_library_for(l.target)?
             if !why.is_empty() { return "stays: $why" }
         } }
@@ -204,7 +209,7 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     let fresh = all.find({ x => x.hash == t.hash })
     let .Some(q) = fresh else { return "it has left qBittorrent already" }
     let labels = "${q.category}, ${q.tags}"
-    let again = decide(t.tracker, labels, q.ratio, q.seeding_time, s.rules)
+    let again = decide(t.tracker, labels, q.ratio, q.seeding_time, rules_for(t.kind, s))
     if !again.met { return again.text }
     let other = shared_with(t.hash, all, s, folder)?
     if !other.is_empty() { return "stays: the torrent '$other' uses the same files" }

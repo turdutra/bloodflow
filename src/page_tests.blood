@@ -13,6 +13,7 @@ test "the first screen counts new failures only, files can be searched, and all 
         for x in [("/a/One 100%.mkv", "done", 10i64), ("/a/two.mkv", "failed", 20i64), ("/b/three.mkv", "failed", 30i64)] {
             let _ = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, size_after, reason, added, started, finished) VALUES($lib, ${x.0}, ${x.1}, 5, 1, 5, 3, '', 1, 1, ${x.2})".exec()?
         }
+        let _ = sql"INSERT INTO items(path, library_id, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, grp) VALUES('/a/One 100%.mkv', $lib, 5, 1, '', 0, 0, 0, '', 0, '', '', '', '', 'One 100%', 'one')".exec()?
         provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
             assert page_text("/api/home").contains("\"fresh\":2")
             let later = page_text("/api/home?since=20")

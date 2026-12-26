@@ -16,7 +16,7 @@ const MAX_ASKS: u64 = 1000
 /// Encoders of one kind on this machine. `most` 0 means no limit.
 struct Slots { most: u64, used: u64 }
 
-struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
+struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, pics: Vec<(i64, bool)>, backs: Vec<i64>, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -32,7 +32,13 @@ pub shareable service Jobs {
     fn paused() -> bool
     fn ask_scan()
     fn take_scan() -> bool
-    /// Goes through the films once more. `looking` says whether that is going on.
+    /// Pictures the page is waiting for, the newest wishes first. True stands for a large one.
+    fn want_pics(ids: Vec<i64>, big: bool)
+    fn take_pic() -> Option<(i64, bool)>
+    /// Files whose original is to be put back.
+    fn ask_back(file_id: i64)
+    fn take_back() -> Option<i64>
+    /// Goes through the libraries once more. `looking` says whether that is going on.
     fn ask_look()
     fn take_look() -> bool
     fn looking(on: bool)
@@ -71,7 +77,7 @@ pub shareable service Jobs {
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, pics: [], backs: [], stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 } })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -111,6 +117,20 @@ pub layer LiveJobs: Jobs {
             b.look = false
             was
         })
+    }
+    fn want_pics(ids: Vec<i64>, big: bool) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let all = [(x, big) for x in ids]
+            for y in b.pics { if all.len() < 600 && !(y.1 == big && ids.contains(y.0)) { all.push((y.0, y.1)) } }
+            b.pics = all
+        })
+    }
+    fn take_pic() -> Option<(i64, bool)> {
+        std.sync.Shared.with_mutex(board, { mut b => if b.pics.is_empty() { .None } else { try { .Some(b.pics.remove(0)?) } catch { _ => .None } } })
+    }
+    fn ask_back(file_id: i64) { std.sync.Shared.with_mutex(board, { mut b => if b.backs.len() < 1000 && !b.backs.contains(file_id) { b.backs.push(file_id) } }) }
+    fn take_back() -> Option<i64> {
+        std.sync.Shared.with_mutex(board, { mut b => if b.backs.is_empty() { .None } else { try { .Some(b.backs.remove(0)?) } catch { _ => .None } } })
     }
     fn looking(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.looks = on }) }
     fn is_looking() -> bool { std.sync.Shared.with_mutex(board, { b => b.look || b.looks }) }

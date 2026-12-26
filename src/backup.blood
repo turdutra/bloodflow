@@ -2,7 +2,9 @@
 namespace bloodflow
 
 @derive(std.Json) pub struct NamedFlow { name: str, doc: str }
-@derive(std.Json) pub struct BackupLibrary { flow: str, library: Library }
+@derive(std.Json) pub struct BackupLibrary { flow: str, library: Library,
+    /// Names of the flows of its other lists.
+    flows: Vec<str> = [] }
 
 /// Everything a person set up. It holds passwords and keys, as a restore would be useless without
 /// them. Not in it: the file queue, torrents and users; the daily copy has those.
@@ -24,11 +26,16 @@ pub struct Backup {
 pub fn make_backup() -> Backup needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let rows = flows()?
     let libs: Vec<BackupLibrary> = []
-    for l in libraries()? { libs.push(BackupLibrary { flow: if rows.find({ x => x.id == l.flow_id }) is .Some(x) { x.name.clone() } else { "" }, library: l.clone() }) }
+    let called = Map.new<i64, str>()
+    for x in rows { called.insert(x.id, x.name.clone()) }
+    for l in libraries()? {
+        let parts = parts_of(l)
+        libs.push(BackupLibrary { flow: called.get_cloned(l.flow_id) ?? "", library: l.clone(), flows: [called.get_cloned(parts[i].flow) ?? "" for i in 1..parts.len()] })
+    }
     Backup {
         app: "bloodflow", version: 1, made: now_s(), flows: [NamedFlow { name: x.name.clone(), doc: x.doc.clone() } for x in rows], scripts: scripts()?, libraries: libs,
         tasks: [TaskRow { last_output: "", ..t.clone() } for t in tasks()?], trash_days: read_settings()?.trash_days, schedule: read_settings()?.schedule,
-        torrents: if get_setting("torrents")?.is_empty() { .None } else { .Some(torrent_settings()?) }, assistant: if get_setting("assistant")?.is_empty() { .None } else { .Some(assistant_settings()?) },
+        torrents: if get_setting("torrents")?.is_empty() { .None } else { .Some(stored_settings()?) }, assistant: if get_setting("assistant")?.is_empty() { .None } else { .Some(assistant_settings()?) },
     }
 }
 
@@ -48,7 +55,9 @@ pub fn check_backup(b: Backup) -> str {
     }
     for x in b.libraries {
         if x.library.name.trim().is_empty() || !x.library.path.starts_with("/") || x.library.path == "/" { return "the library ${x.library.name} has no valid folder" }
-        if !b.flows.any({ y => y.name == x.flow }) { return "the library ${x.library.name} uses a flow that is not in the backup" }
+        let named = x.flows.clone()
+        named.push(x.flow.clone())
+        if named.any({ n => !n.is_empty() && !b.flows.any({ y => y.name == n }) }) { return "the library ${x.library.name} uses a flow that is not in the backup" }
     }
     for t in b.tasks { if t.name.trim().is_empty() || !list_has("sh,bash,python3,node", t.language) || !list_has("every,daily,file_done,file_failed,webhook,manual", t.trigger) { return "the task ${t.name} could not be read" } }
     if b.torrents is .Some(s) {
@@ -79,7 +88,10 @@ fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Err
     for x in b.libraries {
         let flow_id = if now_flows.find({ y => y.name == x.flow }) is .Some(y) { y.id } else { 0 }
         let (id, enabled): (i64, bool) = if old.find({ y => y.name == x.library.name }) is .Some(y) { (y.id, y.enabled) } else { (0, false) }
-        let _ = save_library(Library { id, enabled, flow_id, ..x.library.clone() })?
+        let more: Vec<Part> = []
+        let parts = parts_of(x.library)
+        for i in 1..parts.len() { more.push(Part { flow: if now_flows.find({ y => y.name == (x.flows.get(i - 1) ?? "") }) is .Some(y) { y.id } else { 0 }, ..parts[i].clone() }) }
+        let _ = save_library(Library { id, enabled, flow_id, more: std.json.encode(more), ..x.library.clone() })?
     }
     let jobs = tasks()?
     for x in b.tasks {
@@ -91,7 +103,7 @@ fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Err
     }
     write_settings(Settings { trash_days: b.trash_days, schedule: b.schedule.clone(), ..read_settings()? })?
     if b.torrents is .Some(s) {
-        let on = torrent_settings()?
+        let on = stored_settings()?
         // Libraries may have other numbers here; their names are the same.
         let libs = libraries()?
         let places: Vec<Shelf> = []
@@ -101,6 +113,8 @@ fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Err
         }
         put_setting("torrents", std.json.encode(TorrentSettings { shelves: places, enabled: on.enabled, auto_link: on.auto_link, remove: on.remove, ..s.clone() }))?
     }
+    // Backups from before libraries had their own torrents name the destinations here.
+    move_all()?
     if b.assistant is .Some(s) { put_setting("assistant", std.json.encode(s))? }
     "Restored ${b.flows.len()} flows, ${b.scripts.len()} scripts, ${b.libraries.len()} libraries and ${b.tasks.len()} tasks. New libraries and tasks are switched off, and so is automatic torrent work: look them over, then switch them on. Originals leave the trash ${if b.trash_days == 0 { "never" } else { "after ${b.trash_days} days" }}."
 }

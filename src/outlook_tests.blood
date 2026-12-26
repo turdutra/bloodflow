@@ -4,24 +4,46 @@ namespace bloodflow
 
 fn next_of(hash: str) -> str needs { sql.Db } fails { sql.Error, std.NotFound } { with_outlook([row(hash)?])?[0].next.clone() }
 
-test "a destination follows its library, and keeps the folder when the library goes" {
+/// The settings the way they were stored before each library had its own torrents.
+fn old_settings(library: i64) -> TorrentSettings {
+    TorrentSettings { listed: true, rules: [SeedRule { what: "example.org", ratio: 1.0 }], shelves: [
+        Shelf { labels: "movies", library, folder: "/stale", ..plain_shelf("{title}") },
+        Shelf { id: "d2", name: "Books", labels: "books", folder: "/books", ..plain_shelf("{title}") },
+        Shelf { id: "d3", name: "Kids", labels: "kids", folder: "/one/kids", ..plain_shelf("{title}") },
+        Shelf { id: "d4", name: "More", labels: "more", folder: "/one", ..plain_shelf("{title}") },
+    ] }
+}
+
+test "destinations from before move into libraries, once" {
     provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
         let _ = sql.migrate(migrations())?
-        let id = save_library(Library { name: "films", path: "/one/", flow_id: 0 })?
-        put_setting("torrents", std.json.encode(TorrentSettings { listed: true, shelves: [Shelf { library: id, folder: "/stale", ..plain_shelf("{title}") }, Shelf { id: "d2", name: "Books", folder: "/books", ..plain_shelf("{title}") }] }))?
-        assert torrent_settings()?.shelves[0].folder == "/one" && torrent_settings()?.shelves[1].folder == "/books"
-        let _ = save_library(Library { path: "/two", ..libraries()?[0].clone() })?
-        assert torrent_settings()?.shelves[0].folder == "/two"
-        // Restored where the libraries have other numbers.
+        let id = save_library(Library { name: "films", path: "/one/", flow_id: 0, extensions: "mkv" })?
+        put_setting("torrents", std.json.encode(old_settings(id)))?
+        // Until then they count as they are.
+        assert torrent_settings()?.shelves[0].folder == "/one" && torrent_settings()?.shelves[1].folder == "/books" && rules_for("d2", torrent_settings()?).len() == 1
+        for _ in 0..2 {
+            move_shelves()?
+            let s = torrent_settings()?
+            assert libraries()?.len() == 2 && s.shelves.len() == 3 && s.rules.is_empty() && stored_settings()?.shelves.is_empty()
+            let books = libraries()?.find({ l => l.name == "Books" }) ?? Library { name: "", path: "", flow_id: 9 }
+            assert books.path == "/books" && books.flow_id == 0 && s.shelves.any({ x => x.id == "d2" && x.library == books.id && x.folder == "/books" })
+            // One in a folder of the library keeps to that folder, and one that named files the same way has joined.
+            let mine = [x.clone() for x in s.shelves if x.library == id]
+            assert mine.len() == 2 && mine[0].labels == "movies,more" && mine[1].naming == "kids/{title}" && mine[1].folder == "/one"
+            assert kind_of("more", "", s) == "d1" && kind_of("movies", "kids", s) == "d3" && kind_of("other", "", s) == ""
+            assert rules_for("d1", s)[0].what == "example.org" && as_saved(id)?.kind == "films"
+        }
+        // The library decides where they go, also after a restore where libraries have other numbers.
+        let _ = save_library(Library { path: "/two", ..as_saved(id)? })?
+        assert torrent_settings()?.shelves.any({ x => x.id == "d1" && x.folder == "/two" })
         let b = make_backup()?
         delete_library(id)?
-        assert torrent_settings()?.shelves[0].folder == "/two" && torrent_settings()?.shelves[0].library == 0
+        assert !torrent_settings()?.shelves.any({ x => x.id == "d1" })
         let _ = save_library(Library { name: "other", path: "/other", flow_id: 0 })?
         let _ = restore(b)?
-        let films = libraries()?.find({ x => x.name == "films" }) ?? Library { name: "", path: "", flow_id: 0 }
-        assert films.id != id && torrent_settings()?.shelves[0].library == films.id && torrent_settings()?.shelves[0].folder == "/two"
+        assert torrent_settings()?.shelves.any({ x => x.id == "d1" && x.library != id && x.folder == "/two" })
     }
 }
 

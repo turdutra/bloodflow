@@ -84,9 +84,7 @@ pub fn put_setting(name: str, value: str) needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn torrent_settings() -> TorrentSettings needs { sql.Db } fails { sql.Error } {
-    let text = get_setting("torrents")?
-    if text.is_empty() { return TorrentSettings {} }
-    with_libraries(try { std.json.decode<TorrentSettings>(text)? } catch { _ => TorrentSettings {} })?
+    with_libraries(stored_settings()?)?
 }
 
 pub fn view_settings(s: TorrentSettings) -> TorrentSettingsView {
@@ -119,6 +117,38 @@ pub fn torrent_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     out
 }
 
+@derive(sql.Row) struct LabelsAndTracker { labels: str, tracker: str }
+@derive(std.Json) pub struct KnownName { name: str, torrents: u64 }
+
+/// What there is to choose from: the categories and tags of qBittorrent, and the trackers of its torrents.
+@derive(std.Json) pub struct KnownTorrents { labels: Vec<KnownName>, trackers: Vec<KnownName> }
+
+pub fn known_torrents() -> KnownTorrents needs { sql.Db } fails { sql.Error } {
+    let (labels, trackers) = (Map.new<str, u64>(), Map.new<str, u64>())
+    for x in get_setting("qb_labels")?.split("\n") { if !x.trim().is_empty() && !x.starts_with("bf-") { labels.insert(x.trim(), 0) } }
+    for t in sql"SELECT labels, tracker FROM torrents WHERE origin = 'qb' AND status <> 'removed' AND gone = 0".query_as<LabelsAndTracker>()? {
+        for l in t.labels.split(",") { let n = l.trim(); if !n.is_empty() && !n.starts_with("bf-") { labels.insert(n.clone(), (labels.get_cloned(n) ?? 0) + 1) } }
+        if !t.tracker.is_empty() { trackers.insert(t.tracker.clone(), (trackers.get_cloned(t.tracker) ?? 0) + 1) }
+    }
+    KnownTorrents { labels: known_names(labels), trackers: known_names(trackers) }
+}
+
+fn known_names(all: Map<str, u64>) -> Vec<KnownName> {
+    let out = [KnownName { name: k.clone(), torrents: all.get_cloned(k) ?? 0 } for k in all.keys()]
+    out.sort_by({ a, b => if a.torrents != b.torrents { b.torrents.cmp(a.torrents) } else { lower(a.name).cmp(lower(b.name)) } })
+    out
+}
+
+/// Categories and tags that no finished torrent has yet are worth offering too.
+fn note_labels(s: TorrentSettings, folder: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let names: Vec<str> = []
+    let categories: Map<str, std.json.Value> = try { std.json.decode<Map<str, std.json.Value>>(qb_get(s, "torrents/categories", folder)?)? } catch { _ => Map.new<str, std.json.Value>() }
+    for k in categories.keys() { names.push(k.clone()) }
+    let tags: Vec<str> = try { std.json.decode<Vec<str>>(qb_get(s, "torrents/tags", folder)?)? } catch { _ => [] }
+    for x in tags { names.push(x.clone()) }
+    if !names.is_empty() { put_setting("qb_labels", std.text.join(names, "\n"))? }
+}
+
 /// Rows one page shows. The ones needing a person come first, and the search finds the others.
 const PAGE_ROWS: i64 = 300
 
@@ -126,27 +156,31 @@ const PAGE_ROWS: i64 = 300
 pub struct TorrentPage { status: str, rows: Vec<TorrentRow>, counts: Vec<StatusCount>, found: i64 }
 
 /// `show` is one status, or empty for all. The ones needing a person are shown together.
-pub fn torrent_page(origin: str, find: str, status: str, show: str = "") -> TorrentPage needs { sql.Db } fails { sql.Error } {
+/// `kinds` leaves only some destinations, separated by commas.
+pub fn torrent_page(origin: str, find: str, status: str, show: str = "", kinds: str = "") -> TorrentPage needs { sql.Db } fails { sql.Error } {
     TorrentPage {
-        status: status.clone(), rows: previews(origin, find, show)?,
-        counts: sql"SELECT status, count(*) AS files FROM torrents WHERE origin = $origin GROUP BY status".query_as<StatusCount>()?,
-        found: sql"SELECT count(*) FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0)".scalar<i64>()?,
+        status: status.clone(), rows: previews(origin, find, show, kinds)?,
+        counts: sql"SELECT status, count(*) AS files FROM torrents WHERE origin = $origin AND ($kinds = '' OR instr(',' || $kinds || ',', ',' || kind || ',') > 0) GROUP BY status".query_as<StatusCount>()?,
+        found: sql"SELECT count(*) FROM torrents WHERE origin = $origin AND ($kinds = '' OR instr(',' || $kinds || ',', ',' || kind || ',') > 0) AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0)".scalar<i64>()?,
     }
 }
 
 /// Previews of torrents (`qb`) or of library entries (`lib`), the ones needing a person first.
-pub fn previews(origin: str, find: str = "", show: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = $origin AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
+pub fn previews(origin: str, find: str = "", show: str = "", kinds: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = $origin AND ($kinds = '' OR instr(',' || $kinds || ',', ',' || kind || ',') > 0) AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
 }
 
 fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded".exec()?
 }
 
-/// Which destination a torrent has. Skip wins, then the first in the list; without any label it is left alone.
+/// Which destination a torrent has. Skip wins; without any label it is left alone.
 pub fn kind_of(category: str, tags: str, s: TorrentSettings) -> str {
     if labelled(category, tags, s.skip_labels) { return "skip" }
-    for x in shelves_of(s) { if labelled(category, tags, x.labels) { return x.id.clone() } }
+    // A tag is put on one torrent on purpose, so it counts before the category.
+    let all = shelves_of(s)
+    for x in all { if labelled("", tags, x.labels) { return x.id.clone() } }
+    for x in all { if labelled(category, "", x.labels) { return x.id.clone() } }
     ""
 }
 
@@ -309,7 +343,7 @@ fn qb_files(s: TorrentSettings, hash: str, folder: str) -> Vec<QbFile> needs { s
 /// The tracker's name. qBittorrent leaves it empty while no tracker answers, so the full list helps out.
 fn qb_tracker(s: TorrentSettings, t: QbTorrent, folder: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let host = tracker_host(t.tracker)
-    if !host.is_empty() || s.rules.is_empty() { return host }
+    if !host.is_empty() || (s.rules.is_empty() && !s.shelves.any({ x => !x.rules.is_empty() })) { return host }
     let list: Vec<QbTracker> = try { std.json.decode<Vec<QbTracker>>(qb_get(s, "torrents/trackers?hash=${url_part(t.hash)}", folder)?)? } catch { _ => [] }
     for x in list { if !tracker_host(x.url).is_empty() { return tracker_host(x.url) } }
     ""
@@ -514,7 +548,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
             continue
         }
         if kind == "" || kind == "skip" {
-            row.message = if kind == "skip" { "labelled to be skipped" } else { "no category or tag of any destination" }
+            row.message = if kind == "skip" { "labelled to be skipped" } else { "no library takes its category or tag" }
             store(row)?
             continue
         }
@@ -536,6 +570,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         store(row)?
     }
     refresh_linked(linked, now)?
+    if fresh { note_labels(s, folder)? }
     note_gone(s, now, folder)?
     // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library.
     let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now AND hash NOT IN (SELECT hash FROM torrent_links)".exec()?
@@ -692,6 +727,7 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
         if s.auto_link && checked {
             for t in (torrents() ?? []) { if t.status == "ready" && !t.hold { if link_torrent(t.hash, s) ?? false { acted = true } } }
         }
+        if acted { Jobs.ask_look() }
         if checked && login != refused { advance_all(s, f) ?? () }
         if s.tag_back && (acted || checked) && login != refused {
             let note = try {

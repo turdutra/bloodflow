@@ -31,6 +31,7 @@ fn folders_in(root: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
     let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
     let queued: u64 = 0
+    let parts = parts_of(l)
     let found: Vec<Found> = []
     let shared = linked_targets()?
     // One folder at a time, so a large library is never in memory as a whole. Links and hidden names
@@ -44,7 +45,9 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
             if shared.contains(path) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
             // The app's own folders may sit inside a library.
             if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(path, x) }) { continue }
-            if !l.folders && !l.extensions.is_empty() && !list_has(l.extensions, extension(path)) { continue }
+            // A list without a flow only shows its files.
+            let mine: Option<Part> = if l.folders { .Some(parts[0].clone()) } else { part_in(parts, path) }
+            if !(mine is .Some(p) && p.flow != 0) { continue }
             if skip is .Some(m) { if regex.is_match(m, path) { continue } }
             let (size, mtime) = measure(path)
             if size == 0 || now_s() - mtime < l.settle_s { continue }
@@ -57,8 +60,16 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
     }
     queued += offer_all(l, found)?
     // An unreadable folder has shown nothing yet.
+    if l.waiting && !Jobs.stopping() { nothing_waits(l)? }
     if l.first_look && !Jobs.stopping() && (try { std.sys.Fs.list(l.path)?; true } catch { _ => false }) { looked(l)? }
     queued
+}
+
+/// A new library waits for a person only when there is something to decide about.
+fn nothing_waits(l: Library) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let there = try { std.sys.Fs.list(l.path)?; true } catch { _ => false }
+    if !there || sql"SELECT 1 FROM files WHERE library_id = ${l.id} LIMIT 1".scalar_opt<i64>()?.is_some() { return }
+    let _ = sql"UPDATE libraries SET waiting = 0 WHERE id = ${l.id}".exec()?
 }
 
 /// The files directly inside `dir`; its folders go on the list of those still to visit.
@@ -112,7 +123,10 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
                 std.sys.Stdio.eprintln("scan of ${l.name} failed: ${std.text.show(e)}")
                 0
             } }
-            if n > 0 { std.sys.Stdio.eprintln("${l.name}: $n files queued") }
+            if n > 0 {
+                std.sys.Stdio.eprintln("${l.name}: $n files queued")
+                Jobs.ask_look()
+            }
             last.insert(l.id, now_s())
         }
         if now_s() - swept >= 3600 {
@@ -147,7 +161,9 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
 }
 
 /// What a run came to. `at` is the path to remember the file by.
-pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0 }
+pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0,
+    /// The values of its library, and where the original is kept.
+    used: str = "", kept: str = "" }
 
 /// Properties travel as variables called prop.name while a flow runs.
 pub fn load_props(text: str, mut r: Run) {
@@ -188,7 +204,8 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     for x in [r.temp.clone(), "${r.temp}-private"] { std.sys.Fs.remove_tree(x) ?? () }
     // Asked to come back: neither done nor failed, and nothing to report yet.
     if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, props: kept_props(r), later: r.later } }
-    RunResult { status, reason, at, size, seen, mtime, props: kept_props(r) }
+    let kept = if status == "done" && !r.kept.is_empty() && exists(r.kept) { std.json.encode(KeptOriginal { from: path.clone(), at: r.kept.clone() }) } else { "" }
+    RunResult { status, reason, at, size, seen, mtime, props: kept_props(r), kept }
 }
 
 pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } {
@@ -199,12 +216,13 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
     // Someone may have asked for another flow than the library's, for this once.
     let asked = if file.once != 0 { sql"SELECT name FROM flows WHERE id = ${file.once}".scalar_opt<str>()? ?? "a deleted flow" } else { "" }
-    let doc: Option<str> = if file.once != 0 { flow_to_run(file.once)? } else if lib is .Some(l) { flow_to_run(l.flow_id)? } else { .None }
+    let part = if lib is .Some(l) { part_for(l, file.path) ?? Part {} } else { Part {} }
+    let doc: Option<str> = flow_to_run(if file.once != 0 { file.once } else { part.flow })?
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
     load_props(file.props, mut r)
     let labels = labels_of(file)?
-    if lib is .Some(l) { r.take(l.given, labels) }
+    r.take(part.given, labels)
     r.vars.insert("torrent.labels", labels.clone())
     let out = provide { FileMonitor(file.id, log_path(f, file.id)), SavedFlows } {
         if !asked.is_empty() { Monitor.log("asked for: $asked") }
@@ -214,8 +232,9 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     }
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
+    out.used = values_text(given_for(part.given, labels).0)
     record_surely(file.id, out)
-    film_ran(file, out, asked) catch { e => std.sys.Stdio.eprintln("could not note what ${out.at} holds now: ${std.text.show(e)}") }
+    item_ran(file, out, asked) catch { e => std.sys.Stdio.eprintln("could not note what ${out.at} holds now: ${std.text.show(e)}") }
 }
 
 /// The category and tags of the torrent a file came from. They are kept with the file, because the torrent
@@ -254,6 +273,9 @@ pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails
     let hold = if x.status == "queued" && x.later > 0 { now_s() + x.later * 60 } else { 0 }
     let _ = sql"UPDATE files SET props = $props, hold = $hold WHERE id = $id".exec()?
     let once = sql"SELECT once FROM files WHERE id = $id".scalar_opt<i64>()? ?? 0
+    // A later run keeps the first original, which is the one worth having back.
+    if x.status == "done" { let _ = sql"UPDATE files SET used = ${x.used}, next = 0, kept = CASE WHEN ${x.kept} = '' THEN kept ELSE ${x.kept} END WHERE id = $id".exec()? }
+    if x.status == "failed" || x.status == "cancelled" { let _ = sql"UPDATE files SET next = 0 WHERE id = $id".exec()? }
     if once != 0 && x.status != "queued" { finish_once(id, x)? } else { finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)? }
     if x.status == "done" { raise("file_done", x.at, "") }
     if x.status == "failed" { raise("file_failed", x.at, x.reason) }
@@ -271,4 +293,35 @@ pub fn run_workers(f: Folders, n: u64) needs { sql.Db, std.sys.Fs, std.sys.Proce
         run_workers(f, n - 1)
         std.tasks.Task.join_ok(move one)
     }
+}
+
+/// Puts originals back that someone asked for. On its own: across two disks it takes as long as a copy does.
+pub fn back_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    while !Jobs.stopping() {
+        if Jobs.take_back() is .Some(id) { give_back(id, f) catch { e => std.sys.Stdio.eprintln("could not note an original that was put back: ${std.text.show(e)}") } } else { pause_s(1) }
+    }
+}
+
+pub fn give_back(id: i64, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { sql.Error } {
+    let .Some(x) = file_row(id)? else { return }
+    let k: Option<KeptOriginal> = try { .Some(std.json.decode<KeptOriginal>(x.kept)?) } catch { _ => .None }
+    let .Some(kept) = k else { return }
+    if x.status == "processing" || x.status == "queued" { return }
+    if sql"UPDATE files SET status = 'processing' WHERE id = $id AND status = ${x.status}".exec()? == 0 { return }
+    Jobs.begin(id, x.path)
+    defer Jobs.end(id)
+    Jobs.step(id, "Putting the original back")
+    let why = provide { FileMonitor(id, log_path(f, id)) } { try {
+        put_back(kept, x.path, f.trash)?
+        ""
+    } catch { StepError { message } => message.clone() } }
+    if !why.is_empty() {
+        let _ = sql"UPDATE files SET status = ${x.status}, reason = $why WHERE id = $id".exec()?
+        return
+    }
+    let (size, mtime) = stat_pair(kept.from)
+    // Left alone from now on, or the next scan would convert it again.
+    finish(id, "left", "The original was put back. It is left alone until you run it again.", kept.from, 0, size, mtime)?
+    let _ = sql"UPDATE files SET size_before = $size, kept = '', used = '' WHERE id = $id".exec()?
+    item_ran(x, RunResult { status: "left", reason: "", at: kept.from.clone(), size, seen: size, mtime }, "")?
 }

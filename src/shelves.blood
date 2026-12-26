@@ -19,6 +19,8 @@ pub struct Shelf {
     read: str = "",
     /// Extensions to take, separated by commas; empty takes every file. Only for `name`.
     files: str = "",
+    /// How long its torrents seed.
+    rules: Vec<SeedRule> = [],
 }
 
 /// What the page needs to offer a destination.

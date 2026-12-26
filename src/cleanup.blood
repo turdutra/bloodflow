@@ -96,6 +96,7 @@ pub fn clean_up(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.S
     let gone: u64 = 0
     for l in libraries()? { gone += forget_gone(l, now)? }
     let logs = drop_logs(f)?
+    drop_pics(f)?
     let limit = now - LOOKUPS_S
     let _ = sql"DELETE FROM lookups WHERE saved < $limit".exec()?
     if gone + logs > 0 { std.sys.Stdio.eprintln("clean-up: forgot $gone files that have been gone for a month, and removed $logs logs") }

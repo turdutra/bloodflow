@@ -100,13 +100,48 @@ pub fn tidy_trouble(root: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.E
 
 @derive(sql.Row) struct Kept { hash: str }
 
+/// A folder such as `1080p` or `Kids` only sorts the films inside it, and is none itself.
+fn only_sorts(root: str, name: str, tv: bool) -> bool needs { std.sys.Fs } {
+    if !split_id(name).1.is_empty() || guess_name(name).year > 0 || find_season(name).is_some() || beside(name) { return false }
+    let folders: u64 = 0
+    for e in (std.sys.Fs.list(std.path.join(root, name)) ?? []) {
+        if e.name.starts_with(".") { continue }
+        // Two loose films with a year each are sorted here as well; anything else beside a film belongs to it.
+        if e.kind is .File && list_has(VIDEO, extension(e.name)) && (tv || guess_name(stem(e.name)).year == 0) { return false }
+        if !(e.kind is .Dir) { continue }
+        if disc(e.name) || beside(e.name) || lower(e.name) == "bdmv" || lower(e.name) == "video_ts" || lower(e.name) == "specials" || (tv && find_season(e.name).is_some()) { return false }
+        folders += 1
+    }
+    folders > 0
+}
+
+/// Every folder whose entries are films or series: the library's own, and those that only sort them.
+fn tidy_roots(root: str, tv: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [root.clone()]
+    let at: u64 = 0
+    while at < out.len() && out.len() < 1000 {
+        let dir = out[at].clone()
+        for e in (std.sys.Fs.list(dir) ?? []) { if e.kind is .Dir && !e.name.starts_with(".") && only_sorts(dir, e.name, tv) { out.push(std.path.join(dir, e.name)) } }
+        at += 1
+    }
+    out
+}
+
+/// A title someone corrected on the library's page holds here too.
+fn told_title(s: TorrentSettings, kind: str, root: str, files: Vec<TorrentFile>) -> Option<Match> needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = shelf(kind, s) else { return .None }
+    let .Some(l) = libraries()?.find({ y => y.id == x.library }) else { return .None }
+    for f in files { if list_has(VIDEO, extension(f.name)) { if title_fix(l.id, name_item(l.kind, no_slash(l.path), std.path.join(root, f.name), Map.new<str, str>()).grp)? is .Some(m) { return .Some(m) } } }
+    .None
+}
+
 /// Looks through one library and stores a preview for each entry.
 pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let s = torrent_settings()?
-    let root = library_for(kind, s)
+    let base = library_for(kind, s)
     let how = if shelf(kind, s) is .Some(x) { x.how.clone() } else { "" }
     if how == "name" { fail step_error("only a library whose titles are looked up can be tidied") }
-    let trouble = tidy_trouble(root)?
+    let trouble = tidy_trouble(base)?
     if !trouble.is_empty() { fail StepError { message: trouble } }
     let folder = std.path.join(f.temp, "tidy")
     std.sys.Fs.remove_tree(folder) ?? ()
@@ -114,18 +149,30 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     let linked = linked_targets()?
     let now = now_s()
     let seen: u64 = 0
+    let _ = try { std.sys.Fs.list(base)? } catch { e => fail io_step(e, "could not read $base") }
+    let roots = tidy_roots(base, how == "series")
+    for root in roots { seen += check_entries(kind, how, root, base, roots, linked, s, now, folder)? }
+    // An entry that was renamed keeps its row, so it can be undone.
+    let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
+    seen
+}
+
+fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, linked: Set<str>, s: TorrentSettings, now: i64, folder: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+    let seen: u64 = 0
+    // Below the library's folder the rest of the path tells two folders with one name apart.
+    let before = if root == base { "" } else { "${root[base.len() + 1..root.len()].clone()}/" }
     let entries = try { std.sys.Fs.list(root)? } catch { e => fail io_step(e, "could not read $root") }
     let loose = [e.name.clone() for e in entries if e.kind is .File]
     for e in entries {
         if Jobs.stopping() { return seen }
-        if e.name.starts_with(".") { continue }
+        if e.name.starts_with(".") || roots.contains(std.path.join(root, e.name)) { continue }
         let single = e.kind is .File
         if !single && !(e.kind is .Dir) { continue }
         // A loose video brings the loose files named after it; other loose files are not entries.
         if single && !list_has(VIDEO, extension(e.name)) { continue }
         seen += 1
         if seen % 20 == 0 { Jobs.torrent_note("Looking through the library: $seen entries so far.") }
-        let row = TorrentRow { hash: "lib-$kind-${hex_name(e.name)}", name: e.name.clone(), labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: root.clone(), origin: "lib" }
+        let row = TorrentRow { hash: "lib-$kind-${hex_name("$before${e.name}")}", name: e.name.clone(), labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: root.clone(), origin: "lib" }
         // Renamed before and not undone, or interrupted half way: offer the undo, plan nothing new.
         if !moves_of(row.hash)?.is_empty() {
             let _ = sql"UPDATE torrents SET status = 'linked', checked = $now, message = CASE status WHEN 'linked' THEN message ELSE 'renaming was interrupted; undo puts the names back' END WHERE rowid = ${torrent_at(row.hash)?}".exec()?
@@ -137,7 +184,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
             if single { for other in loose { if other != e.name && !list_has(VIDEO, extension(other)) && named_after(other, e.name) { for x in entry_files(root, other)? { files.push(x.clone()) } } } }
             ""
         } catch { StepError { message } => message.clone() }
-        if why.is_empty() { for x in files { if linked.contains(std.path.join(root, x.name)) { why = "this came from a torrent; undo it on the Torrents page to change it" } } }
+        if why.is_empty() { for x in files { if linked.contains(std.path.join(root, x.name)) { why = "this came from a torrent; undo that torrent to change it" } } }
         if !why.is_empty() {
             row.status = "skipped"
             row.message = why
@@ -146,12 +193,11 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
         }
         row.files = std.json.encode(files)
         let fix = torrent_fix(row.hash)?
-        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else { identify_entry(e.name, single, how == "series", s, folder)? }
+        let told = told_title(s, kind, root, files)?
+        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else if told is .Some(y) { (y.clone(), "") } else { identify_entry(e.name, single, how == "series", s, folder)? }
         judge(mut row, files, s, fix, m, unsure)
         store(row)?
     }
-    // An entry that was renamed keeps its row, so it can be undone.
-    let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
     seen
 }
 

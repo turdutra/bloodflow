@@ -38,6 +38,7 @@ pub fn main() -> u8 {
                 // 4 MB of database pages in memory instead of 16: with 50,000 files it was just as fast.
                 sql.sqlite.Sqlite.pragma_exec("cache_size = -4000")?
                 let _ = sql.migrate(migrations())?
+                move_shelves()?
                 put_setting("about", std.json.encode(here))?
                 // The database holds keys and password hashes. A folder from elsewhere keeps its own rights.
                 for end in ["", "-wal"] { let _ = capture("chmod", ["600", "${std.path.join(f.data, "bloodflow.db")}$end"], 60) ?? "" }
@@ -64,13 +65,17 @@ pub fn main() -> u8 {
                         let q = fork { torrent_loop(f) }
                         let h = fork { assistant_loop(f) }
                         let m = fork { models_loop(f) }
-                        let v = fork { films_loop(f) }
+                        let v = fork { items_loop(f) }
+                        let p = fork { pics_loop(f) }
+                        let b = fork { back_loop(f) }
                         let l = fork { login_loop() }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
                             std.tasks.Task.join_ok(move w)
                             std.tasks.Task.join_ok(move l)
+                            std.tasks.Task.join_ok(move b)
+                            std.tasks.Task.join_ok(move p)
                             std.tasks.Task.join_ok(move v)
                             std.tasks.Task.join_ok(move m)
                             std.tasks.Task.join_ok(move h)

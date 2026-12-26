@@ -9,16 +9,18 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 ## What it does
 
 - **Flows** with about 160 steps for video, audio, images, comics, PDFs, files, scripts, notifications, Radarr, Sonarr, Plex, Jellyfin and Emby.
-- **Import from FileFlows.** Export your flows there, then choose the .json or .zip files under **Automation > Flows > Import**, sub-flows included. Common steps are converted, and the page lists what needs a look. Other steps are replaced by one that stops the flow with an error, so nothing is skipped unnoticed.
-- **Old files or only new ones.** For each library you choose whether what is already there is converted too. You can change your mind later.
+- **Import from FileFlows.** Export your flows there, then choose the .json or .zip files under **Flows > Import**, sub-flows included. Common steps are converted, and the page lists what needs a look. Other steps are replaced by one that stops the flow with an error, so nothing is skipped unnoticed.
+- **Your libraries, as you know them from Radarr and Jellyfin.** Films and series show their posters, photos and videos small pictures of themselves. Under each stands its resolution, the languages of sound and subtitles, and where it is on its way: seeding, waiting, converting, done.
+- **A new library asks before it starts.** Try three files first, start with everything, or only take what comes from now on. An original can be put back for as long as the trash keeps it.
+- **A flow for each kind of file.** One library can send videos through one flow and photos through another, and leave the rest alone.
 - **One flow, several libraries.** Write `{size}` in a step, and each library fills in its own number. A default in the flow counts where a library gives none. Typing `{` offers the variables there are, and the editor lists where each one is used. It can give other numbers to downloads with a certain qBittorrent category or tag, such as `4k`.
 - **Paths you need not remember.** Wherever a folder or file on the server is asked for, a list opens: click through it, or type the first letters.
 - **Careful replacing.** A new file is decoded from start to end, or compared packet by packet if nothing was encoded, before it takes its place. Originals go to a trash folder.
 - **Colours are kept.** 10-bit and HDR films stay that way. Films whose colours exist only in Dolby Vision (profile 5) are refused with a clear reason, because converting would spoil them; the step "Only in Dolby Vision" lets a flow pass them by.
 - **A sandbox for untrusted files.** FFmpeg and every other program that opens your files sees that file and a work folder, and nothing else: no library, no saved keys, no network. It works in an ordinary container, without extra rights.
-- **Torrents.** Finished downloads from qBittorrent get clean names in your library as hard links, and keep seeding. Rules per tracker, category or tag decide how long.
+- **Torrents.** A library can take the finished downloads of a qBittorrent category or tag. They get clean names as hard links, and keep seeding for as long as you set for their tracker.
 - **Tidying** an existing library, always with a preview, and with undo.
-- **A list of your films** with their resolution and the languages of sound and subtitles. Find the ones without the subtitles you want, and run any flow on just those.
+- **Missing subtitles stand out.** Say which language you want, and films without it are marked. Choose them, and run any flow on just those.
 - **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.
 - **On your phone too.** Everything fits a small screen, and a flow shows as a list of steps you can adjust. Open it by an `https` address and choose **Settings > Install as an app** to put it on your home screen.
@@ -26,15 +28,14 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 
 A fresh server uses about 14 MB of memory when idle, of which 5 MB is its own and the rest is the program file. FileFlows used about 150 MB on the same machine, measured the same way on 23 December 2026. With 50,000 files in its libraries it uses about 18 MB, and the first scan takes about 5 seconds.
 
-## Custom torrent destinations
+## Torrents
 
-Under **Torrents > Settings > Destinations**, add a destination for each group of downloads. Existing movie and TV folders carry over. The first matching category or tag wins, so put specific destinations above broader ones. Unmatched torrents stay in qBittorrent.
+Connect qBittorrent under **Settings > qBittorrent**. Then open the settings of a library, choose **Take torrents from qBittorrent**, and enter its category or tag; the ones you have are offered. Each category goes to one library, and a tag counts before a category. What no library takes is listed on the first page. Settings from earlier versions move into libraries by themselves.
 
-For example, create **Audiobooks**, enter the tag `audiobooks` and deliver to another folder, such as `/media/library/audiobooks`, which has to exist. Films and series are delivered to one of your libraries instead, whose flow then runs on them. The folder must be on the same filesystem as the downloads for hard links to work. Choose **Use the name of the download**. This works without TMDb.
-
-- To keep each download together with its subfolders, leave the input patterns blank and use `{torrent}/{path}`.
-- To sort by author, try the input pattern `{author} - {title} ({year})*` and the output `{author}/{title} ({year})/{path}`. A track called `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. Use **Try it on a name** to preview the result. A name that matches none of your patterns waits for review.
-- To limit files, enter extensions such as `mp3,m4b,jpg`. Leave this blank to include all non-hidden files. You can define your own fields such as `{publisher}` or `{volume}` in the input pattern and reuse them in the output.
+- **How long they seed** is set per tracker, in each library. A tracker without a limit keeps seeding, and what came from it is not converted until then. For one torrent, the tags `bf-keep` and `bf-now` in qBittorrent decide.
+- **Audiobooks, books and other downloads** get a library as well, without a flow if they should stay as they are.
+- **The library's folder must be on the same filesystem as the downloads**, or hard links cannot work.
+- **Names.** Films and series are looked up on TMDb, which needs a free key. Everything else keeps the name of its download, or is sorted by a pattern of yours, under **How the files are named**: with the pattern `{author} - {title} ({year})*` and the name `{author}/{title} ({year})/{path}`, the track `01.mp3` in `Frank Herbert - Dune (1965) [MP3]` becomes `Frank Herbert/Dune (1965)/01.mp3`. A name that fits none of your patterns waits for you.
 
 ## Install on TrueNAS or with Docker
 

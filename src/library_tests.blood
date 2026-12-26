@@ -1,0 +1,280 @@
+/// A library with several flows, where its files stand, and what can be done with them.
+namespace bloodflow
+
+fn named(kind: str, path: str) -> str {
+    let n = name_item(kind, "/lib", path, Map.new<str, str>())
+    "${n.title}|${n.year}|${n.season}x${n.episode}|${n.tmdb}|${n.grp}"
+}
+
+test "files are called what a person would look for" {
+    assert named("films", "/lib/1080p/The Film (2020) [tmdbid-7]/The Film (2020) [tmdbid-7].mkv") == "The Film|2020|0x0|7|film|2020"
+    assert named("films", "/lib/The.Film.2020.1080p-GRP/the.film.mkv") == "The Film|2020|0x0||film|2020"
+    // Loose in a folder that is not about one film.
+    assert named("films", "/lib/720p/Other.Film.1999.x264.mkv") == "Other Film|1999|0x0||otherfilm|1999"
+    assert named("films", "/lib/Best of 2010/Other Film (1999).mkv") == "Other Film|1999|0x0||otherfilm|1999"
+    // What lies beside a film belongs to it.
+    assert named("films", "/lib/The Film (2020)/Extras/Making of.mkv") == "The Film|2020|0x0||film|2020"
+    assert named("series", "/lib/A Show (2019)/Season 02/A Show S02E05.mkv") == "A Show|2019|2x5||ashow|2019"
+    assert named("series", "/lib/A.Show.S01.1080p-GRP/a.show.s01e03.mkv") == "A Show|0|1x3||ashow|0"
+    assert named("series", "/lib/A Show (2019)/Specials/A Show S00E01.mkv") == "A Show|2019|0x1||ashow|2019"
+    assert named("videos", "/lib/2019/Snow_day.mov") == "Snow day|0|0x0||/lib/2019/Snow_day.mov"
+    assert named("films", "/lib/IMG_1.jpg") == "IMG_1.jpg|0|0x0||/lib/IMG_1.jpg"
+    assert named("music", "/lib/Someone/Album/CD 2/01 Song.flac") == "Album|0|0x0||/lib/Someone/Album"
+    let tags = Map.new<str, str>()
+    for x in [("album", "Dune"), ("artist", "Frank Herbert"), ("date", "1965-08"), ("track", "3/12")] { tags.insert(x.0.clone(), x.1.clone()) }
+    let n = name_item("audiobooks", "/lib", "/lib/part3.mp3", tags)
+    assert n.title == "Dune" && n.artist == "Frank Herbert" && n.year == 1965 && n.episode == 3 && n.grp == "dune|frankherbert"
+    assert name_item("audiobooks", "/lib", "/lib/Dune/part3.mp3", tags).grp == "/lib/Dune"
+}
+
+test "each kind of file goes through its own flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        for x in ["a.txt", "b.log", "c.md", "d.pdf"] { write_file(t.join("lib/$x")?, "x")? }
+        let say = chain([node("a", "input.file", []), node("b", "prop.set", [("name", "by"), ("value", "{who}")])])
+        let one = save_flow(FlowRow { name: "one", doc: std.json.encode(say) })?
+        let more: Vec<Part> = [Part { extensions: "log", flow: one, given: "who = logs" }, Part { extensions: "md" }]
+        let unclear: Vec<Part> = [Part { extensions: "log", given: "nonsense" }]
+        let l = Library { name: "mixed", path: t.join("lib")?, flow_id: one, extensions: "txt", given: "who = texts", settle_s: 0, kind: "other", more: std.json.encode(more) }
+        assert check_parts(l) == "" && check_parts(Library { extensions: "txt, LOG", ..l.clone() }).contains(".log is in two lists") && check_parts(Library { extensions: "", ..l.clone() }).contains("needs its extensions")
+        assert check_parts(Library { more: "{", ..l.clone() }) != "" && check_parts(Library { torrents: "[1]", ..l.clone() }) != ""
+        assert check_parts(Library { more: std.json.encode(unclear), ..l.clone() }).contains("name = value")
+        let id = save_library(l)?
+        let _ = scan(as_saved(id)?, f)?
+        while claim()? is .Some(x) { process(x, f)? }
+        let got = files("done")?
+        // The one without a flow is shown, and left as it is.
+        assert got.len() == 2 && got.any({ x => x.path.ends_with("a.txt") && x.props.contains("texts") && x.used == "who = texts" }) && got.any({ x => x.path.ends_with("b.log") && x.props.contains("logs") })
+        // The two that ran are known already.
+        assert look_through(as_saved(id)?, f)? == 1
+        let page = library_page(ItemFilter { library: id }, false)?
+        assert std.text.join([c.name.clone() for c in page.cards], " ") == "a.txt b.log c.md" && page.outside == "pdf 1"
+        assert page.stages == [0, 0, 0, 0, 3] && page.subs == [0, 0, 2, 1]
+        assert converts(as_saved(id)?, t.join("lib/a.txt")?) && !converts(as_saved(id)?, t.join("lib/c.md")?) && covers(as_saved(id)?, t.join("lib/c.md")?) && !covers(as_saved(id)?, "/elsewhere/a.txt")
+
+        // Another value later on is worth a word, for what was converted before.
+        let _ = save_library(Library { given: "who = others", ..as_saved(id)? })?
+        let v = item_view(page.cards[0].id)? ?? fail_view()
+        assert v.stale.len() == 1 && v.stale[0].text == "It was converted with who texts. Its library now asks for who others."
+        assert (item_view(page.cards[1].id)? ?? fail_view()).stale.is_empty()
+        assert ask_items(ItemAsk { flow: 0, ids: [page.cards[0].id, page.cards[2].id] })? == 1
+    }
+}
+
+fn fail_view() -> ItemView { ItemView { card: card_of([blank_item()], ""), items: [], torrents: [], stale: [], fixed: false } }
+fn blank_item() -> Item { Item { id: 0, path: "", library_id: 0, ext: "", size: 0, mtime: 0, lines: 0, width: 0, height: 0, codec: "", seconds: 0, audio: "", subs: "", pictures: "", problem: "", title: "", year: 0, artist: "", season: 0, episode: 0, tmdb: "", grp: "", pic: 0, ran: "", ran_status: "", ran_reason: "", ran_at: 0, file_id: 0, status: "", reason: "", before: 0, after: 0, finished: 0, once: 0, used: "", kept: "", hash: "", told: "", labels: "", stage: 4, sub: 3 } }
+
+test "a library shows where each film stands, the most urgent file first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let lib = t.join("lib")?
+        for x in ["Show (2019)/Season 1/Show S01E01.mkv", "Show (2019)/Season 1/Show S01E02.mkv", "Show (2019)/Season 1/Show S01E03.mkv", "Other (2001)/Other S01E01.mkv", "Seeds (2002)/Seeds S01E01.mkv", "Gone (2003)/Gone S01E01.mkv"] { write_file("$lib/$x", "x")? }
+        let shelves: Vec<Shelf> = [Shelf { id: "dtv", name: "", labels: "tv", how: "series", naming: "{title}/S{season}E{episode}" }]
+        let id = save_library(Library { name: "series", path: lib.clone(), flow_id: 1, settle_s: 0, extensions: "mkv", kind: "series", torrents: std.json.encode(shelves) })?
+        assert look_through(as_saved(id)?, f)? == 6
+        for x in [("Show (2019)/Season 1/Show S01E01.mkv", "done"), ("Show (2019)/Season 1/Show S01E02.mkv", "failed"), ("Show (2019)/Season 1/Show S01E03.mkv", "queued"), ("Other (2001)/Other S01E01.mkv", "processing")] {
+            let _ = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, size_after, added, reason) VALUES($id, ${"$lib/${x.0}"}, ${x.1}, 1, 1, 100, 40, 1, ${if x.1 == "failed" { "broken" } else { "" }})".exec()?
+        }
+        for x in [("h1", "Seeds (2002)/Seeds S01E01.mkv", "seeding: ratio 0.50 of 1.00"), ("h2", "Gone (2003)/Gone S01E01.mkv", "waiting for its flow: 0 of 1 done")] {
+            store(TorrentRow { hash: x.0.clone(), name: x.0.clone(), labels: "tv", kind: "dtv", status: "linked", message: x.2.clone(), title: "", year: 0, tmdb: "", plan: "", checked: 1 })?
+            let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES(${x.0}, '/dl', ${"$lib/${x.1}"}, 1, 1, 1)".exec()?
+        }
+        let _ = sql"UPDATE torrents SET stage = 'transcode' WHERE hash = 'h2'".exec()?
+        store(TorrentRow { hash: "h3", name: "Unclear", labels: "tv", kind: "dtv", status: "review", message: "its title is only a guess", title: "", year: 0, tmdb: "", plan: "", checked: 1 })?
+        store(TorrentRow { hash: "h4", name: "Not for us", labels: "games", kind: "", status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: 1 })?
+        let page = library_page(ItemFilter { library: id }, false)?
+        assert std.text.join(["${c.title} ${c.stage}" for c in page.cards], ", ") == "Gone 2, Other 3, Seeds 1, Show 0"
+        assert page.stages == [1, 1, 1, 1, 0] && page.torrents.len() == 1 && page.torrents[0].name == "Unclear"
+        let show = page.cards[3].clone()
+        assert show.files == 3 && show.done == 1 && show.reason == "broken" && show.season == 1 && show.episode == 2 && show.before == 100 && show.after == 40
+        assert library_page(ItemFilter { library: id, stage: SEEDS }, false)?.cards[0].told == "seeding: ratio 0.50 of 1.00"
+        assert library_page(ItemFilter { library: id, find: "gone" }, false)?.found == 1 && library_page(ItemFilter { library: id + 1 }, false)?.total == 0
+        assert (item_view(show.id)? ?? fail_view()).items.len() == 3 && (item_view(page.cards[2].id)? ?? fail_view()).torrents.len() == 1
+
+        // A corrected title holds, also after the next look.
+        assert correct_title(show.id, Match { title: "The Right Show", year: 2018, tmdb: "5" })?
+        let _ = sql"UPDATE items SET mtime = 0".exec()?
+        let _ = look_through(as_saved(id)?, f)?
+        let x = item(show.id)? ?? blank_item()
+        assert x.title == "The Right Show" && x.year == 2018 && x.tmdb == "5" && x.pic == 0
+        assert correct_title(show.id, Match { title: "", year: 0, tmdb: "" })? && look_through(as_saved(id)?, f)? == 3 && (item(show.id)? ?? blank_item()).title == "Show"
+    }
+}
+
+test "a new library waits, tries three, and starts when told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        for i in 0..6 { write_file(t.join("lib/$i.txt")?, "x")? }
+        std.sys.Fs.make_dir_all(t.join("empty")?)?
+        let flow = save_flow(FlowRow { name: "one", doc: std.json.encode(chain([node("a", "input.file", [])])) })?
+        let id = save_library(Library { name: "new", path: t.join("lib")?, flow_id: flow, settle_s: 0, waiting: true })?
+        // Nothing in it means nothing to decide about.
+        let bare = save_library(Library { name: "bare", path: t.join("empty")?, flow_id: flow, settle_s: 0, waiting: true })?
+        assert scan(as_saved(id)?, f)? == 6 && scan(as_saved(bare)?, f)? == 0
+        assert as_saved(id)?.waiting && !as_saved(bare)?.waiting && claim()?.is_none()
+        assert start_library(id, "try")? == 3
+        let n: u64 = 0
+        while claim()? is .Some(x) {
+            process(x, f)?
+            n += 1
+        }
+        assert n == 3 && files("queued")?.len() == 3
+        // One that waits can go before the others.
+        let last = files("queued")?[0].id
+        assert start_library(id, "all")? == 1 && set_next(last)? == 1
+        let .Some(first) = claim()? else { fail std.NotFound {} }
+        assert first.id == last
+        assert start_library(id, "new")? == 1 && files("left")?.len() == 2 && as_saved(id)?.only_new
+    }
+}
+
+test "an original can be put back, and what replaced it is kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        write_file(t.join("lib/a.txt")?, "the original")?
+        // Makes another file of it, with another extension.
+        let flow = save_flow(FlowRow { name: "one", doc: std.json.encode(chain([node("a", "input.file", []), node("b", "tool.script", [("language", "sh"), ("code", "echo made > \"$$BF_TEMP/x.log\"; echo \"file:$$BF_TEMP/x.log\"")]), node("c", "file.replace", [])])) })?
+        let id = save_library(Library { name: "l", path: t.join("lib")?, flow_id: flow, settle_s: 0, kind: "other" })?
+        let _ = scan(as_saved(id)?, f)?
+        let _ = look_through(as_saved(id)?, f)?
+        let .Some(x) = claim()? else { fail std.NotFound {} }
+        process(x, f)?
+        let made = files("done")?[0].clone()
+        assert made.path == t.join("lib/a.log")? && !exists(t.join("lib/a.txt")?) && made.kept.contains("trash")
+        give_back(made.id, f)?
+        assert std.sys.Fs.read_text(t.join("lib/a.txt")?)? == "the original" && !exists(t.join("lib/a.log")?) && std.sys.Fs.read_text(t.join("data/trash/a.log")?)?.contains("made")
+        let back = files("left")?[0].clone()
+        assert back.path == t.join("lib/a.txt")? && back.kept.is_empty() && back.reason.contains("put back") && scan(as_saved(id)?, f)? == 0
+        assert sql"SELECT path FROM items".scalar<str>()? == t.join("lib/a.txt")?
+
+        // Without the original in the trash, nothing is touched.
+        let _ = set_queued(back.id)?
+        let .Some(y) = claim()? else { fail std.NotFound {} }
+        process(y, f)?
+        for e in std.sys.Fs.list(f.trash)? { if e.name.ends_with(".txt") { std.sys.Fs.remove(std.path.join(f.trash, e.name))? } }
+        give_back(back.id, f)?
+        assert exists(t.join("lib/a.log")?) && files("done")?[0].reason.contains("no longer in the trash")
+    }
+}
+
+test "small pictures are made of posters, frames and photos" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        std.sys.Fs.make_dir_all(t.join("lib/With (2020)")?)?
+        std.sys.Fs.make_dir_all(t.join("photos")?)?
+        for x in [("lib/With (2020)/poster.jpg", "red:size=500x750"), ("photos/a.png", "blue:size=900x500"), ("photos/b.jpg", "green:size=300x900")] { let _ = capture("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=${x.1}", "-frames:v", "1", t.join(x.0)?], 30)? }
+        make_film(t.join("lib/With (2020)/With (2020).mkv")?, "640x360", ["eng"], [])?
+        make_film(t.join("lib/Without (2021).mkv")?, "640x360", ["eng"], [])?
+        write_file(t.join("lib/Broken (2022).mkv")?, "not a film")?
+        let films = save_library(Library { name: "films", path: t.join("lib")?, flow_id: 0, settle_s: 0, extensions: "mkv", kind: "films" })?
+        let photos = save_library(Library { name: "photos", path: t.join("photos")?, flow_id: 0, settle_s: 0, extensions: "jpg,png", kind: "photos" })?
+        for l in libraries()? { let _ = look_through(l, f)? }
+        for l in [films, photos] { for c in library_page(ItemFilter { library: l }, false)?.cards { make_pic(c.id, false, f) } }
+        let seen: Vec<str> = []
+        for l in [films, photos] { for c in library_page(ItemFilter { library: l }, false)?.cards { seen.push("${c.name} ${if c.pic > 0 { size_text(pic_path(f, c.id, false))? } else { "none" }}") } }
+        assert std.text.join(seen, ", ") == "Broken (2022).mkv none, With (2020).mkv 342x514, Without (2021).mkv 342x514, a.png 320x320, b.jpg 320x320"
+        // The first picture of a photo also tells its size. A large one is made when someone opens it.
+        let a = library_page(ItemFilter { library: photos }, false)?.cards[0].clone()
+        assert (item(a.id)? ?? blank_item()).width == 900
+        assert pic_states(PicWish { ids: [a.id], big: true }, f)?[0].pic == 0 && (Jobs.take_pic() ?? (0, false)) == (a.id, true)
+        make_pic(a.id, true, f)
+        assert size_text(pic_path(f, a.id, true))? == "1600x889" && pic_states(PicWish { ids: [a.id], big: true }, f)?[0].pic > 0
+        delete_library(photos)?
+        drop_pics(f)?
+        assert !exists(pic_path(f, a.id, false)) && !exists(pic_path(f, a.id, true)) && std.sys.Fs.list(t.join("data/pics")?)?.len() == 2
+    }
+}
+
+test "folders that only sort films are looked into when tidying" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        for x in ["1080p/Some.Film.2020.1080p-GRP/some.film.mkv", "720p/Other.Film.1999.mkv", "720p/Third Film (2001)/x.mkv", "Set/CD1/a.mkv", "Fourth.Film.2004/f.mkv"] { write_file(t.join("lib/$x")?, "x")? }
+        let id = save_library(Library { name: "films", path: t.join("lib")?, flow_id: 0, settle_s: 0, extensions: "mkv", kind: "films" })?
+        assert tidy_roots(t.join("lib")?, false).len() == 3
+        let _ = look_through(as_saved(id)?, f)?
+        // Titles a person chose need no looking up, and there is no key here.
+        for c in library_page(ItemFilter { library: id }, false)?.cards { assert correct_title(c.id, Match { title: c.title.clone(), year: if c.year == 0 { 2010 } else { c.year.to_u64() }, tmdb: "" })? }
+        assert check_library("lib$id", f)? == 5
+        let to = [std.json.decode<Plan>(x.plan)?.links[0].to.clone() for x in previews("lib")? if x.status == "ready"]
+        to.sort()
+        assert std.text.join(to, ", ") == "Fourth Film (2004)/Fourth Film (2004).mkv, Other Film (1999)/Other Film (1999).mkv, Some Film (2020)/Some Film (2020).mkv, Third Film (2001)/Third Film (2001).mkv, a (2010)/a (2010).mkv"
+        for x in previews("lib")? { if x.status == "ready" { assert link_torrent(x.hash, torrent_settings()?)? } }
+        assert exists(t.join("lib/1080p/Some Film (2020)/Some Film (2020).mkv")?) && exists(t.join("lib/720p/Other Film (1999)/Other Film (1999).mkv")?) && !exists(t.join("lib/1080p/Some.Film.2020.1080p-GRP")?)
+        for x in previews("lib")? { if x.status == "linked" { assert undo_torrent(x.hash, torrent_settings()?)? } }
+        assert exists(t.join("lib/1080p/Some.Film.2020.1080p-GRP/some.film.mkv")?) && exists(t.join("lib/720p/Other.Film.1999.mkv")?)
+    }
+}
+
+test "posters come from TMDb when none lies beside the film" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        for _ in 0..100 { if !exists(t.join("port")?) { std.tasks.sleep(std.time.millis(100)) ?? () } }
+        s.tmdb_url = "http://127.0.0.1:${std.sys.Fs.read_text(t.join("port")?)?}/3"
+        put_setting("torrents", std.json.encode(s))?
+        make_film(t.join("lib/movies/Film.One.2020.mkv")?, "320x240", ["eng"], [])?
+        make_film(t.join("lib/movies/Nobody Knows This (1990).mkv")?, "320x240", ["eng"], [])?
+        make_film(t.join("lib/tv/Show Name/Show Name S01E01.mkv")?, "320x240", ["eng"], [])?
+        let films = save_library(Library { name: "films", path: t.join("lib/movies")?, flow_id: 0, settle_s: 0, extensions: "mkv", kind: "films" })?
+        let shows = save_library(Library { name: "shows", path: t.join("lib/tv")?, flow_id: 0, settle_s: 0, extensions: "mkv", kind: "series" })?
+        for l in libraries()? { let _ = look_through(l, f)? }
+        let all = library_page(ItemFilter { library: films }, false)?.cards
+        for c in all { make_pic(c.id, false, f) }
+        // Green like the poster, and not a frame.
+        let one = item(all[0].id)? ?? blank_item()
+        assert one.title == "Film One" && one.tmdb == "11" && one.pic > 0 && size_text(pic_path(f, one.id, false))? == "342x514"
+        let dot = capture("ffmpeg", ["-v", "error", "-i", pic_path(f, one.id, false), "-frames:v", "1", "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-"], 30)?
+        assert dot.len() == 1 && dot.byte(0) > 60 && dot.byte(0) < 110
+        // Without a sure match a frame does, and an odd path from the service is not followed.
+        assert (item(all[1].id)? ?? blank_item()).pic > 0 && (item(all[1].id)? ?? blank_item()).tmdb == ""
+        let show = library_page(ItemFilter { library: shows }, false)?.cards[0].clone()
+        make_pic(show.id, false, f)
+        assert (item(show.id)? ?? blank_item()).pic > 0 && (item(show.id)? ?? blank_item()).year == 2015
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert log.contains("GET picture None") && !log.contains("passwd")
+    }
+}
+
+test "photos of one torrent are one album" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        for x in ["Trip/1.jpg", "Trip/2.jpg", "3.jpg"] { write_file(t.join("lib/$x")?, "x")? }
+        store(TorrentRow { hash: "h", name: "Trip to Lisbon", labels: "", kind: "p", status: "linked", message: "seeding: ratio 0.10 of 1.00", title: "", year: 0, tmdb: "", plan: "", checked: 1 })?
+        for x in ["1", "2"] { let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('h', '/dl', ${t.join("lib/Trip/$x.jpg")?}, 1, 1, 1)".exec()? }
+        let id = save_library(Library { name: "photos", path: t.join("lib")?, flow_id: 0, settle_s: 0, extensions: "jpg", kind: "photos" })?
+        let _ = look_through(as_saved(id)?, f)?
+        let all = library_page(ItemFilter { library: id }, false)?.cards
+        assert all.len() == 2 && all[0].title == "3.jpg" && all[1].title == "Trip to Lisbon" && all[1].files == 2 && all[1].stage == SEEDS
+        let v = item_view(all[1].id)? ?? fail_view()
+        assert v.items.len() == 2 && (item_view(v.items[1].id, true)? ?? fail_view()).items.len() == 1
+    }
+}

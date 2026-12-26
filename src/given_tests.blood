@@ -38,7 +38,7 @@ test "values are kept with the library and reach its flow" {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
         provide { sql.sqlite.Open(t.join("x.db")?, .{}) } {
-            sql.migrate(migrations())?
+            let _ = sql.migrate(migrations())?
             let id = save_library(Library { name: "films", path: t.path(), flow_id: 1, given: "size = 720" })?
             assert libraries()?[0].given == "size = 720"
             let _ = save_library(Library { given: "size = 1080", ..libraries()?[0].clone() })?

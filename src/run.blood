@@ -59,6 +59,8 @@ pub struct Run {
     used: bool,
     /// A flow run by another one has ended both.
     finished: bool,
+    /// Where the trash keeps the original, once a step has replaced it.
+    kept: str,
 }
 
 /// Several steps ask about the same file; ffprobe runs again only when it is another one or has changed.
@@ -104,7 +106,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         guard: Guard { folders: [], except: [] },
         reads: [],
         later: 0,
-        seen: .None, given: [], defaults: Map.new<str, str>(), used: false, finished: false,
+        seen: .None, given: [], defaults: Map.new<str, str>(), used: false, finished: false, kept: "",
     }
 }
 

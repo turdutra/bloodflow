@@ -1,0 +1,108 @@
+/// What a file in a library is called: the title, the year and the number a person would look for.
+namespace bloodflow
+
+const IMAGES: str = "jpg,jpeg,png,webp,gif,bmp,tif,tiff,heic,heif,avif,cr2,cr3,nef,dng,arw,orf,rw2"
+const SOUNDS: str = "mp3,m4a,m4b,flac,ogg,opus,wav,aac,wma,aiff,ape"
+const BOOKS: str = "epub,pdf,azw3,mobi,cbz,cbr,cb7,fb2,djvu"
+
+/// Files with the same `grp` are one picture on the page: the episodes of a series, the songs of an album, or the
+/// versions of a film.
+@derive(Eq, Show)
+pub struct ItemName { title: str, year: i64 = 0, artist: str = "", season: i64 = 0, episode: i64 = 0, tmdb: str = "", grp: str }
+
+/// video, image, sound, book or other.
+pub fn sort_of(path: str) -> str {
+    let e = extension(path)
+    if list_has(VIDEO, e) { "video" } else if list_has(IMAGES, e) { "image" } else if list_has(SOUNDS, e) { "sound" } else if list_has(BOOKS, e) { "book" } else { "other" }
+}
+
+/// Folders whose files belong to what they lie beside.
+fn beside(dir: str) -> bool {
+    let w = words(dir)
+    if w.is_empty() || w.len() > 3 { return false }
+    for x in ["extras", "featurettes", "featurette", "trailers", "trailer", "interviews", "scenes", "bonus", "sample", "samples"] { if w.contains(x) { return true } }
+    false
+}
+
+/// `CD 1` and `Disc 2`, which are parts of one album.
+fn disc(dir: str) -> bool {
+    let t = lower(dir.trim())
+    for x in ["cd", "disc", "disk", "part"] {
+        if !t.starts_with(x) { continue }
+        let rest = t[x.len()..t.len()].clone().trim()
+        if !rest.is_empty() && rest.len() <= 2 && digit(rest.byte(rest.len() - 1)) { return true }
+    }
+    false
+}
+
+/// `kind` is that of the library, `tags` are the ones inside the file, with small letters.
+pub fn name_item(kind: str, root: str, path: str, tags: Map<str, str>) -> ItemName {
+    let rel = if path.starts_with("$root/") { path[root.len() + 1..path.len()].clone() } else { file_name(path) }
+    let dirs = rel.split("/")
+    let _ = dirs.pop() ?? ""
+    let loose = false
+    while !dirs.is_empty() && beside(dirs[dirs.len() - 1]) {
+        let _ = dirs.pop() ?? ""
+        loose = true
+    }
+    match sort_of(path) {
+        "video" => if kind == "series" { name_episode(dirs, path) } else if kind == "films" { name_film(dirs, path, loose) } else { ItemName { title: spaced(stem(path)), grp: path.clone() } },
+        "sound" => name_sound(dirs, path, tags),
+        // The same book as EPUB and PDF is one book.
+        "book" => ItemName { title: stem(path).replace("_", " "), grp: "${parent_dir(path)}/${plain_title(stem(path))}" },
+        _ => ItemName { title: file_name(path), grp: path.clone() },
+    }
+}
+
+fn name_film(dirs: Vec<str>, path: str, loose: bool) -> ItemName {
+    let (own, own_id) = split_id(stem(path))
+    let a = guess_torrent(own, false)
+    let (around, id) = if dirs.is_empty() { ("", "") } else { split_id(dirs[dirs.len() - 1]) }
+    let b = guess_torrent(around, false)
+    // A folder with a year is the film's own, unless the file names another film with a year.
+    let named = !b.title.is_empty() && (b.year > 0 || !id.is_empty() || loose)
+    let other = !loose && a.year > 0 && plain_title(a.title) != plain_title(b.title)
+    let folder = named && !other
+    let g = if folder { b } else { a }
+    let tmdb = if folder && !id.is_empty() { id } else { own_id }
+    if plain_title(g.title).is_empty() { return ItemName { title: stem(path), grp: path.clone() } }
+    ItemName { title: g.title.clone(), year: g.year.to_i64(), tmdb, grp: "${plain_title(g.title)}|${g.year}" }
+}
+
+fn name_episode(dirs: Vec<str>, path: str) -> ItemName {
+    // `Season 1` and `Specials` lie in the folder of the series.
+    let all = dirs.clone()
+    while !all.is_empty() {
+        let last = all[all.len() - 1].clone()
+        let season = find_season(last) is .Some(s) && s.1 == 0
+        if !season && lower(last.trim()) != "specials" { break }
+        let _ = all.pop() ?? ""
+    }
+    let (around, id) = if all.is_empty() { ("", "") } else { split_id(all[all.len() - 1]) }
+    let g = guess_torrent(around, true)
+    if plain_title(g.title).is_empty() { g = guess_torrent(split_id(stem(path)).0, true) }
+    let e = find_episode(file_name(path)) ?? EpisodeName { season: 0, first: 0, last: 0, at: 0 }
+    if plain_title(g.title).is_empty() { return ItemName { title: stem(path), grp: path.clone() } }
+    ItemName { title: g.title.clone(), year: g.year.to_i64(), tmdb: id, season: e.season.to_i64(), episode: e.first.to_i64(), grp: "${plain_title(g.title)}|${g.year}" }
+}
+
+/// Songs of an album, or the parts of an audiobook: by their folder, and by their tags when they lie loose.
+fn name_sound(dirs: Vec<str>, path: str, tags: Map<str, str>) -> ItemName {
+    let album = (tags.get_cloned("album") ?? "").trim()
+    let artist = (tags.get_cloned("album_artist") ?? tags.get_cloned("artist") ?? "").trim()
+    let date = tags.get_cloned("date") ?? tags.get_cloned("year") ?? ""
+    let year = if date.len() >= 4 { std.num.parse_i64(date[0..4].clone()) ?? 0 } else { 0 }
+    let track = (tags.get_cloned("track") ?? "").split("/").get(0) ?? ""
+    let number = std.num.parse_i64(track.trim()) ?? 0
+    let all = dirs.clone()
+    let folder = parent_dir(path)
+    while !all.is_empty() && disc(all[all.len() - 1]) {
+        let _ = all.pop() ?? ""
+        folder = parent_dir(folder)
+    }
+    if all.is_empty() {
+        let title = if album.is_empty() { stem(path) } else { album.clone() }
+        return ItemName { title, year, artist: artist.clone(), episode: number, grp: if album.is_empty() { path.clone() } else { "${plain_title(album)}|${plain_title(artist)}" } }
+    }
+    ItemName { title: if album.is_empty() { all[all.len() - 1].clone() } else { album }, year, artist, episode: number, grp: folder }
+}

@@ -66,7 +66,7 @@ pub fn open_libraries() -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { sql.
     let local = now.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(now) ?? 0)
     let ids: Vec<i64> = []
     if !open_at(get_setting("schedule")?, local) { return ids }
-    for l in libraries()? { if l.enabled && open_at(l.schedule, local) { ids.push(l.id) } }
+    for l in libraries()? { if l.enabled && !l.waiting && open_at(l.schedule, local) { ids.push(l.id) } }
     ids
 }
 
