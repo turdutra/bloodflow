@@ -125,7 +125,8 @@ pub fn torrent_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 @derive(std.Json) pub struct KnownName { name: str, torrents: u64 }
 
 /// What there is to choose from: the categories and tags of qBittorrent, and the trackers of its torrents.
-@derive(std.Json) pub struct KnownTorrents { categories: Vec<KnownName>, tags: Vec<KnownName>, trackers: Vec<KnownName> }
+/// `asking` while qBittorrent is being asked for newer ones.
+@derive(std.Json) pub struct KnownTorrents { categories: Vec<KnownName>, tags: Vec<KnownName>, trackers: Vec<KnownName>, asking: bool = false }
 
 pub fn known_torrents() -> KnownTorrents needs { sql.Db } fails { sql.Error } {
     let (categories, tags, trackers) = (Map.new<str, u64>(), Map.new<str, u64>(), Map.new<str, u64>())
@@ -170,6 +171,15 @@ fn note_labels(s: TorrentSettings, all: Vec<QbTorrent>, folder: str) needs { sql
     // Never empty, which would mean that nobody has looked yet.
     put_setting("qb_categories", "\n${std.text.join([x.clone() for x in categories if !x.is_empty()], "\n")}")?
     put_setting("qb_tags", std.text.join(tags, "\n"))?
+}
+
+/// Only the categories and tags, for someone who is about to choose one. A check of every torrent can take minutes.
+pub fn refresh_names(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { StepError, sql.Error } {
+    let s = settings_for_check()?
+    let folder = std.path.join(f.temp, "names")
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    qb_login(s, folder)?
+    note_labels(s, [], folder)?
 }
 
 /// Rows one page shows. The ones needing a person come first, and the search finds the others.
@@ -568,6 +578,8 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
     defer std.sys.Fs.remove_tree(folder) ?? ()
     qb_login(s, folder)?
     let all = qb_list(s, "completed", folder)?
+    // Every time, and first: someone may have made a category just now and look for it here.
+    note_labels(s, all, folder)?
     let now = now_s()
     let seen: u64 = 0
     let linked: Vec<TorrentRow> = []
@@ -615,7 +627,6 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         store(row)?
     }
     refresh_linked(linked, now)?
-    if fresh { note_labels(s, all, folder)? }
     note_gone(s, now, folder)?
     // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library.
     let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now AND hash NOT IN (SELECT hash FROM torrent_links)".exec()?
@@ -766,6 +777,16 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
             last = now_s()
             round += 1
             checked = true
+        }
+        if Jobs.take_names() {
+            if login != refused {
+                try { refresh_names(f)? } catch {
+                    // The page keeps the names it has. The next check says what is wrong.
+                    StepError { message } => { if login_refused(message) { refused = login.clone() } },
+                    _ => (),
+                }
+            }
+            Jobs.names_done()
         }
         if Jobs.take_search() is .Some(ask) { Jobs.search_done(run_search(ask, s, f)) }
         let acted = false

@@ -389,7 +389,15 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             Jobs.ask_scan()
             http.Response.json(200, n)
         },
-        91 => http.Response.json(200, known_torrents()?),
+        // Before the names: if it is said to be over, they are the new ones.
+        91 => {
+            let asking = Jobs.asking_names()
+            http.Response.json(200, KnownTorrents { asking, ..known_torrents()? })
+        },
+        94 => {
+            Jobs.ask_names()
+            done()
+        },
         92 => {
             let m = try { std.json.decode<TitleAsk>(body_text(req)?)? } catch {
                 std.json.Bad { .. } => fail bad("the title could not be read"),
@@ -726,6 +734,7 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/files/{id}/next", 88),
         (.Post, "/api/files/{id}/original", 89),
         (.Get, "/api/torrents/known", 91),
+        (.Post, "/api/torrents/known", 94),
         (.Get, "/api/torrents/labels", 77),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),

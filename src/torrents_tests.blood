@@ -41,6 +41,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     T[:]=[x for x in T if x['hash']!=h]
                 return self.send(200,'')
             if p.path.endswith('/info'): return self.send(200,live()[0])
+            if p.path.endswith('/categories') and os.path.exists(out+'/categories.json'): return self.send(200,json.load(open(out+'/categories.json')))
             if p.path.endswith('/files'): return self.send(200,[dict(index=i,name=n,size=10 if 'ample' in n else 1000,priority=0 if 'unwanted' in n else 1,progress=1,is_seed=True) for i,n in enumerate(live()[1].get(q['hash'],[]))])
         if self.headers.get('authorization')!='Bearer tok': return self.send(401,{})
         if p.path=='/3/search/movie':
@@ -114,6 +115,8 @@ fn row(hash: str) -> TorrentRow needs { sql.Db } fails { sql.Error, std.NotFound
     t
 }
 
+fn category_names() -> str needs { sql.Db } fails { sql.Error } { std.text.join(["${x.name} ${x.torrents}" for x in known_torrents()?.categories], ", ") }
+
 /// Every torrent with all it has, but for the time of the check.
 fn whole_rows() -> Vec<str> needs { sql.Db } fails { sql.Error, std.NotFound } { [std.json.encode(TorrentRow { checked: 0, ..row(x.hash)? }) for x in torrents()?] }
 
@@ -170,6 +173,15 @@ test "finished torrents are previewed, and nothing is changed" {
         assert check_torrents(f, false)? == 9
         assert std.sys.Fs.read_text(t.join("log")?)?.split("torrents/files").len() == asked
         assert whole_rows()? == same
+        // A category made just now is known after a quiet round too, and after asking for the names alone.
+        std.sys.write_text(t.join("categories.json")?, "{\"anime\":{\"name\":\"anime\",\"savePath\":\"\"}}")?
+        let _ = check_torrents(f, false)?
+        assert category_names()? == "movies 6, movies/hd 1, software 1, tv 1, anime 0"
+        let lists = std.sys.Fs.read_text(t.join("log")?)?.split("torrents/info").len()
+        std.sys.write_text(t.join("categories.json")?, "{\"concerts\":{\"name\":\"concerts\",\"savePath\":\"\"}}")?
+        refresh_names(f)?
+        assert category_names()?.contains("concerts") && !category_names()?.contains("anime")
+        assert std.sys.Fs.read_text(t.join("log")?)?.split("torrents/info").len() == lists
         assert row("a8")?.status == "review"
         assert row("a9")?.status == "ready"
 
