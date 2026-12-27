@@ -181,6 +181,7 @@ fn sound_id(id: str) -> bool {
 }
 
 @derive(std.Json) struct Start { how: str }
+@derive(std.Json) struct Wiped { how: str, hashes: Vec<str> }
 @derive(std.Json) struct TitleAsk { title: str, year: u64 = 0, artist: str = "", how: str = "film" }
 
 fn done() -> http.Response { http.Response.no_content() }
@@ -420,6 +421,14 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             }
         },
         97 => http.Response.json(200, lost_torrents()?),
+        99 => http.Response.json(200, deleted_torrents()?),
+        100 => {
+            let x = try { std.json.decode<Wiped>(body_text(req)?)? } catch { _ => fail bad("say what to do with them") }
+            if !list_has("keep,remove", x.how) { fail bad("say what to do with them") }
+            let _ = decide_deleted(x.how, x.hashes)?
+            Jobs.ask_torrent_check()
+            done()
+        },
         98 => {
             let how = try { std.json.decode<Start>(body_text(req)?)?.how } catch { _ => fail bad("say what happened to them") }
             if !list_has("wait,gone", how) { fail bad("say what happened to them") }
@@ -773,6 +782,8 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/torrents/{id}/already", 96),
         (.Get, "/api/torrents/lost", 97),
         (.Post, "/api/torrents/lost", 98),
+        (.Get, "/api/torrents/deleted", 99),
+        (.Post, "/api/torrents/deleted", 100),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
         (.Post, "/api/setup", SETUP_ROUTE),

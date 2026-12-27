@@ -12,10 +12,10 @@ def said(name): return json.load(open(out+'/'+name)) if os.path.exists(out+'/'+n
 def live():
     # Tests add torrents, hide some (or all, as '*'), and say when their downloads ended.
     x,hide,ends=said('extra.json'),said('hidden.json'),said('ends.json')
-    files={**F,**{h:v[1] for h,v in x.items()}}
-    all=[y for y in T+[t(h,v[0],v[2] if len(v)>2 else 'movies') for h,v in x.items()] if y['hash'] not in hide and '*' not in hide]
+    files={**F,**{h:v[1] for h,v in x.items()},**said('files.json')}
+    all=[dict(y) for y in T+[t(h,v[0],v[2] if len(v)>2 else 'movies') for h,v in x.items()] if y['hash'] not in hide and '*' not in hide]
     for y in all:
-        n=files.get(y['hash'],['x'])[0];y['content_path']='/qb/downloads/'+n.split('/')[0];y['completion_on']=ends.get(y['hash'],0)
+        n=files.get(y['hash'],['x'])[0];y['content_path']='/qb/downloads/'+n.split('/')[0];y['completion_on']=ends.get(y['hash'],0);y.update(said('set.json').get(y['hash'],{}))
     return all,files
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a): pass
@@ -39,7 +39,12 @@ class H(http.server.BaseHTTPRequestHandler):
                         k=[y for y in x['tags'].split(', ') if y and y!=f['tags']]
                         x['tags']=', '.join(k+[f['tags']] if 'add' in p.path else k)
                 return self.send(200,'')
+            if p.path.endswith('/trackers'):
+                k=said('trackers.json')
+                if q['hash'] in k: return self.send(200,[dict(url=x) for x in k[q['hash']]]) if k[q['hash']] else self.send(503,'busy')
+                return self.send(200,[dict(url='** [DHT] **')]+[dict(url=y['tracker']) for y in live()[0] if y['hash']==q['hash'] and y['tracker']])
             if p.path.endswith('/delete'):
+                if os.path.exists(out+'/no_delete'): return self.send(500,'')
                 f=dict(u.parse_qsl(body));names=live()[1]
                 for h in f['hashes'].split('|'):
                     for n in names.get(h,[]):

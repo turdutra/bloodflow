@@ -170,6 +170,9 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
     }
 }
 
+/// A run that found nothing to work on.
+const FILE_GONE: str = "the file is gone"
+
 /// What a run came to. `at` is the path to remember the file by.
 pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0,
     /// The values of its library, and where the original is kept.
@@ -196,7 +199,7 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     Monitor.log("file $path")
     let end: Outcome = if doc is .Some(text) {
         let parsed: Option<Flow> = try { .Some(std.json.decode<Flow>(text)?) } catch { _ => .None }
-        if !exists(path) { .Failed { reason: "the file is gone" } }
+        if !exists(path) { .Failed { reason: FILE_GONE } }
         else if (try { std.sys.Fs.make_dir_all(r.temp)?; true } catch { _ => false }) == false { .Failed { reason: "could not make the temp folder" } }
         else if parsed is .Some(flow) { run_flow(flow, mut r) }
         else { .Failed { reason: "the flow could not be read" } }
@@ -208,7 +211,8 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     }
     // While the original is still there it is what the next scan will find, so it is what gets
     // recorded, wherever the result went. Otherwise the same file would be queued forever.
-    let at = if exists(path) { path } else { r.working.clone() }
+    // The work folder is gone in a moment, so nothing in it can be.
+    let at = if exists(path) || r.working.starts_with("${r.temp}/") { path } else { r.working.clone() }
     let (seen, mtime) = stat_pair(at)
     // A result that went nowhere, for example because it was not smaller, is thrown away with the work folder.
     let dropped = r.working.starts_with("${r.temp}/") && !r.used && exists(path)
@@ -299,7 +303,8 @@ fn record_surely(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, std.sys.S
 pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails { sql.Error } {
     // A new extension gives the library file a new name; the torrent's record has to follow it.
     let old = sql"SELECT path FROM files WHERE id = $id".scalar_opt<str>()? ?? ""
-    if x.status == "done" && !old.is_empty() && old != x.at { let _ = sql"UPDATE torrent_links SET target = ${x.at} WHERE target = $old".exec()? }
+    // Also when a later step failed: the file has its new name all the same.
+    if x.seen > 0 && !old.is_empty() && old != x.at { let _ = sql"UPDATE torrent_links SET target = ${x.at} WHERE target = $old".exec()? }
     // Before the status, so that a waiting file is never free for a moment.
     let props = std.json.encode(x.props)
     let hold = if x.status == "queued" && x.later > 0 { now_s() + x.later * 60 } else { 0 }
@@ -352,6 +357,8 @@ pub fn give_back(id: i64, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Proces
         return
     }
     let (size, mtime) = stat_pair(kept.from)
+    // It may have had another extension, and its torrent has to find it.
+    if kept.from != x.path { let _ = sql"UPDATE torrent_links SET target = ${kept.from} WHERE target = ${x.path}".exec()? }
     // Left alone from now on, or the next scan would convert it again.
     finish(id, "left", "The original was put back. It is left alone until you run it again.", kept.from, 0, size, mtime)?
     let _ = sql"UPDATE files SET size_before = $size, kept = '', used = '' WHERE id = $id".exec()?

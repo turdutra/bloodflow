@@ -25,6 +25,10 @@ pub struct Shelf {
     /// What happens to a torrent that has seeded enough and whose copies here are done: keep, remove, or all to
     /// remove it although some of its videos are not in the library. Empty means keep.
     after: str = "",
+    /// A torrent of which nothing had to be converted seeds on for ever, whatever `after` says.
+    keep_same: bool = false,
+    /// Deleting its files from the library removes the torrent as well (see `was_deleted`).
+    follow: bool = false,
     /// Torrents that had finished before the library was saved, at `since`, are left alone. Without `since` nobody was
     /// asked, and every torrent counts as new.
     leave: bool = false,

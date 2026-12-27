@@ -90,7 +90,7 @@ fn count_silence(s: TorrentSettings, now: i64) needs { sql.Db } fails { sql.Erro
     // Without automatic checks, up to an hour between two of them counts.
     let most = if s.enabled { std.num.max(s.minutes, 1) * 60 + 300 } else { AWAY_S }
     let silent = now - before - most
-    if before > 0 && silent > 0 { let _ = sql"UPDATE torrents SET gone = gone + $silent WHERE gone > 0".exec()? }
+    if before > 0 && silent > 0 { let _ = sql"UPDATE torrents SET gone = CASE WHEN gone > 0 THEN gone + $silent ELSE 0 END, missed = CASE WHEN missed > 0 THEN missed + $silent ELSE 0 END WHERE gone > 0 OR missed > 0".exec()? }
 }
 
 /// What a person decided about torrents that vanished together: `wait` for them, or they are `gone`.
@@ -182,4 +182,4 @@ fn note_place(l: Library) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
 }
 
 /// What the scan and the queue remember about a library, which goes with it.
-fn forget_marks(id: i64) needs { sql.Db } fails { sql.Error } { for x in ["place", "seat", "away", "held", "alike", "fine", "room", "overlap"] { change_setting("$x:$id", "")? } }
+fn forget_marks(id: i64) needs { sql.Db } fails { sql.Error } { for x in ["place", "seat", "away", "held", "alike", "fine", "room", "overlap", "looked"] { change_setting("$x:$id", "")? } }

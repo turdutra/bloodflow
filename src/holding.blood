@@ -40,7 +40,7 @@ pub fn held(id: i64) -> str needs { sql.Db } fails { sql.Error } { alike_of(id, 
 /// Counts failures that look alike, and holds the library when there are too many in a row.
 fn note_end(id: i64, path: str, x: RunResult) needs { sql.Db } fails { sql.Error } {
     if x.status == "done" { return change_setting("alike:$id", "")? }
-    if x.status != "failed" || judges(x.failed_at) || x.reason == "the file is gone" { return }
+    if x.status != "failed" || judges(x.failed_at) || x.reason == FILE_GONE { return }
     let cause = cause_of(x.reason, path)
     if cause == get_setting("fine:$id")? { return }
     let before = alike_of(id, "alike")?
@@ -130,6 +130,10 @@ pub fn asks() -> Vec<Ask> needs { sql.Db } fails { sql.Error } {
     if lost > 0 { out.push(Ask { to: "home/lost", title: if lost == 1 { "1 torrent has vanished from qBittorrent" } else { "$lost torrents have vanished from qBittorrent" }, sub: "Nothing happens to their files until you say what to do" }) }
     let waits = sql"SELECT count(*) FROM torrents WHERE lost = $LOST_WAITS AND gone > 0".scalar<i64>()?
     if waits > 0 { out.push(Ask { to: "home/lost", title: "Still waiting for $waits ${if waits == 1 { "torrent" } else { "torrents" }} to come back", sub: "They vanished from qBittorrent, and you chose to wait", warn: false }) }
+    let wiped = deleted_torrents()?
+    let open = [x.clone() for x in wiped if x.asks].len()
+    if open > 0 { out.push(Ask { to: "home/deleted", title: "$open ${if open == 1 { "torrent has" } else { "torrents have" }} lost their files in the library", sub: "Say whether the downloads can go as well. Until then they stay" }) }
+    if wiped.len() > open { out.push(Ask { to: "home/deleted", title: "${wiped.len() - open} ${if wiped.len() - open == 1 { "torrent goes" } else { "torrents go" }} soon", sub: "You deleted their files from the library. They can still be kept", warn: false }) }
     for l in libraries()? {
         let x = trouble_of(l)?
         if !x.text.is_empty() { out.push(Ask { to: "library/${l.id}", title: if x.held { "${l.name} has stopped" } else { "${l.name} is waiting" }, sub: x.text.clone(), warn: x.held || !get_setting("away:${l.id}")?.is_empty() || !get_setting("room:${l.id}")?.is_empty() }) }

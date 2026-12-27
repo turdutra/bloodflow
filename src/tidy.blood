@@ -328,7 +328,7 @@ fn rename_new(from: str, to: str, id: FileId) -> str needs { std.sys.Fs } {
 
 /// Keeps the file queue in step, or the next scan would process the renamed file again.
 fn move_record(from: str, to: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE torrent_links SET target = $to WHERE target = $from AND own = 0".exec()?
+    let _ = sql"UPDATE torrent_links SET target = $to WHERE target = $from".exec()?
     // By id, because a change by path reads the whole table.
     let .Some(id) = sql"SELECT id FROM files WHERE path = $from".scalar_opt<i64>()? else { return }
     if sql"SELECT id FROM files WHERE path = $to".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }

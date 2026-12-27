@@ -4,7 +4,7 @@ namespace bloodflow
 /// Empty when its message says it all, or when nothing more will happen.
 pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<FlowRow>) -> str {
     if t.origin != "qb" || t.gone > 0 || !list_has("ready,linked", t.status) { return "" }
-    if t.status == "linked" && (t.message.starts_with("stays") || t.message.starts_with("ready to be removed") || t.message.starts_with("done, and seeds")) { return "" }
+    if t.status == "linked" && (t.message.starts_with("stays") || t.message.starts_with("deleted") || t.message.starts_with("ready to be removed") || t.message.starts_with("done, and seeds")) { return "" }
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
     let .Some(p) = plan else { return "" }
     let root = library_for(t.kind, s)
@@ -26,7 +26,7 @@ pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<F
     let rule = given_rule(part.given, t.labels)
     let values = if told.is_empty() { "" } else { " with ${std.text.join(["${x.0} ${x.1}" for x in told], ", ")}" }
     let first = if t.status == "ready" { if v.met { "Once linked, " } else { "Once linked and seeded, " } } else if v.met { "" } else { "After seeding, " }
-    "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if after_of(t.kind, s) != "keep" { " Then the torrent is removed." } else { "" }}"
+    "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if after_of(t.kind, s) != "keep" { if shelf(t.kind, s) is .Some(x) && x.keep_same { " Then the torrent is removed, unless nothing had to be converted." } else { " Then the torrent is removed." } } else { "" }}"
 }
 
 /// The rows as the page shows them.
@@ -67,7 +67,7 @@ fn note_gone(s: TorrentSettings, now: i64, folder: str) needs { sql.Db, std.sys.
 
 /// Lets the files of such a torrent go through their flow, with the values its labels chose, and then
 /// forgets it. Nothing is deleted.
-fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if t.lost != LOST_NO { return "it vanished from qBittorrent together with others, so nothing happens to its files until you decide" }
     if now - t.gone < AWAY_S { return "no longer in qBittorrent. If it stays away for an hour, its files count as the library's own" }
     if t.stage.is_empty() {
@@ -75,6 +75,8 @@ fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db, std.sys.Clock } 
         return "no longer in qBittorrent: waiting for the next scan"
     }
     for l in made_links(t.hash)? {
+        // Deleted before the torrent went: no scan will find it.
+        if !exists(l.target) && missed_of(t.hash)?.missed > 0 { continue }
         // Without a library there is nothing to wait for.
         if !no_library_for(l.target)?.is_empty() { continue }
         let state = sql"SELECT status, reason FROM files WHERE path = ${l.target}".query_opt<FileState>()?
@@ -85,6 +87,6 @@ fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db, std.sys.Clock } 
     keep_past(t)?
     let hash = t.hash.clone()
     let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
-    let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
+    let _ = sql"UPDATE torrents SET status = 'removed', stage = '', missed = 0, wiped = 0 WHERE rowid = ${torrent_at(hash)?}".exec()?
     "no longer in qBittorrent; its files are the library's own now"
 }

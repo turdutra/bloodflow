@@ -1,0 +1,644 @@
+/// Someone deletes what a torrent brought to the library, or it only looks that way. Everything here is in the test's own
+/// folder, with a stand-in for qBittorrent that deletes downloads as the real one does. Most of these were found by
+/// trying to lose a download nobody wanted gone.
+namespace bloodflow
+
+const ONE: str = "Film One (2020) [tmdbid-11]"
+const LOOSE: str = "Loose Film (2018) [tmdbid-21]"
+const GONE_TOO: str = "deleted from the library, and removed from qBittorrent"
+
+fn seeds(ratio: f64) -> Vec<SeedRule> { [rule("any", "", "seed", ratio, 0.0, false)] }
+
+/// Films with a category, where the torrents of deleted files go too. Three are linked and, with a flow, went through it.
+fn follow_place(t: std.r#test.TempDir, doc: str, rules: Vec<SeedRule>) -> (TorrentSettings, Folders, i64, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.tasks.Cancelled, StepError, sql.Error } {
+    let _ = sql.migrate(migrations())?
+    let (_, f, id) = film_place(t, if doc.is_empty() { 0 } else { save_flow(FlowRow { name: "f", doc: doc.clone() })? })?
+    choose(id, Shelf { id: "films", name: "", labels: "movies", how: "film", naming: naming("jellyfin", "", "").movie, rules: rules.clone(), after: "remove", keep_same: true, follow: true })?
+    let s = torrent_settings()?
+    check_later(f)?
+    for h in ["a1", "a2", "a9"] { let _ = link_torrent(h, s)? }
+    let _ = step_on("a1", s, f)?
+    if !doc.is_empty() {
+        let _ = scan(as_saved(id)?, f)?
+        run_all(f)?
+    }
+    (s, f, id, t.join("lib/movies")?)
+}
+
+fn choose(id: i64, x: Shelf) needs { sql.Db } fails { sql.Error } { put_shelves(id, [x.clone()])? }
+fn chosen(id: i64) -> Shelf needs { sql.Db } fails { sql.Error } { own_shelves(as_saved(id)?)[0].clone() }
+fn run_all(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } { for _ in 0..8 { if claim()? is .Some(job) { process(job, f)? } } }
+fn removed(t: std.r#test.TempDir, hash: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(t.join("log")?)?.contains("torrents/delete hashes=$hash&deleteFiles=true") }
+fn looks(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } { for l in libraries()? { let _ = look_through(l, f)? } }
+fn long_ago() needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET missed = missed - 3700 WHERE missed > 0".exec()? }
+
+/// What a torrent says after BloodFlow has looked at everything, waited an hour, and looked again.
+fn hour_later(hash: str, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error, std.NotFound } {
+    looks(f)?
+    let _ = step_on(hash, torrent_settings()?, f)?
+    long_ago()?
+    looks(f)?
+    step_on(hash, torrent_settings()?, f)?
+}
+fn pack(nodes: Vec<Node>) -> str { std.json.encode(chain(nodes.clone())) }
+/// Replaces a film under another ending, and then does more.
+fn to_mp4(after: Vec<Node>) -> str {
+    let all: Vec<Node> = [node("a", "input.file", []), node("b", "file.rename", [("name", "made.mp4")]), node("c", "file.replace", [])]
+    for x in after { all.push(x.clone()) }
+    pack(all)
+}
+/// Replaces a film by something larger, under the same name.
+fn grow() -> str { pack([node("a", "input.file", []), node("b", "tool.script", [("language", "sh"), ("code", "cat \"$$BF_FILE\" > \"$$BF_TEMP/out.mkv\"; echo more >> \"$$BF_TEMP/out.mkv\"; echo \"file:$$BF_TEMP/out.mkv\"")]), node("c", "file.replace", [])]) }
+fn say(t: std.r#test.TempDir, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.write_text(t.join(name)?, text)? }
+
+test "what needed no converting seeds on for ever, until someone deletes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = follow_place(t, film_doc(), seeds(1.0))?
+        let film = t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?
+        assert step_on("a1", s, f)?.contains("nothing in it had to be converted") && !removed(t, "a1")?
+        // Neither another subtitle nor a download that was moved is a conversion.
+        let sub = "$lib/$ONE/$ONE.eng.srt"
+        write_fresh(sub, "1\n00:00:01,000 --> 00:00:02,000\nsynced\n")?
+        assert step_on("a1", s, f)?.contains("nothing in it had to be converted")
+        std.sys.Fs.rename(t.join("downloads/Film.One.2020.1080p-GRP")?, t.join("downloads/moved")?)?
+        assert step_on("a1", s, f)?.contains("nothing in it had to be converted")
+        std.sys.Fs.rename(t.join("downloads/moved")?, t.join("downloads/Film.One.2020.1080p-GRP")?)?
+        // Without that choice it would go now, although nothing is won by it.
+        let mine = chosen(id)?
+        choose(id, Shelf { keep_same: false, ..mine.clone() })?
+        assert step_on("a1", torrent_settings()?, f)?.starts_with("done, and seeds for")
+        choose(id, mine)?
+
+        // Jellyfin deletes the folder of the film. The torrent goes too, but not at once.
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        looks(f)?
+        assert step_on("a1", s, f)?.contains("still gone in an hour") && exists(film)
+        assert deleted_torrents()?[0].hash == "a1" && !deleted_torrents()?[0].asks && asks()?.any({ x => x.to == "home/deleted" && !x.warn })
+        // An hour is not enough while a library has not been looked through since: it may have the film now.
+        long_ago()?
+        let _ = sql"UPDATE settings SET value = '1' WHERE name LIKE 'looked:%'".exec()?
+        assert step_on("a1", s, f)?.contains("still gone in an hour")
+        looks(f)?
+        // qBittorrent refuses: it is tried again, and the trash has the film once.
+        std.sys.write_text(t.join("no_delete")?, "")?
+        assert step_on("a1", s, f)?.contains("did not remove it") && exists(film)
+        let kept = std.sys.Fs.list(f.trash)?.len()
+        std.sys.Fs.remove(t.join("no_delete")?)?
+        assert step_on("a1", s, f)? == GONE_TOO
+        assert std.sys.Fs.list(f.trash)?.len() == kept && removed(t, "a1")? && !exists(film) && row("a1")?.status == "removed" && made_links("a1")?.is_empty() && deleted_torrents()?.is_empty()
+        assert activity()?[0].action == "removed torrent, as its files were deleted"
+        // It can still be had back.
+        assert exists(std.path.join(f.trash, "film.one.mkv")) && empty_trash(f.trash, 2, now_s()) == 0
+        assert empty_trash(f.trash, 2, now_s() + 3 * DAY_S) > 0 && !exists(std.path.join(f.trash, "film.one.mkv"))
+        assert !removed(t, "a2")? && exists(t.join("downloads/Loose.Film.2019.mkv")?)
+    }
+}
+
+test "a deleted film never goes before its limit, and stays without one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = follow_place(t, "", seeds(9.0))?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert hour_later("a1", f)?.contains("removed once it has seeded enough. Now seeding: ratio 1.50 of 9.00")
+        // Not even when someone was asked and said so, and bf-now only asks for converting early.
+        assert decide_deleted("remove", ["a1"])? == 1
+        qb_login(s, t.join("w")?)?
+        qb_tag(s, true, "bf-now", ["a1"], t.join("w")?)?
+        check_later(f)?
+        assert row("a1")?.labels.contains("bf-now") && hour_later("a1", f)?.contains("removed once it has seeded enough")
+        // Nobody has said how long.
+        choose(id, Shelf { rules: [], ..chosen(id)? })?
+        assert hour_later("a1", f)?.contains("no limit says how long")
+        // The figures of the last check are not enough: what qBittorrent says now counts.
+        choose(id, Shelf { rules: seeds(1.5), ..chosen(id)? })?
+        say(t, "set.json", "{\"a1\":{\"ratio\":0.2}}")?
+        assert hour_later("a1", f)?.contains("ratio 0.20 of 1.50")
+        say(t, "set.json", "{\"a1\":{\"state\":\"checkingUP\"}}")?
+        assert hour_later("a1", f)?.contains("checkingUP")
+        say(t, "set.json", "{\"a1\":{\"state\":\"downloading\",\"progress\":0.5}}")?
+        assert hour_later("a1", f)?.contains("downloading")
+        say(t, "set.json", "{}")?
+        qb_tag(s, true, "bf-keep", ["a1"], t.join("w")?)?
+        assert hour_later("a1", f)?.contains("has the tag bf-keep") && !removed(t, "a1")?
+        qb_tag(s, false, "bf-keep", ["a1"], t.join("w")?)?
+        assert hour_later("a1", f)? == GONE_TOO
+    }
+}
+
+test "every tracker with a limit has to be satisfied, and an unknown one stops everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, _, lib) = follow_place(t, "", [rule("tracker", "private.org", "seed", 0.0, 240.0, false), rule("any", "", "seed", 1.0, 0.0, false)])?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        // qBittorrent names no tracker while none answers, and cannot say which there are.
+        say(t, "set.json", "{\"a1\":{\"tracker\":\"\"}}")?
+        say(t, "trackers.json", "{\"a1\":[]}")?
+        assert hour_later("a1", f)?.contains("stays for now")
+        say(t, "trackers.json", "{\"a1\":[\"udp://open.example:80\",\"https://tr.private.org/KEY/announce\"]}")?
+        assert hour_later("a1", f)?.contains("2.00 of 240.00 hours") && !removed(t, "a1")?
+        say(t, "trackers.json", "{\"a1\":[\"udp://open.example:80\"]}")?
+        assert hour_later("a1", f)? == GONE_TOO
+    }
+}
+
+test "BloodFlow's own work never looks like a deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        for (name, doc) in [
+            // Replaced under a new ending, and then a later step fails.
+            ("mp4", to_mp4([node("d", "tool.script", [("language", "sh"), ("code", "exit 9")])])),
+            // Copied elsewhere, and the original taken away: with a result in the work folder, and without one.
+            ("small", pack([node("a", "input.file", []), node("b", "file.rename", [("name", "{file.NameNoExtension} small.mkv")]), node("c", "file.copy", [("to", "NAS")]), node("d", "file.delete_original", [])])),
+            ("away", pack([node("a", "input.file", []), node("c", "file.copy", [("to", "NAS")]), node("d", "file.delete_original", [])])),
+        ] {
+            provide { sql.sqlite.Memory } {
+                let t = std.r#test.TempDir.with_prefix("bf")?
+                defer t.close() ?? ()
+                let child = start_fake(t)?
+                defer child.abort()
+                std.sys.Fs.make_dir_all(t.join("nas")?)?
+                let (_, f, id, lib) = follow_place(t, doc.replace("NAS", t.join("nas")?), seeds(1.0))?
+                assert !exists("$lib/$ONE/$ONE.mkv") && (exists("$lib/$ONE/$ONE.mp4") || !std.sys.Fs.list(t.join("nas")?)?.is_empty())
+                assert !hour_later("a1", f)?.starts_with("deleted from the library, and removed")
+                // Nor a month later, when the clean-up has forgotten the old name.
+                write_file("$lib/other.mkv", "x")?
+                let _ = forget_gone(as_saved(id)?, now_s())?
+                let _ = forget_gone(as_saved(id)?, now_s() + 31 * DAY_S)?
+                std.sys.Stdio.eprintln("$name: ${hour_later("a1", f)?}")
+                assert !removed(t, "a1")? && !removed(t, "a2")?
+            }
+        }
+    }
+}
+
+test "a power cut after replacing, and an older database, leave the torrent alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, _, lib) = follow_place(t, film_doc(), seeds(1.0))?
+        // The film has its new name, and the records still have the old one.
+        std.sys.Fs.rename("$lib/$ONE/$ONE.mkv", std.path.join(f.trash, "original.mkv"))?
+        write_file("$lib/$ONE/$ONE.mp4", "smaller")?
+        assert hour_later("a1", f)?.contains("waits for your answer: its folder has another video") && !removed(t, "a1")?
+    }
+}
+
+test "a converted film that was moved or renamed is asked about at most" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, id, lib) = follow_place(t, grow(), seeds(1.0))?
+        assert files("done")?.len() == 3 && made_links("a1")?.len() == 2
+        std.sys.Fs.rename("$lib/$ONE", "$lib/My film")?
+        looks(f)?
+        assert fate_of("a1", torrent_settings()?, f)? == Fate.Unsure
+        // Converted once more under its new name, so that not even its size is known.
+        assert scan(as_saved(id)?, f)? == 1
+        run_all(f)?
+        assert hour_later("a1", f)?.contains("may also have been moved") && !removed(t, "a1")?
+        let _ = forget_gone(as_saved(id)?, now_s())?
+        let _ = forget_gone(as_saved(id)?, now_s() + 31 * DAY_S)?
+        assert hour_later("a1", f)?.contains("no longer knows") && !removed(t, "a1")?
+        // It is still there. The person who is asked says so.
+        assert decide_deleted("keep", ["a1"])? == 1 && hour_later("a1", f)?.contains("you chose to keep it")
+        // One that was really deleted goes once they say that.
+        std.sys.Fs.remove_tree("$lib/$LOOSE")?
+        assert hour_later("a2", f)?.contains("waits for your answer")
+        assert decide_deleted("remove", ["a2"])? == 1 && hour_later("a2", f)? == GONE_TOO && !removed(t, "a1")?
+    }
+}
+
+test "what other programs do to a film is no deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let second = std.r#test.TempDir.with_prefix("bf")?
+        defer second.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = follow_place(t, "", seeds(1.0))?
+        // Renamed or moved on the same disk: its data still has a second name.
+        std.sys.Fs.rename("$lib/$ONE", "$lib/My film")?
+        looks(f)?
+        assert fate_of("a1", s, f)? == Fate.Unsure
+        std.sys.Fs.rename("$lib/My film", t.join("elsewhere")?)?
+        looks(f)?
+        assert fate_of("a1", s, f)? is .Ask { .. }
+        std.sys.Fs.rename(t.join("elsewhere")?, "$lib/$ONE")?
+        // It is there, but BloodFlow may not look.
+        for dir in ["$lib/$ONE", lib.clone(), t.join("lib")?] { for m in ["000", "444", "111"] {
+            let _ = capture("chmod", [m.clone(), dir.clone()], 60)?
+            let fate = fate_of("a1", s, f)?
+            let _ = capture("chmod", ["755", dir.clone()], 60)?
+            assert fate == Fate.Unsure || fate == Fate.Here
+        } }
+        // Converted, or replaced by a better one, beside itself.
+        std.sys.Fs.rename("$lib/$ONE/$ONE.mkv", t.join("kept.mkv")?)?
+        write_file("$lib/$ONE/Film One Remux.mp4", "made by another program")?
+        std.sys.Fs.remove(t.join("kept.mkv")?)?
+        assert hour_later("a1", f)?.contains("another video, Film One Remux.mp4") && !removed(t, "a1")?
+        // Moved to another library on another disk, as a copy.
+        let _ = save_library(Library { name: "Archive", kind: "films", path: second.path(), flow_id: 0, extensions: "mkv", settle_s: 0 })?
+        let _ = capture("cp", ["-rp", "--", "$lib/$LOOSE", second.path().clone()], 60)?
+        std.sys.Fs.remove_tree("$lib/$LOOSE")?
+        assert hour_later("a2", f)?.contains("not certain") || row("a2")?.message.contains("missing")
+        assert !removed(t, "a2")? && missed_of("a2")?.missed == 0
+        // The download itself is out of reach.
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert fate_of("a1", s, f)? == Fate.Gone
+        let source = made_links("a1")?[0].source.clone()
+        std.sys.Fs.rename(source, "$source.away")?
+        assert fate_of("a1", s, f)? == Fate.Unsure
+    }
+}
+
+test "a library whose disk is away has lost nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = follow_place(t, "", seeds(1.0))?
+        // It has moved to a disk of its own, as copies, and was seen there.
+        let _ = capture("cp", ["-rp", "--", lib.clone(), "$lib.disk"], 60)?
+        std.sys.Fs.remove_tree(lib)?
+        std.sys.Fs.rename("$lib.disk", lib)?
+        note_place(as_saved(id)?)?
+        assert fate_of("a1", s, f)? == Fate.Here
+        // Not mounted after a restart: an empty folder on the disk of the downloads is left.
+        std.sys.Fs.rename(lib, "$lib.disk")?
+        std.sys.Fs.make_dir_all(lib)?
+        assert !hour_later("a1", f)?.starts_with("deleted") && missed_of("a1")?.missed == 0
+        // The folder has another name, or is a link to another disk.
+        std.sys.Fs.remove_tree(lib)?
+        assert fate_of("a1", s, f)? == Fate.Unsure
+        let disk = "/dev/shm/${file_name(t.path())}"
+        std.sys.Fs.make_dir_all("$disk/x")?
+        defer std.sys.Fs.remove_tree(disk) ?? ()
+        std.sys.Fs.symlink(disk, lib)?
+        assert fate_of("a1", s, f)? == Fate.Unsure && !removed(t, "a1")?
+    }
+}
+
+test "what never came to the library does not go with a film without asking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        for x in ["part.mkv", "Extras/Making of.mkv", "Soundtrack.flac"] { write_file(t.join("downloads/Pack.2020/$x")?, x)? }
+        say(t, "extra.json", "{\"x1\":[\"Part.2020\",[\"Pack.2020/part.mkv\",\"Pack.2020/Extras/Making of.mkv\",\"Pack.2020/Soundtrack.flac\"]]}")?
+        say(t, "hidden.json", "[\"a9\"]")?
+        let (s, f, _, lib) = follow_place(t, "", seeds(1.0))?
+        assert link_torrent("x1", s)?
+        std.sys.Fs.remove_tree("$lib/Part (2020) [tmdbid-41]")?
+        assert hour_later("x1", f)?.contains("it also has 2 files that are not in the library") && !removed(t, "x1")?
+        // More files were chosen in qBittorrent after this one was linked.
+        write_file(t.join("downloads/Film.One.2020.1080p-GRP/Extras/late.mkv")?, "never seen")?
+        say(t, "files.json", "{\"a1\":[\"Film.One.2020.1080p-GRP/film.one.mkv\",\"Film.One.2020.1080p-GRP/Extras/late.mkv\"]}")?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert hour_later("a1", f)?.contains("such as late.mkv") && !removed(t, "a1")? && missed_of("a1")?.wiped == WIPED_ASKS && std.sys.Fs.list(f.trash)?.is_empty()
+        // Someone who was told may still say yes, and has everything in the trash.
+        assert decide_deleted("remove", ["x1"])? == 1 && hour_later("x1", f)? == GONE_TOO && exists(std.path.join(f.trash, "Making of.mkv")) && exists(std.path.join(f.trash, "Soundtrack.flac"))
+    }
+}
+
+test "a cross-seed on the same data keeps both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, _, lib) = follow_place(t, "", seeds(1.0))?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        // By a symbolic link in another place, and by the same folder under another path.
+        std.sys.Fs.make_dir_all(t.join("cross")?)?
+        std.sys.Fs.symlink(t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?, t.join("cross/other name.mkv")?)?
+        say(t, "extra.json", "{\"x1\":[\"Cross Seed\",[\"other name.mkv\"],\"other\"]}")?
+        say(t, "set.json", "{\"x1\":{\"save_path\":\"${t.join("cross")?}\"}}")?
+        assert hour_later("a1", f)?.contains("'Cross Seed' uses the same files")
+        say(t, "extra.json", "{\"x1\":[\"Cross Seed\",[\"somewhere/film.one.mkv\"],\"other\"]}")?
+        say(t, "set.json", "{\"x1\":{\"save_path\":\"/data/torrents\"}}")?
+        assert hour_later("a1", f)?.contains("'Cross Seed' uses the same files") && !removed(t, "a1")? && std.sys.Fs.list(f.trash)?.is_empty()
+        say(t, "extra.json", "{}")?
+        assert hour_later("a1", f)? == GONE_TOO
+    }
+}
+
+test "many deleted at once are asked about, whatever else there is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        write_file(t.join("downloads/Gone.2018/gone.mkv")?, "gone")?
+        let (s, f, id, lib) = follow_place(t, "", seeds(1.0))?
+        assert link_torrent("a6", s)?
+        write_file("$lib/other/other.mkv", "x")?
+        // Other torrents do not make three any fewer.
+        for i in 0..40 { store(TorrentRow { hash: "d$i", name: "d$i", labels: "", kind: "films", status: "linked", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now_s() })? }
+        for e in std.sys.Fs.list(lib)? { if e.name != ONE && e.name != "other" { std.sys.Fs.remove_tree("$lib/${e.name}")? } }
+        assert hour_later("a2", f)?.contains("waits for your answer: several were deleted")
+        // One more of the same mishap is asked about as well.
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert hour_later("a1", f)?.contains("waits for your answer") && deleted_torrents()?.len() == 4 && deleted_torrents()?[0].asks
+        assert asks()?.any({ x => x.to == "home/deleted" && x.warn && x.title.starts_with("4 torrents") })
+        assert decide_deleted("keep", ["a1", "a2", "a6"])? == 3
+        // That lasts while the downloads are out of reach, and when this is switched off and on.
+        std.sys.Fs.rename(t.join("downloads")?, t.join("away")?)?
+        let _ = hour_later("a1", f)?
+        std.sys.Fs.rename(t.join("away")?, t.join("downloads")?)?
+        choose(id, Shelf { follow: false, ..chosen(id)? })?
+        let _ = hour_later("a1", f)?
+        choose(id, Shelf { follow: true, ..chosen(id)? })?
+        for h in ["a1", "a2", "a6"] { assert hour_later(h, f)?.contains("you chose to keep it") }
+        // The answer is about those it was given for.
+        assert decide_deleted("remove", ["a9"])? == 1 && hour_later("a9", f)? == GONE_TOO
+        for h in ["a1", "a2", "a6"] { assert !removed(t, h)? }
+        // One that has a file again is judged afresh.
+        write_file("$lib/$LOOSE/$LOOSE.mkv", "back")?
+        let _ = hour_later("a2", f)?
+        assert missed_of("a2")? == Missed { missed: 0, wiped: WIPED_NO }
+    }
+}
+
+test "what was missing before this was switched on is asked about, and time while nobody looked does not count" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = follow_place(t, "", seeds(1.0))?
+        choose(id, Shelf { follow: false, ..chosen(id)? })?
+        let _ = step_on("a1", torrent_settings()?, f)?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert hour_later("a1", f)?.contains("is missing") && missed_of("a1")?.missed == 0
+        choose(id, Shelf { follow: true, ..chosen(id)? })?
+        assert hour_later("a1", f)?.contains("waits for your answer") && !removed(t, "a1")?
+        // Seen a minute before BloodFlow stopped for three days.
+        std.sys.Fs.remove_tree("$lib/$LOOSE")?
+        looks(f)?
+        let _ = step_on("a2", s, f)?
+        let _ = sql"UPDATE torrents SET missed = missed - 259200 WHERE hash = 'a2'".exec()?
+        put_setting("qb_answered", "${now_s() - 259140}")?
+        check_later(f)?
+        looks(f)?
+        assert step_on("a2", s, f)?.contains("still gone in an hour") && !removed(t, "a2")?
+    }
+}
+
+test "a film that is back at the last moment keeps its torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = follow_place(t, "", seeds(1.0))?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        looks(f)?
+        let _ = step_on("a1", s, f)?
+        long_ago()?
+        let m = missed_of("a1")?
+        assert still_deleted(row("a1")?, [], f)? == ""
+        // Someone says keep while qBittorrent is being asked.
+        assert decide_deleted("keep", ["a1"])? == 1
+        let lists = Map.new<str, Vec<QbFile>>()
+        assert take_out(row("a1")?, made_links("a1")?, s, f, true, mut lists)?.contains("not to be removed any more") && missed_of("a1")?.wiped == WIPED_KEEP
+        let _ = decide_deleted("remove", ["a1"])?
+        write_file("$lib/$ONE/$ONE.mkv", "from a backup")?
+        assert !still_deleted(row("a1")?, [], f)?.is_empty()
+        assert advance_deleted(row("a1")?, m, f, mut lists)?.contains("not certain") && !removed(t, "a1")?
+    }
+}
+
+test "one episode that is left keeps its season, and another season's do not count" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, _, _) = follow_place(t, "", seeds(1.0))?
+        let two = save_library(Library { name: "TV", kind: "series", path: t.join("lib/tv")?, flow_id: 0, extensions: "mkv", settle_s: 0 })?
+        choose(two, Shelf { id: "tv", name: "", labels: "tv", how: "series", naming: naming("jellyfin", "", "").episode, rules: seeds(1.0), follow: true })?
+        let s = torrent_settings()?
+        check_later(f)?
+        assert link_torrent("a3", s)?
+        let _ = step_on("a3", s, f)?
+        let links = made_links("a3")?
+        assert links.len() == 2
+        write_file("${parent_dir(links[0].target)}/Show Name S01E03.mkv", "of another torrent")?
+        std.sys.Fs.remove(links[0].target)?
+        assert fate_of("a3", s, f)? == Fate.Here
+        std.sys.Fs.remove(links[1].target)?
+        assert fate_of("a3", s, f)? == Fate.Gone
+        write_file("${parent_dir(links[0].target)}/Show.Name.1x02.HEVC.mp4", "the second one, by another program")?
+        assert fate_of("a3", s, f)? is .Ask { .. }
+    }
+}
+
+/// Like `follow_place`, but nothing is linked yet, so that a test can say what the library is.
+fn bare_place(t: std.r#test.TempDir, x: Shelf, doc: str) -> (TorrentSettings, Folders, i64, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.tasks.Cancelled, StepError, sql.Error } {
+    let _ = sql.migrate(migrations())?
+    let (_, f, id) = film_place(t, if doc.is_empty() { 0 } else { save_flow(FlowRow { name: "f", doc: doc.clone() })? })?
+    if x.how == "name" { let _ = save_library(Library { extensions: "", ..as_saved(id)? })? }
+    choose(id, x)?
+    check_later(f)?
+    write_file(t.join("lib/movies/other/other.mkv")?, "of someone else")?
+    (torrent_settings()?, f, id, t.join("lib/movies")?)
+}
+fn films_named(naming: str, ratio: f64) -> Shelf { Shelf { id: "films", name: "", labels: "movies", how: "film", naming: naming.clone(), rules: seeds(ratio), after: "remove", keep_same: true, follow: true } }
+
+test "of an album or a folder of photos every file counts, and every file goes to the trash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        for x in ["Album/01.flac", "Album/bonus.mkv", "Shoot/1.jpg", "Shoot/disc.iso"] { write_file(t.join("downloads/$x")?, "content of $x")? }
+        say(t, "extra.json", "{\"x1\":[\"Album\",[\"Album/01.flac\",\"Album/bonus.mkv\"]],\"x2\":[\"Shoot\",[\"Shoot/1.jpg\",\"Shoot/disc.iso\"]]}")?
+        let (s, f, _, lib) = bare_place(t, Shelf { how: "name", ..films_named("{torrent}/{path}", 1.0) }, "")?
+        assert link_torrent("x1", s)? && link_torrent("x2", s)?
+        let _ = step_on("x1", s, f)?
+        std.sys.Fs.remove("$lib/Album/bonus.mkv")?
+        assert !hour_later("x1", f)?.starts_with("deleted") && fate_of("x1", s, f)? == Fate.Here
+        std.sys.Fs.remove_tree("$lib/Shoot")?
+        assert hour_later("x2", f)? == GONE_TOO && !removed(t, "x1")?
+        assert exists(std.path.join(f.trash, "1.jpg")) && exists(std.path.join(f.trash, "disc.iso"))
+    }
+}
+
+test "films sorted into one folder are still many, and those deleted weeks apart are not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        for apart in [false, true] {
+            provide { sql.sqlite.Memory } {
+                let t = std.r#test.TempDir.with_prefix("bf")?
+                defer t.close() ?? ()
+                let child = start_fake(t)?
+                defer child.abort()
+                write_file(t.join("downloads/Gone.2018/gone.mkv")?, "gone")?
+                let (s, f, _, lib) = bare_place(t, films_named("Films/{title} ({year})/{title} ({year})", if apart { 9.0 } else { 1.0 }), "")?
+                for h in ["a1", "a2", "a6"] { assert link_torrent(h, s)? }
+                let _ = step_on("a1", s, f)?
+                for h in ["a1", "a2", "a6"] {
+                    std.sys.Fs.remove_tree(parent_dir(made_links(h)?[0].target))?
+                    if apart {
+                        let _ = hour_later(h, f)?
+                        let _ = sql"UPDATE torrents SET missed = missed - 1209600 WHERE missed > 0".exec()?
+                    }
+                }
+                for h in ["a1", "a2", "a6"] {
+                    let said = hour_later(h, f)?
+                    assert !removed(t, h)? && said.contains(if apart { "once it has seeded enough" } else { "several were deleted" })
+                }
+                assert exists("$lib/Films")
+            }
+        }
+    }
+}
+
+test "a film that was replaced or copied by another program is asked about" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let second = std.r#test.TempDir.with_prefix("bf")?
+        defer second.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, _, lib) = follow_place(t, "", seeds(1.0))?
+        let _ = save_library(Library { name: "Archive", kind: "films", path: second.path(), flow_id: 0, extensions: "mkv", settle_s: 0 })?
+        // Replaced under its own name, and the folder renamed later.
+        std.sys.Fs.remove("$lib/$ONE/$ONE.mkv")?
+        write_file("$lib/$ONE/$ONE.mkv", "made smaller by another program")?
+        let _ = hour_later("a1", f)?
+        std.sys.Fs.rename("$lib/$ONE", "$lib/Film One")?
+        assert hour_later("a1", f)?.contains("converted or replaced") && !removed(t, "a1")?
+        // Copied to another disk without its time, and then deleted here.
+        let there = std.path.join(second.path(), LOOSE)
+        let _ = capture("cp", ["-r", "--", "$lib/$LOOSE", second.path().clone()], 60)?
+        let _ = capture("touch", ["-d", "2021-01-01", "--", "$there/$LOOSE.mkv"], 60)?
+        std.sys.Fs.remove_tree("$lib/$LOOSE")?
+        assert hour_later("a2", f)?.contains("a file of the same size is in $there") && !removed(t, "a2")?
+    }
+}
+
+test "a tracker without a limit of its own has the general one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, _, lib) = follow_place(t, "", [rule("tracker", "open.example", "seed", 1.0, 0.0, false), rule("any", "", "seed", 0.0, 240.0, false)])?
+        say(t, "set.json", "{\"a1\":{\"tracker\":\"udp://open.example:80\"}}")?
+        say(t, "trackers.json", "{\"a1\":[\"udp://open.example:80\",\"https://tr.private.org/KEY/announce\"]}")?
+        check_later(f)?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert hour_later("a1", f)?.contains("of 240.00 hours") && !removed(t, "a1")?
+    }
+}
+
+test "a flow cut off by a power failure, and a film deleted while it waited, are asked about" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = bare_place(t, films_named(naming("jellyfin", "", "").movie, 1.0), grow())?
+        assert link_torrent("a1", s)? && link_torrent("a2", s)?
+        let _ = step_on("a1", s, f)?
+        assert scan(as_saved(id)?, f)? > 1
+        // Its original is in the trash, and the queue does not know yet.
+        let _ = keep_in_trash("$lib/$ONE/$ONE.mkv", f.trash)?
+        std.sys.Fs.remove_tree("$lib/$ONE")?
+        assert hour_later("a1", f)?.contains("although its flow has not finished") && !removed(t, "a1")?
+        std.sys.Fs.remove_tree("$lib/$LOOSE")?
+        run_all(f)?
+        assert hour_later("a2", f)?.contains("gone when its flow wanted to begin") && !removed(t, "a2")?
+    }
+}
+
+test "removing after seeding is not held up by hard links or by small files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, id, lib) = follow_place(t, "", seeds(1.0))?
+        write_file(t.join("downloads/Film.One.2020.1080p-GRP/RARBG.txt")?, "visit us")?
+        std.sys.Fs.make_dir_all(t.join("cross")?)?
+        let film = t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?
+        let _ = capture("ln", ["--", film.clone(), t.join("cross/film.one.mkv")?], 20)?
+        // One has the film as a hard link of its own, the other lists a text it does not have.
+        say(t, "extra.json", "{\"x1\":[\"Cross Seed\",[\"film.one.mkv\"],\"other\"],\"x2\":[\"Something Else\",[\"Else/RARBG.txt\"],\"other\"]}")?
+        say(t, "set.json", "{\"x1\":{\"save_path\":\"${t.join("cross")?}\"}}")?
+        say(t, "files.json", "{\"a1\":[\"Film.One.2020.1080p-GRP/film.one.mkv\",\"Film.One.2020.1080p-GRP/RARBG.txt\"]}")?
+        // For a deleted film the other name is a reason to ask, not to be silent for ever.
+        assert fate_of("a1", torrent_settings()?, f)? == Fate.Here
+        std.sys.Fs.rename("$lib/$ONE", t.join("aside")?)?
+        assert fate_of("a1", torrent_settings()?, f)? is .Ask { .. }
+        std.sys.Fs.rename(t.join("aside")?, "$lib/$ONE")?
+        choose(id, Shelf { keep_same: false, follow: false, ..chosen(id)? })?
+        put_setting("torrents", std.json.encode(TorrentSettings { keep_days: 0, ..stored_settings()? }))?
+        assert step_on("a1", torrent_settings()?, f)? == "transcoded, and removed from qBittorrent" && exists(t.join("cross/film.one.mkv")?)
+    }
+}
+
+test "what was not downloaded, other films beside it and odd times do not stop a deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        // One file of a9 was not chosen, and all films lie side by side.
+        let (s, f, id, lib) = bare_place(t, films_named("{title} ({year})", 1.0), "")?
+        assert link_torrent("a1", s)? && link_torrent("a9", s)?
+        let _ = step_on("a9", s, f)?
+        write_file("$lib/Quite another film (1999).mkv", "y")?
+        let _ = capture("touch", ["-d", "2090-01-01", "--", "$lib/Quite another film (1999).mkv"], 20)?
+        let _ = save_library(Library { settle_s: 60, ..as_saved(id)? })?
+        let _ = capture("find", [lib.clone(), "-name", "Film*", "-exec", "touch", "-d", "2020-01-01", "{}", ";"], 20)?
+        let _ = capture("touch", ["-d", "2020-01-01", "--", "$lib/other/other.mkv"], 20)?
+        std.sys.Fs.remove(made_links("a9")?[0].target)?
+        assert hour_later("a9", f)? == GONE_TOO && !removed(t, "a1")?
+        // Switched off, nothing asks any more.
+        std.sys.Fs.remove(made_links("a1")?[0].target)?
+        let _ = step_on("a1", s, f)?
+        assert deleted_torrents()?.len() == 1
+        choose(id, Shelf { follow: false, ..chosen(id)? })?
+        let _ = step_on("a1", torrent_settings()?, f)?
+        assert deleted_torrents()?.is_empty() && !removed(t, "a1")?
+    }
+}
+
+test "a film that was out of reach for one chosen flow is not converted again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let flow = save_flow(FlowRow { name: "f", doc: film_doc() })?
+        let lib = t.join("lib")?
+        for x in ["one", "two"] { write_file("$lib/$x/$x.mkv", "film $x")? }
+        let id = save_library(Library { name: "films", path: lib.clone(), flow_id: flow, settle_s: 0, extensions: "mkv" })?
+        assert scan(as_saved(id)?, f)? == 2
+        run_all(f)?
+        let _ = sql"UPDATE files SET back = status, once = $flow, status = 'queued' WHERE path = ${"$lib/one/one.mkv"}".exec()?
+        std.sys.Fs.rename("$lib/one", t.join("away")?)?
+        run_all(f)?
+        std.sys.Fs.rename(t.join("away")?, "$lib/one")?
+        assert scan(as_saved(id)?, f)? == 0
+    }
+}

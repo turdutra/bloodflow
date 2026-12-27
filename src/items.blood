@@ -174,7 +174,11 @@ pub fn look_through(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
 
 /// The same. `fresh` tells whether some files were passed over because they may still be copied.
 fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    // A library removed while it was looked through left files behind. Known by their paths, they would be passed over
+    // here, and never appear in a library that was made for the same folder again.
+    let _ = sql"DELETE FROM items WHERE library_id NOT IN (SELECT id FROM libraries)".exec()?
     if !in_reach(l.path) { return 0 }
+    let began = now_s()
     let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
     let parts = parts_of(l)
     let n: u64 = 0
@@ -182,6 +186,8 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
     let dirs: Vec<str> = [no_slash(l.path)]
     while !dirs.is_empty() && !Jobs.stopping() {
         let dir = dirs.pop() ?? ""
+        // Removed meanwhile: whoever adds it again need not wait for the rest.
+        if sql"SELECT 1 FROM libraries WHERE id = ${l.id}".scalar_opt<i64>()?.is_none() { return n }
         if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(dir, x) }) { continue }
         let here = if l.folders { folders_in(dir) } else { files_and_folders(dir, mut dirs) }
         let texts = [file_name(x) for x in here if list_has(SIDE_TEXTS, extension(x))]
@@ -193,8 +199,10 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
                 continue
             }
             // Still being copied.
-            if now_s() - measure(path).1 < l.settle_s {
-                fresh = true
+            let changed = measure(path).1
+            if now_s() - changed < l.settle_s {
+                // A time in the future says nothing about that, and would be so for years.
+                if changed <= now_s() { fresh = true }
                 continue
             }
             if look_at(l, path, sides_of(path, texts))? { n += 1 }
@@ -204,6 +212,7 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
     forget_items(l)?
     let left = outside.keys()
     left.sort()
+    if !fresh { put_setting("looked:${l.id}", "$began")? }
     put_setting("outside:${l.id}", std.text.join(["$x ${outside.get_cloned(x) ?? 0}" for x in left], ","))?
     n
 }
@@ -500,6 +509,8 @@ fn finish_once(id: i64, x: RunResult) needs { sql.Db } fails { sql.Error } {
         if sql"SELECT id FROM files WHERE path = ${x.at}".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
         let _ = sql"UPDATE files SET path = ${x.at}, size_seen = ${x.seen}, mtime_seen = ${x.mtime}, size_after = CASE WHEN back = 'done' THEN ${x.size} ELSE size_after END, size_before = CASE WHEN back IN ('queued', 'left', 'aside') THEN ${x.size} ELSE size_before END WHERE id = $id".exec()?
     }
+    // Its flow took it away.
+    if x.seen == 0 && x.reason != FILE_GONE { let _ = sql"UPDATE files SET size_seen = 0 WHERE id = $id".exec()? }
     let _ = sql"UPDATE files SET status = back, once = 0, back = '', hold = 0, crashes = 0 WHERE id = $id".exec()?
 }
 

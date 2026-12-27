@@ -155,21 +155,69 @@ fn check_copy(l: MadeLink) -> str needs { std.sys.Fs, std.sys.Process } {
     } catch { StepError { message } => "could not check ${l.target}: $message" }
 }
 
-/// Another torrent that uses one of these files, or nothing. Asks qBittorrent afresh.
-fn shared_with(hash: str, all: Vec<QbTorrent>, s: TorrentSettings, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
-    let me = all.find({ t => t.hash == hash })
-    let .Some(t) = me else { return "" }
-    let mine = Set.new<str>()
-    for x in qb_files(s, hash, folder)? { let _ = mine.insert(lower(std.path.normalize(std.path.join(t.save_path, x.name)))) }
-    if mine.is_empty() { fail step_error("qBittorrent did not list this torrent's files") }
+/// Another torrent that uses one of these files, or nothing. `lists` keeps the files of the others for one round, because
+/// each is a request.
+fn shared_with(t: QbTorrent, files: Vec<QbFile>, all: Vec<QbTorrent>, s: TorrentSettings, folder: str, mut lists: Map<str, Vec<QbFile>>) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let (names, places, alike) = (Set.new<str>(), Set.new<str>(), Set.new<str>())
+    for x in files {
+        let _ = names.insert(lower(std.path.normalize(std.path.join(t.save_path, x.name))))
+        if is_media(x) { let _ = alike.insert("${x.size} ${file_name(x.name)}") }
+        let at = place_in(std.path.join(local_path(t.save_path, s), x.name))
+        if !at.is_empty() { let _ = places.insert(at) }
+    }
+    if names.is_empty() { fail step_error("qBittorrent did not list this torrent's files") }
+    let place = real_folder(local_path(t.save_path, s))
     for o in all {
-        if o.hash == hash { continue }
-        // Only a torrent saved in the same place, or above or below it, can share a file.
+        if o.hash == t.hash { continue }
+        // One saved in the same place, or above or below it, can share a file. So can one with the same content, by a
+        // symbolic link or because qBittorrent sees the same folder under two paths.
         let (a, b) = (std.path.normalize(t.save_path), std.path.normalize(o.save_path))
-        if !inside(a, b) && !inside(b, a) { continue }
-        for x in qb_files(s, o.hash, folder)? { if mine.contains(lower(std.path.normalize(std.path.join(o.save_path, x.name)))) { return o.name.clone() } }
+        let other = real_folder(local_path(o.save_path, s))
+        let near = inside(a, b) || inside(b, a) || inside(place, other) || inside(other, place)
+        if !near && o.size != t.size && o.name != t.name && file_name(o.content_path) != file_name(t.content_path) { continue }
+        if !lists.contains(o.hash) { lists.insert(o.hash.clone(), qb_files(s, o.hash, folder)?) }
+        for x in (lists.get_cloned(o.hash) ?? []) {
+            if names.contains(lower(std.path.normalize(std.path.join(o.save_path, x.name)))) { return o.name.clone() }
+            let at = place_in(std.path.join(local_path(o.save_path, s), x.name))
+            // Where it cannot be seen from here, the same name and size have to do.
+            if if at.is_empty() { is_media(x) && alike.contains("${x.size} ${file_name(x.name)}") } else { places.contains(at) } { return o.name.clone() }
+        }
     }
     ""
+}
+
+/// Small texts and pictures have the same name and size in many torrents, and what was not chosen is on no disk.
+fn is_media(x: QbFile) -> bool { x.priority > 0 && list_has("$VIDEO,$SOUNDS,$BOOKS", extension(x.name)) }
+
+/// Where a file really lies, through symbolic links and whatever its folder is called; empty when nothing is there. Two
+/// hard links are two places: one can go without the other.
+fn place_in(path: str) -> str needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { _ => return "" }
+    let st = std.sys.Fs.stat(parent_dir(real)) catch { _ => return "" }
+    "${st.dev}:${st.inode}/${file_name(real)}"
+}
+
+/// Decides once more with what qBittorrent says now. A torrent can have several trackers, and has to satisfy each that
+/// has a limit; which one qBittorrent names first is chance.
+fn decide_now(q: QbTorrent, labels: str, rules: Vec<SeedRule>, s: TorrentSettings, folder: str) -> Verdict needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let hosts: Vec<str> = [tracker_host(q.tracker)]
+    if rules.any({ x => x.by == "tracker" }) {
+        let list = try { std.json.decode<Vec<QbTracker>>(qb_get(s, "torrents/trackers?hash=${url_part(q.hash)}", folder)?)? } catch {
+            std.json.Bad { .. } => fail step_error("its trackers could not be read"),
+            StepError { message } => fail StepError { message },
+        }
+        for x in list { hosts.push(tracker_host(x.url)) }
+    }
+    // Without a general limit, a tracker nobody has named counts only when it is the only one.
+    let general = rules.any({ x => x.by == "any" })
+    let named = [h.clone() for h in hosts if rules.any({ x => x.by == "tracker" && tracker_matches(h, x.what) })]
+    let judged = if general || named.is_empty() { [h.clone() for h in hosts if !h.is_empty()] } else { named }
+    let v = decide(if judged.is_empty() { "" } else { judged[0].clone() }, labels, q.ratio, q.seeding_time, rules)
+    for h in judged {
+        v = decide(h, labels, q.ratio, q.seeding_time, rules)
+        if !v.met { return v }
+    }
+    v
 }
 
 /// Whether the torrents of a destination are removed in the end: keep, remove or all. The two general settings are
@@ -195,7 +243,7 @@ fn seeds_on(links: Vec<MadeLink>, s: TorrentSettings) -> i64 needs { sql.Db, std
 }
 
 /// Moves one linked torrent along. Returns what to show for it.
-pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str, Vec<QbFile>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
     if !v.met {
         // A tag or rule that changed its mind stops files that have not been transcoded yet.
@@ -228,9 +276,25 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
         if !why.is_empty() { return "stays: $why" }
     }
 
+    // The library's name and the download are the same data, so seeding on takes no room.
+    if after != "keep" && (if shelf(t.kind, s) is .Some(x) { x.keep_same } else { false }) && !list_has(t.labels, "bf-now") && !was_converted(links) { return "stays: nothing in it had to be converted, so it seeds on" }
+
     let left = if after == "keep" { 0 } else { seeds_on(links, s)? }
     if left > 0 { return if left > DAY_S { "done, and seeds for ${(left + DAY_S - 1) / DAY_S} more days" } else { "done, and seeds for less than a day more" } }
+    take_out(t, links, s, f, false, mut lists)?
+}
 
+/// Whether any video a torrent brought was replaced. A subtitle that was, or a download that qBittorrent has moved since,
+/// says nothing about that.
+fn was_converted(links: Vec<MadeLink>) -> bool needs { std.sys.Fs } {
+    let main = [l.clone() for l in links if list_has(VIDEO, extension(l.target))]
+    if main.is_empty() { main = links.clone() }
+    main.any({ l => if file_id(l.target) is .Some(a) { a.inode != l.inode && file_id(l.source) != .Some(a) } else { false } })
+}
+
+/// Has qBittorrent remove a torrent with its download, after a last look at how things are there now. `deleted` when
+/// someone has deleted its files from the library; otherwise they are in place and checked.
+fn take_out(t: TorrentRow, links: Vec<MadeLink>, s: TorrentSettings, f: Folders, deleted: bool, mut lists: Map<str, Vec<QbFile>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let folder = std.path.join(f.temp, "remove")
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()
@@ -239,25 +303,43 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     let fresh = all.find({ x => x.hash == t.hash })
     let .Some(q) = fresh else { return "it has left qBittorrent already" }
     let labels = "${q.category}, ${q.tags}"
-    let again = decide(t.tracker, labels, q.ratio, q.seeding_time, rules_for(t.kind, s))
-    if !again.met { return again.text }
-    let other = shared_with(t.hash, all, s, folder)?
+    if q.progress < 1.0 || ["checking", "moving", "missing", "error", "unknown"].any({ x => lower(q.state).contains(x) }) { return "stays for now: qBittorrent says it is ${if q.state.is_empty() { "not finished" } else { q.state.clone() }}" }
+    let again = decide_now(q, if deleted { without_now(labels) } else { labels }, rules_for(t.kind, s), s, folder)?
+    if deleted {
+        let why = seeds_still(again, labels)
+        if !why.is_empty() { return why }
+    } else if !again.met { return again.text }
+    let files = qb_files(s, t.hash, folder)?
+    let other = shared_with(q, files, all, s, folder, mut lists)?
     if !other.is_empty() { return "stays: the torrent '$other' uses the same files" }
-    if after == "keep" { return "ready to be removed; its library keeps torrents in qBittorrent" }
+    if !deleted && after_of(t.kind, s) == "keep" { return "ready to be removed; its library keeps torrents in qBittorrent" }
 
+    if deleted {
+        let at = local_path(q.save_path, s)
+        let paths = [std.path.join(at, x.name) for x in files if x.priority > 0 || exists(std.path.join(at, x.name))]
+        let why = still_deleted(t, paths, f)?
+        let said = missed_of(t.hash)?
+        // Whatever qBittorrent answers, or does not, they stay there: an answer can get lost after the deed.
+        if why.is_empty() && !into_trash(paths, f.trash) && said.wiped != WIPED_GO { why = "the trash is on another disk, so its download would be gone for good" }
+        if !why.is_empty() {
+            if said.missed > 0 && said.wiped == WIPED_NO { put_missed(t.hash, Missed { missed: said.missed, wiped: WIPED_ASKS })? }
+            return "deleted from the library, and waits${if said.wiped == WIPED_NO { " for your answer" } else { "" }}: $why"
+        }
+    }
     let a = send_from(WebCall {
         method: "POST", url: "${no_slash(s.url)}/api/v2/torrents/delete", headers: ["Referer: ${no_slash(s.url)}", "Content-Type: application/x-www-form-urlencoded"],
         body: "hashes=${url_part(t.hash)}&deleteFiles=true",
     }, folder, true)?
     if a.status != 200 && a.status != 204 { fail step_error("qBittorrent did not remove it: it answered ${a.status}") }
-    note("BloodFlow", "removed torrent", t.name)?
-    // Its days in the trash have passed already, unless the trash is never emptied.
-    if s.keep_days >= 0 || read_settings()?.trash_days > 0 { plan_trash(links, f)? }
+    note("BloodFlow", if deleted { "removed torrent, as its files were deleted" } else { "removed torrent" }, t.name)?
+    // Its days in the trash have passed already, unless the trash is never emptied. What someone deleted keeps its days:
+    // it is all that is left.
+    if !deleted && (s.keep_days >= 0 || read_settings()?.trash_days > 0) { plan_trash(links, f)? }
     keep_past(t)?
     let hash = t.hash.clone()
     let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
-    let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
-    "transcoded, and removed from qBittorrent"
+    let _ = sql"UPDATE torrents SET status = 'removed', stage = '', missed = 0, wiped = 0 WHERE rowid = ${torrent_at(hash)?}".exec()?
+    if deleted { "deleted from the library, and removed from qBittorrent" } else { "transcoded, and removed from qBittorrent" }
 }
 
 fn set_stage(hash: str, stage: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET stage = $stage WHERE rowid = ${torrent_at(hash)?}".exec()? }
@@ -299,10 +381,16 @@ pub fn empty_due(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } 
 pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
     let bound = Set.new<str>()
     for x in sql"SELECT DISTINCT hash FROM torrent_links".query_as<HashRow>()? { let _ = bound.insert(x.hash.clone()) }
-    for t in torrents()? {
+    let all = torrents()?
+    note_deleted(all, s, f)?
+    let lists = Map.new<str, Vec<QbFile>>()
+    for t in all {
         if Jobs.stopping() { return }
         if t.status == "removed" || t.status != "linked" && !bound.contains(t.hash) { continue }
-        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else if t.status != "linked" { advance_left(t, s)? } else { advance(t, s, f)? } } catch {
+        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else if t.status != "linked" { advance_left(t, s)? } else {
+            let m = missed_of(t.hash)?
+            if m.missed > 0 && follows(t.kind, s) { advance_deleted(t, m, f, mut lists)? } else { advance(t, s, f, mut lists)? }
+        } } catch {
             StepError { message } => "stays for now: $message",
             _ => ?,
         }

@@ -246,6 +246,11 @@ ALTER TABLE torrent_links ADD COLUMN own INTEGER NOT NULL DEFAULT 1;
 CREATE TABLE old_torrents(hash TEXT NOT NULL, kind TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', PRIMARY KEY(hash, kind)) WITHOUT ROWID;
 CREATE TABLE past_torrents(hash TEXT PRIMARY KEY, links TEXT NOT NULL, doc TEXT NOT NULL, left_at INTEGER NOT NULL);
 "# },
+        sql.Migration { version: 27, name: "what someone deleted from a library", up: r#"
+ALTER TABLE torrents ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE torrents ADD COLUMN wiped INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE torrent_links ADD COLUMN changed INTEGER NOT NULL DEFAULT 0;
+"# },
     ]
 }
 

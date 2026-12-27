@@ -73,7 +73,7 @@ pub struct TorrentRow { hash: str, name: str, labels: str, kind: str, status: st
     next: str = "" }
 
 @derive(std.Json)
-struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0, tracker: str = "", ratio: f64 = 0.0, seeding_time: i64 = 0,
+struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0, tracker: str = "", ratio: f64 = 0.0, seeding_time: i64 = 0, size: i64 = 0,
     /// The file, or the folder of the torrent's own; the folder it was saved to when it has none.
     content_path: str = "",
     /// When its download ended; 0 or less when that is not known.

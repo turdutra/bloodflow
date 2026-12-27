@@ -65,6 +65,28 @@ test "films are listed with their languages, and those that lack one are found" 
     assert lines_of(3840, 1600) == 2160 && lines_of(1920, 1080) == 1080 && lines_of(1080, 1920) == 1080 && lines_of(1280, 536) == 720 && lines_of(720, 576) == 576 && lines_of(0, 0) == 0
 }
 
+test "a library that was removed while it was looked through can be added again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let lib = t.join("lib")?
+        make_film("$lib/a.mkv", "640x480", [], [])?
+        make_film("$lib/b.mkv", "640x480", [], [])?
+        let one = save_library(Library { name: "films", path: lib.clone(), flow_id: 0, settle_s: 0, only_new: true })?
+        let old = as_saved(one)?
+        delete_library(one)?
+        // The look that was going on stops, and what it had just opened is noted all the same.
+        assert look_through(old, f)? == 0
+        assert look_at(old, "$lib/a.mkv", [])?
+        let two = save_library(Library { name: "films", path: lib.clone(), flow_id: 0, settle_s: 0, only_new: true })?
+        assert two != one
+        assert look_through(as_saved(two)?, f)? == 2 && found(ItemFilter { library: two })? == "a b"
+        assert look_through(as_saved(two)?, f)? == 0
+    }
+}
+
 test "a flow of someone's choice runs once, and leaves every film where it was" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
         let t = std.r#test.TempDir.with_prefix("bf")?

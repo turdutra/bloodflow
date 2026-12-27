@@ -1,0 +1,297 @@
+/// When someone deletes what came from a torrent, in Jellyfin or anywhere else, and wants the torrent to go with it.
+/// Nothing tells BloodFlow about it, and not even Jellyfin could: to it, a file that vanished looks the same. So a
+/// torrent only goes by itself when nothing else can explain what is seen. When something could, a person is asked, and
+/// when it is not even clear that something was deleted, nothing happens. The download goes to the trash first.
+namespace bloodflow
+
+/// What a person has said: nothing yet, nothing although they were asked, keep it, or remove it.
+const WIPED_NO: i64 = 0
+const WIPED_ASKS: i64 = 1
+const WIPED_KEEP: i64 = 2
+const WIPED_GO: i64 = 3
+
+/// What became of the library files of a torrent. `Unsure` is no reason to do anything, nor to forget what was decided.
+@derive(Eq, Show)
+enum Fate { Here, Unsure, Ask { why: str }, Gone }
+
+/// From so many films or series within a day on, someone is asked.
+const MANY: u64 = 3
+const MANY_AT_ONCE: str = "several were deleted within a day"
+
+/// Whether a name is really gone. The download is still there under its own name, and a hard link has to be on the same
+/// disk, so this is not a disk that is away. A folder that cannot be read says nothing.
+fn surely_gone(l: MadeLink, root: str) -> bool needs { std.sys.Fs } {
+    let .Some(source) = file_id(l.source) else { return false }
+    // The number of a disk may be another one after a restart; the file's own is not.
+    if source.inode != l.inode { return false }
+    let dir = parent_dir(l.target)
+    while !exists(dir) && dir != root && dir != "/" { dir = parent_dir(dir) }
+    if !inside(dir, root) { return false }
+    // Behind a symbolic link there may be another disk.
+    let there = try { std.sys.Fs.stat(std.sys.Fs.resolve(dir)?)?.dev.to_i64() } catch { _ => return false }
+    if there != source.dev { return false }
+    let next = l.target[dir.len() + 1..l.target.len()].clone().split("/").get(0) ?? ""
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return false }
+    !next.is_empty() && !entries.any({ e => e.name == next })
+}
+
+@derive(sql.Row) struct LastSeen { path: str, status: str, reason: str, size_seen: i64, mtime_seen: i64 }
+
+/// What the queue knows of a library file, or of the folder it is in when folders are the items.
+fn last_seen(path: str, root: str) -> Option<LastSeen> needs { sql.Db } fails { sql.Error } {
+    let at = path.clone()
+    while inside(at, root) && at != root {
+        if sql"SELECT path, status, reason, size_seen, mtime_seen FROM files WHERE path = $at".query_opt<LastSeen>()? is .Some(x) { return .Some(x) }
+        at = parent_dir(at)
+    }
+    .None
+}
+
+/// Whether some library shows a file of this size and time, which then was only moved or renamed.
+fn shown_elsewhere(size: i64, mtime: i64, path: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for t in sql"SELECT path AS target FROM items WHERE size = $size AND mtime = $mtime AND path <> $path".query_as<TargetRow>()? { if exists(t.target) { return true } }
+    false
+}
+
+/// Whether some library shows a file of just this size. A copy to another disk may have lost its time.
+fn alike_elsewhere(size: i64, path: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for t in sql"SELECT path AS target FROM items WHERE size = $size AND path <> $path".query_as<TargetRow>()? { if exists(t.target) { return t.target.clone() } }
+    ""
+}
+
+/// How many names the data of a download has besides its own, and how many of them are in the trash.
+fn other_names(source: str, trash: str) -> (i64, i64) needs { std.sys.Fs } {
+    let names = try { std.sys.Fs.stat(source)?.nlink.to_i64() - 1 } catch { _ => 1 }
+    let id = file_id(source)
+    let kept: i64 = 0
+    if names > 0 { for e in (std.sys.Fs.list(trash) ?? []) { if file_id(std.path.join(trash, e.name)) == id { kept += 1 } } }
+    (names, kept)
+}
+
+fn title_in(name: str) -> str { plain_title(guess_name(name).title) }
+
+/// A video in the folder of a missing one that may be the same under another name or ending. Another episode is not, nor
+/// another film in a folder that holds many.
+fn may_be(path: str) -> str needs { std.sys.Fs } {
+    let mine = find_episode(file_name(path))
+    let title = title_in(stem(path))
+    let shared = title_in(file_name(parent_dir(path))) != title
+    for e in (std.sys.Fs.list(parent_dir(path)) ?? []) {
+        if !list_has(VIDEO, extension(e.name)) { continue }
+        if mine is .Some(a) { if find_episode(e.name) is .Some(b) { if a.season != b.season || a.last < b.first || b.last < a.first { continue } } }
+        else if shared && title_in(stem(e.name)) != title { continue }
+        return e.name.clone()
+    }
+    ""
+}
+
+const BESIDES: str = "nfo,txt,url,website,htm,html,log,cue,m3u,m3u8,sfv,md5,srr,srs,parts"
+
+/// Whether a file is worth something by itself, or only goes with others. Pictures count where they are the content.
+fn has_worth(name: str, how: str) -> bool { !list_has(BESIDES, extension(name)) && !list_has(TEXT_SUBS, extension(name)) && (how == "name" || !list_has(IMAGES, extension(name))) }
+
+/// What a torrent has that never came to the library, and that nobody can have deleted there.
+fn never_came(p: Plan, how: str) -> Vec<str> { [l.file.clone() for l in p.left if l.why != "sample" && l.why != "hidden file" && has_worth(l.file, how)] }
+
+fn holds_more(all: Vec<str>) -> str { "it also has ${all.len()} ${if all.len() == 1 { "file that is" } else { "files that are" }} not in the library, such as ${file_name(all[0])}" }
+
+/// The files that stand for a torrent. Of films and series subtitles and pictures may be left behind, but one episode that
+/// is still there keeps the whole season. Of anything else, every file counts.
+fn main_of(links: Vec<MadeLink>, how: str) -> Vec<MadeLink> {
+    let videos = [l.clone() for l in links if list_has(VIDEO, extension(l.target))]
+    if videos.is_empty() || !list_has("film,series", how) { links.clone() } else { videos }
+}
+
+/// What became of the files a torrent brought to the library.
+fn fate_of(hash: str, s: TorrentSettings, f: Folders) -> Fate needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let .Some(t) = torrent(hash)? else { return .Unsure }
+    let .Some(place) = shelf(t.kind, s) else { return .Unsure }
+    let root = no_slash(place.folder)
+    let links = made_links(hash)?
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
+    let .Some(p) = plan else { return .Unsure }
+    if root.is_empty() || links.is_empty() || links.any({ l => !l.own }) { return .Unsure }
+    let main = main_of(links, place.how)
+    if main.any({ l => exists(l.target) }) { return .Here }
+    let planned = [std.path.join(root, l.to) for l in p.links if list_has(VIDEO, extension(l.to))]
+    if planned.any({ x => exists(x) }) { return .Here }
+
+    let .Some(lib) = libraries()?.find({ l => l.id == place.library }) else { return .Unsure }
+    if !exists(root) || is_away(lib.id, root)? { return .Unsure }
+    let why = if !in_reach(root) { "the whole library is empty" } else if lib.folders { "each folder of this library is one item, so it is less certain what happened to a file" } else if p.links.len() > links.len() { "not all of its files were linked" } else { "" }
+    for l in main {
+        if !surely_gone(l, root) { return .Unsure }
+        let (size, mtime) = measure(l.source)
+        if shown_elsewhere(size, mtime, l.target)? { return .Unsure }
+        let (names, kept) = other_names(l.source, f.trash)
+        if why.is_empty() && names > kept { why = "its data has another name somewhere, so it may have been moved, or another torrent uses it" }
+        if why.is_empty() && l.changed { why = "it was converted or replaced, so it may also have been moved or renamed" }
+        let known = last_seen(l.target, root)?
+        if known is .Some(x) {
+            // Being worked on, or taken away by its own flow.
+            let late = x.reason == FILE_GONE
+            if x.status == "processing" || x.size_seen == 0 && !late || x.size_seen > 0 && shown_elsewhere(x.size_seen, x.mtime_seen, l.target)? { return .Unsure }
+            // A converted file shares nothing with the download, so nothing proves that it is not somewhere else.
+            if why.is_empty() && x.size_seen > 0 && (x.size_seen != size || x.mtime_seen != mtime) { why = "it was converted, so it may also have been moved or renamed" }
+            if why.is_empty() && late { why = "it was gone when its flow wanted to begin" }
+            // Its flow may have put it there just before the server went down.
+            if why.is_empty() && kept > 0 && !list_has("done,left,aside", x.status) { why = "the trash has it, although its flow has not finished" }
+        } else if why.is_empty() && !t.stage.is_empty() && converts(lib, l.target) { why = "BloodFlow no longer knows whether it was converted" }
+        let same = if why.is_empty() { alike_elsewhere(size, l.target)? } else { "" }
+        if !same.is_empty() { why = "a file of the same size is in ${parent_dir(same)}" }
+        let other = may_be(l.target)
+        if why.is_empty() && !other.is_empty() { why = "its folder has another video, $other" }
+    }
+    let more = never_came(p, place.how)
+    if why.is_empty() && !more.is_empty() { why = holds_more(more) }
+    if why.is_empty() { .Gone } else { .Ask { why } }
+}
+
+fn follows(kind: str, s: TorrentSettings) -> bool { if shelf(kind, s) is .Some(x) { x.follow } else { false } }
+
+/// The film or series a torrent belongs to, whatever folders it is sorted into.
+fn title_of(t: TorrentRow) -> str { if t.title.is_empty() { t.hash.clone() } else { "${lower(t.title)} ${t.year} ${t.tmdb}" } }
+
+/// Remembers which files are not the download's any more, for when they are gone.
+fn note_changed(hash: str, how: str) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for l in main_of(made_links(hash)?, how) {
+        if l.changed || !l.own { continue }
+        if file_id(l.target) is .Some(a) { if a.inode != l.inode { let _ = sql"UPDATE torrent_links SET changed = 1 WHERE id = ${l.id}".exec()? } }
+    }
+}
+
+struct Open { hash: str, title: str, missed: i64 }
+
+/// Notes since when the library files of torrents are gone, and which of them a person has to decide about.
+fn note_deleted(all: Vec<TorrentRow>, s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    for x in shelves_of(s) {
+        // What is missing when this is switched on may have gone at any time, for any reason.
+        let mark = "follows:${x.id}"
+        if !x.follow {
+            change_setting(mark, "")?
+            continue
+        }
+        let first = get_setting(mark)?.is_empty()
+        let open: Vec<Open> = []
+        for t in all {
+            if t.kind != x.id || t.status != "linked" || t.origin != "qb" || t.gone > 0 { continue }
+            let m = missed_of(t.hash)?
+            let fate = fate_of(t.hash, s, f)?
+            if fate == Fate.Here {
+                put_missed(t.hash, Missed { missed: 0, wiped: WIPED_NO })?
+                note_changed(t.hash, x.how)?
+                continue
+            }
+            if fate != Fate.Unsure && m.missed == 0 { m = Missed { missed: now_s(), wiped: WIPED_NO } }
+            if m.missed == 0 { continue }
+            if m.wiped == WIPED_NO && (first || fate is .Ask { .. }) { m.wiped = WIPED_ASKS }
+            put_missed(t.hash, m)?
+            if m.wiped == WIPED_NO || m.wiped == WIPED_ASKS { open.push(Open { hash: t.hash.clone(), title: title_of(t), missed: m.missed }) }
+        }
+        for a in open {
+            let titles = Set.new<str>()
+            for b in open { if a.missed - b.missed <= DAY_S && b.missed - a.missed <= DAY_S { let _ = titles.insert(b.title.clone()) } }
+            if titles.len() >= MANY { put_missed(a.hash, Missed { missed: a.missed, wiped: WIPED_ASKS })? }
+        }
+        change_setting(mark, "1")?
+    }
+}
+
+@derive(sql.Row, Eq) struct Missed { missed: i64, wiped: i64 }
+
+fn missed_of(hash: str) -> Missed needs { sql.Db } fails { sql.Error } {
+    sql"SELECT missed, wiped FROM torrents WHERE rowid = ${torrent_at(hash)?}".query_opt<Missed>()? ?? Missed { missed: 0, wiped: 0 }
+}
+
+/// Written only when it changes: on a busy disk each write may have to wait.
+fn put_missed(hash: str, m: Missed) needs { sql.Db } fails { sql.Error } {
+    if missed_of(hash)? != m { let _ = sql"UPDATE torrents SET missed = ${m.missed}, wiped = ${m.wiped} WHERE rowid = ${torrent_at(hash)?}".exec()? }
+}
+
+/// Why a torrent whose copies were deleted has to seed on, or nothing. It never goes before its limit. Without one nobody
+/// has said how long its tracker wants it, so it stays.
+fn seeds_still(v: Verdict, labels: str) -> str {
+    if list_has(labels, "bf-keep") { return "stays: its files were deleted from the library, but it has the tag bf-keep" }
+    if v.met { return "" }
+    if v.text.starts_with("seeding:") { return "deleted from the library, and removed once it has seeded enough. Now ${v.text}" }
+    "stays: its files were deleted from the library, but no limit says how long it has to seed"
+}
+
+/// The tag bf-now asks for converting early. It says nothing about leaving a tracker early.
+fn without_now(labels: str) -> str { std.text.join([x.trim() for x in labels.split(",") if x.trim() != "bf-now"], ", ") }
+
+/// Whether every library in reach was looked through since then, so that a file with a new place would be known.
+fn looked_since(then: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for l in libraries()? { if in_reach(l.path) && (std.num.parse_i64(get_setting("looked:${l.id}")?) ?? 0) <= then { return false } }
+    true
+}
+
+/// Moves a torrent along whose library files are gone. Returns what to show for it.
+fn advance_deleted(t: TorrentRow, m: Missed, f: Folders, mut lists: Map<str, Vec<QbFile>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    // As they are now: a check can take minutes, and someone may have changed their mind.
+    let s = torrent_settings()?
+    if !follows(t.kind, s) { return "stays: its files are missing from the library" }
+    if m.wiped == WIPED_KEEP { return "stays: its files were deleted from the library, and you chose to keep it" }
+    let fate = fate_of(t.hash, s, f)?
+    if fate == Fate.Here || fate == Fate.Unsure { return "stays: its files are missing from the library, but it is not certain that they were deleted" }
+    if m.wiped == WIPED_ASKS { return "deleted from the library, and waits for your answer: ${if fate is .Ask { why } { why.clone() } else { MANY_AT_ONCE }}" }
+    let why = seeds_still(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), t.labels)
+    if !why.is_empty() { return why }
+    if m.wiped != WIPED_GO && (now_s() - m.missed < AWAY_S || !looked_since(m.missed)?) { return "deleted from the library, and removed as well if its files are still gone in an hour" }
+    take_out(t, made_links(t.hash)?, s, f, true, mut lists)?
+}
+
+/// The last look before a torrent with these files goes: why it must not go now, or nothing. The requests before may have
+/// taken minutes, so what someone has said since counts.
+fn still_deleted(t: TorrentRow, files: Vec<str>, f: Folders) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let s = torrent_settings()?
+    let m = missed_of(t.hash)?
+    if !follows(t.kind, s) || m.missed == 0 || m.wiped == WIPED_KEEP || m.wiped == WIPED_ASKS { return "it is not to be removed any more" }
+    match fate_of(t.hash, s, f)? {
+        .Gone => {},
+        .Ask { why } => if m.wiped != WIPED_GO { return why.clone() },
+        _ => return "its files are back, or it is no longer certain that they were deleted",
+    }
+    if m.wiped == WIPED_GO { return "" }
+    // Someone may have chosen more files in qBittorrent since it was linked.
+    let how = if shelf(t.kind, s) is .Some(x) { x.how.clone() } else { "" }
+    let known = Set.new<str>()
+    for l in made_links(t.hash)? { let _ = known.insert(l.source.clone()) }
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(x) { x.plan } else { "" })?) } catch { _ => .None }
+    let samples = if plan is .Some(p) { [l.file.clone() for l in p.left if l.why == "sample"] } else { [] }
+    let more = [x.clone() for x in files if has_worth(x, how) && !known.contains(std.sys.Fs.resolve(x) ?? x.clone()) && !samples.any({ y => x.ends_with("/$y") })]
+    if more.is_empty() { "" } else { holds_more(more) }
+}
+
+/// Which data a path leads to.
+fn data_at(path: str) -> str needs { std.sys.Fs } { if file_id(std.sys.Fs.resolve(path) ?? path.clone()) is .Some(x) { "${x.dev}:${x.inode}" } else { "" } }
+
+/// Gives the files of a download a second name in the trash, so that it can be undone. False when it cannot: across disks
+/// it would take a copy, which is not made. What the trash has already, such as an original, is not added again.
+fn into_trash(files: Vec<str>, trash: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(trash) ?? ()
+    let there = Set.new<str>()
+    for e in (std.sys.Fs.list(trash) ?? []) { let _ = there.insert(data_at(std.path.join(trash, e.name))) }
+    for x in files {
+        if !exists(x) || there.contains(data_at(x)) { continue }
+        let ok = try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(std.sys.Fs.resolve(x)?), std.path.OsPath.from_str(free_name(trash, file_name(x))))?
+            true
+        } catch { _ => false }
+        if !ok { return false }
+    }
+    true
+}
+
+/// `note` says why it waits, or when it goes. `asks` when nothing happens without an answer.
+@derive(sql.Row, std.Json) pub struct DeletedRow { hash: str, name: str, note: str, asks: bool }
+
+pub fn deleted_torrents() -> Vec<DeletedRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, message AS note, wiped = $WIPED_ASKS AS asks FROM torrents WHERE missed > 0 AND wiped <> $WIPED_KEEP AND gone = 0 AND status = 'linked' AND message LIKE 'deleted%' ORDER BY asks DESC, name".query_as<DeletedRow>()? }
+
+/// What a person decided about some of them: `keep` or `remove`. Only those they were shown.
+pub fn decide_deleted(how: str, hashes: Vec<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let what = if how == "remove" { WIPED_GO } else { WIPED_KEEP }
+    let n: i64 = 0
+    for h in hashes { n += sql"UPDATE torrents SET wiped = $what WHERE hash = $h AND missed > 0 AND gone = 0 AND status = 'linked'".exec()? }
+    n
+}
