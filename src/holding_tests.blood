@@ -1,0 +1,89 @@
+/// Trouble that many files share must stop the queue, not fail it file by file.
+namespace bloodflow
+
+fn doc_of(kind: str, options: Vec<(str, str)>) -> str { std.json.encode(chain([node("a", "input.file", []), node("b", kind, options)])) }
+
+/// Takes and runs the next file, if one may run.
+fn run_next(f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } {
+    let .Some(x) = claim()? else { return false }
+    process(x, f)?
+    true
+}
+
+test "alike failures hold one library, and others go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        for i in 1..7 {
+            for x in ["bad", "good", "picky"] { write_file(t.join("$x/film $i.mkv")?, "film $i")? }
+        }
+        let bad = keep_library(Library { name: "bad", path: t.join("bad")?, settle_s: 0, flow_id: save_flow(FlowRow { name: "bad", doc: doc_of("tool.script", [("code", "echo \"no such encoder for $$BF_FILE\" >&2; exit 3")]) })? })?
+        let good = keep_library(Library { name: "good", path: t.join("good")?, settle_s: 0, flow_id: save_flow(FlowRow { name: "good", doc: doc_of("tool.log", [("text", "x")]) })? })?
+        let picky = keep_library(Library { name: "picky", path: t.join("picky")?, settle_s: 0, flow_id: save_flow(FlowRow { name: "picky", doc: doc_of("logic.fail", [("reason", "not wanted here")]) })? })?
+        for id in [bad, good, picky] { assert scan(as_saved(id)?, f)? == 6 }
+        while run_next(f)? { continue }
+        assert sql"SELECT count(*) FROM files WHERE library_id = $bad AND status = 'failed'".scalar<i64>()? == 3
+        assert sql"SELECT count(*) FROM files WHERE library_id = $bad AND status = 'queued'".scalar<i64>()? == 3
+        assert sql"SELECT count(*) FROM files WHERE library_id = $good AND status = 'done'".scalar<i64>()? == 6
+        // Turning files down is what that flow is for.
+        assert sql"SELECT count(*) FROM files WHERE library_id = $picky AND status = 'failed'".scalar<i64>()? == 6
+        assert trouble_of(as_saved(bad)?)?.held && !trouble_of(as_saved(good)?)?.held && asks()?.len() == 1 && asks()?[0].title == "bad has stopped"
+        // Put right, the failed ones get another turn.
+        let flow = as_saved(bad)?.flow_id
+        let _ = save_flow(FlowRow { id: flow, name: "bad", doc: doc_of("tool.log", [("text", "x")]) })?
+        assert start_library(bad, "again")? == 1
+        while run_next(f)? { continue }
+        assert sql"SELECT count(*) FROM files WHERE library_id = $bad AND status = 'done'".scalar<i64>()? == 6 && asks()?.is_empty()
+        // Someone who does not mind this failure is not stopped by it again.
+        let _ = save_flow(FlowRow { id: flow, name: "bad", doc: doc_of("tool.script", [("code", "exit 3")]) })?
+        let _ = sql"UPDATE files SET status = 'queued' WHERE library_id = $bad".exec()?
+        while run_next(f)? { continue }
+        assert !held(bad)?.is_empty()
+        let _ = start_library(bad, "on")?
+        while run_next(f)? { continue }
+        assert held(bad)?.is_empty() && sql"SELECT count(*) FROM files WHERE library_id = $bad AND status = 'failed'".scalar<i64>()? == 6
+    }
+}
+
+test "what failures have in common" {
+    assert cause_of("ff.run: Error opening /lib/A (2001)/A.mkv: no device 0x55", "/lib/A (2001)/A.mkv") == cause_of("ff.run: Error opening /lib/B 7/B.mkv: no device 0x91", "/lib/B 7/B.mkv")
+    assert cause_of("ff.run: no device", "/a/b.mkv") != cause_of("ff.run: the picture is broken", "/a/b.mkv")
+}
+
+test "a disk that is full or away fails nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        for i in 1..4 { for x in ["full", "away"] { write_file(t.join("$x/film $i.mkv")?, "film $i")? } }
+        let full = keep_library(Library { name: "full", path: t.join("full")?, settle_s: 0, flow_id: save_flow(FlowRow { name: "full", doc: doc_of("logic.fail", [("reason", "ffmpeg ended with 228: write error: No space left on device")]) })? })?
+        assert scan(as_saved(full)?, f)? == 3 && run_next(f)? && !run_next(f)?
+        assert how_many("failed")? == 0 && how_many("queued")? == 3
+        assert trouble_of(as_saved(full)?)?.text.contains("too little room") && held(full)?.is_empty()
+        let _ = sql"UPDATE libraries SET enabled = 0".exec()?
+
+        let away = keep_library(Library { name: "away", path: t.join("away")?, settle_s: 0, flow_id: save_flow(FlowRow { name: "away", doc: doc_of("tool.log", [("text", "x")]) })? })?
+        assert scan(as_saved(away)?, f)? == 3
+        std.sys.Fs.rename(t.join("away")?, t.join("unplugged")?)?
+        std.sys.Fs.make_dir_all(t.join("away")?)?
+        assert run_next(f)? && !run_next(f)?
+        assert how_many("failed")? == 0 && trouble_of(as_saved(away)?)?.text.contains("disk seems to be away")
+        assert scan(as_saved(away)?, f)? == 0 && !run_next(f)?
+        std.sys.Fs.remove_tree(t.join("away")?)?
+        std.sys.Fs.rename(t.join("unplugged")?, t.join("away")?)?
+        // Everything goes on at the next scan.
+        assert scan(as_saved(away)?, f)? == 0 && trouble_of(as_saved(away)?)?.text.is_empty()
+        while run_next(f)? { continue }
+        assert how_many("done")? == 3
+        // A folder that was emptied is no disk that is away.
+        for i in 1..4 { std.sys.Fs.remove(t.join("away/film $i.mkv")?)? }
+        assert scan(as_saved(away)?, f)? == 0 && trouble_of(as_saved(away)?)?.text.is_empty()
+        // A single file that is gone is a failure of its own, as before.
+        assert room_at(t.path()).is_some() && enough_room(3 * GIB, 8 * GIB) && !enough_room(2 * GIB, 8 * GIB) && short_of_room(.Some(doc_of("ff.run", [])), 1 << 60, [t.path()]) == t.path() && short_of_room(.Some(doc_of("tool.log", [])), 1 << 60, [t.path()]) == ""
+    }
+}

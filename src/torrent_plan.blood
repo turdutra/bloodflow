@@ -25,7 +25,9 @@ pub struct Left { file: str, why: str }
 @derive(std.Json)
 pub struct Plan { links: Vec<Link>, left: Vec<Left>, doubt: str,
     /// What a pattern has read from the name, for destinations that go by it.
-    values: Map<str, str> = Map.new<str, str>() }
+    values: Map<str, str> = Map.new<str, str>(),
+    /// Files the library has of this already, when someone has to choose (see `compare`).
+    have: Vec<str> = [] }
 
 @derive(Eq, Show)
 pub struct EpisodeName { season: u64, first: u64, last: u64, at: u64 }

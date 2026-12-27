@@ -15,7 +15,9 @@ struct HomeView {
     fresh: i64,
     libraries: Vec<LibraryNote>,
     /// Finished torrents that no library asks for.
-    untaken: i64 }
+    untaken: i64,
+    /// What went missing or stopped.
+    asks: Vec<Ask> }
 
 /// Lets a browser install the page as an app.
 const MANIFEST: str = r##"{"name":"BloodFlow","short_name":"BloodFlow","id":"/","start_url":"/","scope":"/","display":"standalone","background_color":"#0a0506","theme_color":"#0a0506","description":"Sends media files through flows you draw","icons":[{"src":"/icon/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/icon/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/icon/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##
@@ -71,6 +73,12 @@ fn read_library(req: http.Request) -> Library needs { sql.Db, std.sys.Fs } fails
     if l.name.trim().is_empty() { fail bad("give the library a name") }
     if !l.path.starts_with("/") || l.path == "/" { fail bad("the folder must be a full path, and not / itself") }
     if !exists(l.path) { fail bad("the folder ${l.path} does not exist on this server") }
+    // One that is there already can still be changed; Home says what is wrong with it.
+    let moved = if l.id == 0 { true } else if libraries()?.find({ x => x.id == l.id }) is .Some(old) { no_slash(old.path) != no_slash(l.path) } else { true }
+    if moved {
+        let overlap = download_trouble(l.path)?
+        if !overlap.is_empty() { fail BadInput { message: overlap } }
+    }
     if l.settle_s < 0 || l.scan_s < 1 { fail bad("the times must be positive") }
     let wrong = check_schedule(l.schedule)
     if !wrong.is_empty() { fail BadInput { message: wrong } }
@@ -190,7 +198,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         67 => http.Response.json(200, about()?),
         70 => {
             let since = std.num.parse_i64(asked(req, "since")) ?? 0
-            http.Response.json(200, HomeView { fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()?, libraries: library_notes(who.role >= OPERATOR)?, untaken: if who.role >= OPERATOR { sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'skipped' AND kind = ''".scalar<i64>()? } else { 0 } })
+            http.Response.json(200, HomeView { fresh: sql"SELECT count(*) FROM files WHERE status = 'failed' AND finished > $since".scalar<i64>()?, libraries: library_notes(who.role >= OPERATOR)?, untaken: if who.role >= OPERATOR { sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'skipped' AND kind = ''".scalar<i64>()? } else { 0 }, asks: if who.role >= OPERATOR { asks()? } else { [] } })
         },
         71 => {
             let .Some(x) = file_row(id_of(req)?)? else { return http.Response.text(404, move "That file is no longer in the list.") }
@@ -220,7 +228,10 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         6 => http.Response.json(200, libraries()?),
         7 => {
-            let id = store_library(read_library(req)?)?
+            let l = read_library(req)?
+            let id = keep_library(l)?
+            // Its torrents are looked at right away, so that it is known what was there before.
+            if shelves_in(l).any({ x => !x.labels.trim().is_empty() }) && qb_address_ok(stored_settings()?.url) { Jobs.ask_torrent("check", "") }
             Jobs.ask_scan()
             Jobs.ask_look()
             http.Response.json(200, Saved { id })
@@ -281,7 +292,8 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         23 => hit(Jobs.ask_task(TaskAsk { id: id_of(req)?, file: "", reason: "", body: "" })),
         25 => {
-            let page = torrent_page("qb", find_of(req), Jobs.torrent_status(), asked(req, "show"))?
+            let library = std.num.parse_i64(asked(req, "library")) ?? 0
+            let page = torrent_page("qb", find_of(req), Jobs.torrent_status(), asked(req, "show"), if library == 0 { "" } else { std.text.join(kinds_of(library)?, ",") })?
             http.Response.json(200, TorrentPage { rows: with_outlook(page.rows)?, ..page })
         },
         26 => {
@@ -327,7 +339,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
                 audio: asked(req, "audio"), lines: std.num.parse_i64(asked(req, "lines")) ?? 0, sort: asked(req, "sort"), from: std.num.parse_i64(asked(req, "from")) ?? 0,
             }
             let page = library_page(x, Jobs.is_looking())?
-            http.Response.json(200, LibraryPage { torrents: if who.role >= OPERATOR { with_outlook(page.torrents)? } else { [] }, ..page })
+            http.Response.json(200, LibraryPage { torrents: if who.role >= OPERATOR { with_outlook(page.torrents)? } else { [] }, old: left_count(x.library)?, trouble: if libraries()?.find({ l => l.id == x.library }) is .Some(l) { trouble_of(l)? } else { Trouble {} }, ..page })
         },
         81 => {
             let .Some(x) = item_view(id_of(req)?, asked(req, "alone") == "1")? else { return http.Response.text(404, move "That is no longer in the library.") }
@@ -383,7 +395,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         90 => {
             let how = try { std.json.decode<Start>(body_text(req)?)?.how } catch { _ => fail bad("say how to start") }
-            if !list_has("all,try,new", how) { fail bad("say how to start") }
+            if !list_has("all,try,new,again,on", how) { fail bad("say how to start") }
             let n = start_library(id_of(req)?, how)?
             // For `new`, what is there is noted at once, before anything else can arrive.
             Jobs.ask_scan()
@@ -392,7 +404,28 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         // Before the names: if it is said to be over, they are the new ones.
         91 => {
             let asking = Jobs.asking_names()
-            http.Response.json(200, KnownTorrents { asking, ..known_torrents()? })
+            http.Response.json(200, KnownTorrents { asking, trouble: Jobs.names_wrong(), ..known_torrents()? })
+        },
+        95 => http.Response.json(200, check_place(raw_asked(req, "path"), asked(req, "category"))?),
+        96 => {
+            let hash = req.param(0) ?? ""
+            let how = try { std.json.decode<Start>(body_text(req)?)?.how } catch { _ => fail bad("say what to do with it") }
+            match how {
+                "mine" => return hit(keep_mine(hash)?),
+                "bring" | "both" | "replace" => {
+                    Jobs.ask_torrent(how, hash)
+                    done()
+                },
+                _ => fail bad("say what to do with it"),
+            }
+        },
+        97 => http.Response.json(200, lost_torrents()?),
+        98 => {
+            let how = try { std.json.decode<Start>(body_text(req)?)?.how } catch { _ => fail bad("say what happened to them") }
+            if !list_has("wait,gone", how) { fail bad("say what happened to them") }
+            let _ = decide_lost(how)?
+            if how == "gone" { Jobs.ask_torrent_check() }
+            done()
         },
         94 => {
             Jobs.ask_names()
@@ -736,6 +769,10 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/torrents/known", 91),
         (.Post, "/api/torrents/known", 94),
         (.Get, "/api/torrents/labels", 77),
+        (.Get, "/api/torrents/place", 95),
+        (.Post, "/api/torrents/{id}/already", 96),
+        (.Get, "/api/torrents/lost", 97),
+        (.Post, "/api/torrents/lost", 98),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),
         (.Post, "/api/setup", SETUP_ROUTE),

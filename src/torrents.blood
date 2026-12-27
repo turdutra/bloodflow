@@ -65,11 +65,19 @@ pub struct TorrentRow { hash: str, name: str, labels: str, kind: str, status: st
     stage: str = "",
     /// Since when a linked torrent is no longer in qBittorrent; 0 while it is.
     gone: i64 = 0,
+    /// Whether it vanished together with others (see `looks_lost`).
+    lost: i64 = 0,
+    /// What it holds on disk, when that is a file or folder of its own.
+    content: str = "",
     /// What will happen to it, for the page only (see `outlook`).
     next: str = "" }
 
 @derive(std.Json)
-struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0, tracker: str = "", ratio: f64 = 0.0, seeding_time: i64 = 0 }
+struct QbTorrent { hash: str, name: str = "", category: str = "", tags: str = "", save_path: str = "", state: str = "", progress: f64 = 0.0, amount_left: i64 = 0, tracker: str = "", ratio: f64 = 0.0, seeding_time: i64 = 0,
+    /// The file, or the folder of the torrent's own; the folder it was saved to when it has none.
+    content_path: str = "",
+    /// When its download ended; 0 or less when that is not known.
+    completion_on: i64 = 0 }
 
 @derive(std.Json)
 struct QbFile { name: str, size: u64 = 0, priority: i64 = 1 }
@@ -106,16 +114,19 @@ pub fn merge_settings(new: TorrentSettings, old: TorrentSettings) -> TorrentSett
 /// All torrents without their plans and lists of files, which are most of their size. For loops over
 /// everything; `torrent` has the rest of one.
 pub fn torrents() -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, '' AS plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = 'qb'".query_as<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, '' AS plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, lost, content, '' AS next FROM torrents WHERE origin = 'qb'".query_as<TorrentRow>()?
 }
 
 @derive(sql.Row) struct LabelRow { labels: str }
 
-/// Every category and tag seen on a torrent, except BloodFlow's own.
+/// Every category and tag, on a torrent or not, except BloodFlow's own.
 pub fn torrent_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    for x in sql"SELECT DISTINCT labels FROM torrents WHERE origin = 'qb'".query_as<LabelRow>()? {
-        for l in x.labels.split(",") { if !l.trim().is_empty() && !l.trim().starts_with("bf-") && !out.contains(l.trim()) { out.push(l.trim()) } }
+    // One made just now is on no torrent yet.
+    let all = [x.labels.clone() for x in sql"SELECT DISTINCT labels FROM torrents WHERE origin = 'qb'".query_as<LabelRow>()?]
+    for k in ["qb_categories", "qb_tags"] { for x in get_setting(k)?.split("\n") { all.push(x.clone()) } }
+    for x in all {
+        for l in x.split(",") { if !l.trim().is_empty() && !l.trim().starts_with("bf-") && !out.contains(l.trim()) { out.push(l.trim()) } }
     }
     out.sort_by({ a, b => lower(a).cmp(lower(b)) })
     out
@@ -125,8 +136,8 @@ pub fn torrent_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 @derive(std.Json) pub struct KnownName { name: str, torrents: u64 }
 
 /// What there is to choose from: the categories and tags of qBittorrent, and the trackers of its torrents.
-/// `asking` while qBittorrent is being asked for newer ones.
-@derive(std.Json) pub struct KnownTorrents { categories: Vec<KnownName>, tags: Vec<KnownName>, trackers: Vec<KnownName>, asking: bool = false }
+/// `asking` while qBittorrent is being asked for newer ones, and `trouble` says why that failed the last time.
+@derive(std.Json) pub struct KnownTorrents { categories: Vec<KnownName>, tags: Vec<KnownName>, trackers: Vec<KnownName>, asking: bool = false, trouble: str = "" }
 
 pub fn known_torrents() -> KnownTorrents needs { sql.Db } fails { sql.Error } {
     let (categories, tags, trackers) = (Map.new<str, u64>(), Map.new<str, u64>(), Map.new<str, u64>())
@@ -161,16 +172,30 @@ fn known_names(all: Map<str, u64>) -> Vec<KnownName> {
     out
 }
 
-/// Categories and tags that no finished torrent has yet are worth offering too.
-fn note_labels(s: TorrentSettings, all: Vec<QbTorrent>, folder: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+/// Categories and tags that no finished torrent has yet are worth offering too. Returns why they could not be
+/// fetched, or nothing; the ones from before are kept then.
+fn note_labels(s: TorrentSettings, all: Vec<QbTorrent>, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let why = ""
     let categories = [x.clone() for x in get_setting("qb_categories")?.split("\n")]
-    try { categories = [k.clone() for k in std.json.decode<Map<str, std.json.Value>>(qb_get(s, "torrents/categories", folder)?)?.keys()] } catch { _ => () }
+    try {
+        let answer = qb_get(s, "torrents/categories", folder)?
+        categories = [k.clone() for k in std.json.decode<Map<str, std.json.Value>>(answer)?.keys()]
+        note_folders(s, answer, folder)?
+    } catch {
+        StepError { message } => { why = message.clone() },
+        std.json.Bad { .. } => { why = "qBittorrent's categories could not be read" },
+        _ => ?,
+    }
     for t in all { if !categories.contains(t.category) { categories.push(t.category.clone()) } }
     let tags = [x.clone() for x in get_setting("qb_tags")?.split("\n")]
-    try { tags = std.json.decode<Vec<str>>(qb_get(s, "torrents/tags", folder)?)? } catch { _ => () }
+    try { tags = std.json.decode<Vec<str>>(qb_get(s, "torrents/tags", folder)?)? } catch {
+        StepError { message } => { why = message.clone() },
+        std.json.Bad { .. } => { why = "qBittorrent's tags could not be read" },
+    }
     // Never empty, which would mean that nobody has looked yet.
     put_setting("qb_categories", "\n${std.text.join([x.clone() for x in categories if !x.is_empty()], "\n")}")?
     put_setting("qb_tags", std.text.join(tags, "\n"))?
+    why
 }
 
 /// Only the categories and tags, for someone who is about to choose one. A check of every torrent can take minutes.
@@ -179,7 +204,8 @@ pub fn refresh_names(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process } f
     let folder = std.path.join(f.temp, "names")
     defer std.sys.Fs.remove_tree(folder) ?? ()
     qb_login(s, folder)?
-    note_labels(s, [], folder)?
+    let why = note_labels(s, [], folder)?
+    if !why.is_empty() { fail step_error(why) }
 }
 
 /// Rows one page shows. The ones needing a person come first, and the search finds the others.
@@ -200,11 +226,11 @@ pub fn torrent_page(origin: str, find: str, status: str, show: str = "", kinds: 
 
 /// Previews of torrents (`qb`) or of library entries (`lib`), the ones needing a person first.
 pub fn previews(origin: str, find: str = "", show: str = "", kinds: str = "") -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = $origin AND ($kinds = '' OR instr(',' || $kinds || ',', ',' || kind || ',') > 0) AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, lost, content, '' AS next FROM torrents WHERE origin = $origin AND ($kinds = '' OR instr(',' || $kinds || ',', ',' || kind || ',') > 0) AND message <> 'already named well' AND ($show = '' OR status = $show OR ($show = 'review' AND status = 'problem')) AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 WHEN 'ready' THEN 2 WHEN 'linked' THEN 3 ELSE 4 END, name LIMIT $PAGE_ROWS".query_as<TorrentRow>()?
 }
 
 fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded".exec()?
+    let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded, content, gone, lost) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}, ${t.content}, ${t.gone}, ${t.lost}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded, content = excluded.content, gone = excluded.gone, lost = excluded.lost".exec()?
 }
 
 /// Which destination a torrent has: the one that takes its category, or else the one that takes the category above it,
@@ -301,7 +327,7 @@ fn settings_for_check() -> TorrentSettings needs { sql.Db } fails { StepError, s
 /// Logs in and fetches. curl keeps the session cookie itself, because its name differs by version.
 fn qb_get(s: TorrentSettings, what: str, folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let a = send_from(WebCall { method: "GET", url: "${no_slash(s.url)}/api/v2/$what", headers: ["Referer: ${no_slash(s.url)}"], body: "" }, folder, true)?
-    if a.status == 403 || a.status == 401 { fail step_error("qBittorrent wants a login: check the user name and password") }
+    if a.status == 403 || a.status == 401 { fail step_error("qBittorrent ended the session, perhaps because it restarted") }
     if a.status != 200 { fail step_error("qBittorrent answered ${a.status}") }
     // Moved, not copied: the list of thousands of torrents is megabytes long.
     let WebAnswer { body, .. } = move a
@@ -326,11 +352,14 @@ fn tmdb_picture(path: Option<str>, s: TorrentSettings) -> str {
     if no_slash(s.tmdb_url) == "https://api.themoviedb.org/3" { "https://image.tmdb.org/t/p/w154$p" } else { "${no_slash(s.tmdb_url)}/images/w154$p" }
 }
 
+const NO_TOKEN: str = "TMDb refused the token"
+
 /// Everything TMDb suggests for a title, each with its original title.
 fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, folder: str) -> Vec<(Match, str)> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let year = if year_wanted == 0 { "" } else if tv { "&first_air_date_year=${year_wanted}" } else { "&year=${year_wanted}" }
     let a = send_from(WebCall { method: "GET", url: "${no_slash(s.tmdb_url)}/search/${if tv { "tv" } else { "movie" }}?query=${url_part(title)}$year", headers: ["Accept: application/json", "Authorization: Bearer ${s.tmdb_token}"], body: "" }, folder, false)?
-    if a.status == 401 { fail step_error("TMDb refused the token") }
+    if a.status == 401 { fail step_error(NO_TOKEN) }
+    if a.status == 0 { fail step_error("TMDb could not be reached") }
     if a.status != 200 { fail step_error("TMDb answered ${a.status}") }
     try {
         if tv { [(Match { title: x.name.clone(), year: year_of(x.first_air_date), tmdb: "${x.id}", cover: tmdb_picture(x.poster_path, s) }, x.original_name.clone()) for x in std.json.decode<FoundShows>(a.body)?.results] }
@@ -396,6 +425,12 @@ fn qb_tracker(s: TorrentSettings, t: QbTorrent, folder: str) -> str needs { std.
 
 /// Looks a title up. The text says why a person should look; the guess is still used for the preview.
 fn identify(g: Guess, tv: bool, s: TorrentSettings, folder: str) -> (Match, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    let down = ""
+    identify_unless(g, tv, s, folder, mut down)?
+}
+
+/// `down` is why TMDb cannot be asked any more in this check: one dead service must not cost a minute per torrent.
+fn identify_unless(g: Guess, tv: bool, s: TorrentSettings, folder: str, mut down: str) -> (Match, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let guess = Match { title: g.title.clone(), year: g.year, tmdb: "" }
     // A show corrected once is right from then on.
     if tv {
@@ -412,7 +447,11 @@ fn identify(g: Guess, tv: bool, s: TorrentSettings, folder: str) -> (Match, str)
         let kept: Option<Match> = try { .Some(std.json.decode<Match>(text)?) } catch { _ => .None }
         if kept is .Some(m) { return (m.clone(), if m.tmdb.is_empty() { "TMDb has no sure match" } else { "" }) }
     }
-    let found = search_titles(g.title, g.year, tv, s, folder)?
+    if !down.is_empty() { fail StepError { message: down.clone() } }
+    let found = try { search_titles(g.title, g.year, tv, s, folder)? } catch { StepError { message } => {
+        down = message.clone()
+        fail StepError { message }
+    } }
     let best = sure_match(g, found)
     let keep = best ?? guess
     let text = std.json.encode(keep)
@@ -487,7 +526,7 @@ pub fn preview_fix(hash: str, x: TorrentFix) -> Option<Plan> needs { sql.Db } fa
 /// Saves a correction and judges the torrent again. A linked torrent has to be undone first.
 pub fn save_fix(hash: str, x: TorrentFix) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let .Some(t) = torrent(hash)? else { return false }
-    if t.status == "linked" || !made_links(hash)?.is_empty() { return false }
+    if t.status == "linked" || made_links(hash)?.any({ l => l.own }) { return false }
     put_fix("torrent:$hash", std.json.encode(x))?
     if x.remember && shelf(x.kind, torrent_settings()?) is .Some(place) && place.how == "series" {
         let g = guess_torrent(t.name, true)
@@ -566,7 +605,7 @@ fn refresh_linked(rows: Vec<TorrentRow>, now: i64) needs { sql.Db } fails { sql.
 
 fn refresh_one(row: TorrentRow, now: i64) needs { sql.Db } fails { sql.Error } {
     let at = torrent_at(row.hash)?
-    let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, checked = $now, gone = 0 WHERE rowid = $at".exec()?
+    let _ = sql"UPDATE torrents SET name = ${row.name}, labels = ${row.labels}, folder = ${row.folder}, tracker = ${row.tracker}, ratio = ${row.ratio}, seeded = ${row.seeded}, content = ${row.content}, checked = $now, gone = 0, lost = 0 WHERE rowid = $at".exec()?
 }
 
 /// Fetches every finished torrent and stores a preview of each. Without `fresh`, the list of files is
@@ -579,18 +618,26 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
     qb_login(s, folder)?
     let all = qb_list(s, "completed", folder)?
     // Every time, and first: someone may have made a category just now and look for it here.
-    note_labels(s, all, folder)?
+    Jobs.names_trouble(note_labels(s, all, folder)?)
     let now = now_s()
     let seen: u64 = 0
     let linked: Vec<TorrentRow> = []
+    let down = ""
+    for l in libraries()? { change_setting("overlap:${l.id}", download_trouble(l.path)?)? }
+    // Libraries that were saved since the last check: what they find now was there before.
+    let new: Vec<str> = []
+    for x in shelves_of(s) { if !is_noted(x)? { new.push(x.id.clone()) } }
+    let held = Map.new<str, Holding>()
     for t in all {
         if Jobs.stopping() { return seen }
         let kind = kind_of(t.category, t.tags, s)
         let labels = std.text.join([x.clone() for x in [t.category.clone(), t.tags.clone()] if !x.is_empty()], ", ")
-        let row = TorrentRow { hash: t.hash.clone(), name: t.name.clone(), labels, kind: kind.clone(), status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: local_path(t.save_path, s), tracker: qb_tracker(s, t, folder), ratio: t.ratio, seeded: t.seeding_time }
+        let row = TorrentRow { hash: t.hash.clone(), name: t.name.clone(), labels, kind: kind.clone(), status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: local_path(t.save_path, s), tracker: qb_tracker(s, t, folder), ratio: t.ratio, seeded: t.seeding_time, content: if t.content_path.is_empty() || no_slash(t.content_path) == no_slash(t.save_path) { "" } else { std.path.normalize(local_path(t.content_path, s)) } }
         seen += 1
+        let bound = made_links(t.hash)?
+        if bound.is_empty() && come_back(row)? { continue }
         // What is linked stays as it was decided, whatever the labels or settings say now.
-        if !made_links(t.hash)?.is_empty() {
+        if bound.any({ l => l.own }) || !bound.is_empty() && is_linked(t.hash)? {
             // Its row was lost while it was away.
             if torrent_at(t.hash)? < 0 { store(TorrentRow { status: "linked", ..row.clone() })? }
             linked.push(row)
@@ -605,32 +652,76 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
             store(row)?
             continue
         }
+        let .Some(place) = shelf(kind, s) else { continue }
+        if new.contains(kind) && place.leave && !began_after(t, place.since) && !judged_before(t.hash, kind)? { leave_torrent(t.hash, kind, "")? }
+        let old = left_why(t.hash, kind)?
         if t.progress < 1.0 || t.amount_left > 0 || list_has("moving,missingFiles,error,checkingUP,checkingResumeData,unknown", t.state) {
-            row.status = "problem"
+            row.status = if old.is_some() { "left" } else { "problem" }
             row.message = "qBittorrent says this torrent is ${if t.state.is_empty() { "not finished" } else { t.state.clone() }}"
             store(row)?
             continue
         }
         let known = if fresh { [] } else { known_files(t.hash, t.name, row.folder)? }
         // Files the user chose not to download are not on disk.
-        let wanted = if !known.is_empty() { known } else { [TorrentFile { name: x.name.clone(), size: x.size } for x in qb_files(s, t.hash, folder)? if x.priority > 0] }
+        let wanted = if !known.is_empty() { known } else { try { [TorrentFile { name: x.name.clone(), size: x.size } for x in qb_files(s, t.hash, folder)? if x.priority > 0] } catch { StepError { message } => {
+            // One torrent that just left is no reason to stop looking at the others.
+            if !message.starts_with("qBittorrent answered") && !message.starts_with("a torrent's file list") { fail StepError { message } }
+            later(row, message)?
+            continue
+        } } }
         row.files = std.json.encode(wanted)
+        if old is .Some(why) {
+            // Left alone, but its data may lie in the library under a name of someone's own.
+            if shares_data(wanted, row.folder) {
+                if !held.contains(kind) { held.insert(kind.clone(), holding_of(place, owned_below(no_slash(place.folder))?)) }
+                let h = held.get(kind) catch { _ => continue }
+                let _ = adopt(t.hash, wanted, row.folder, h)?
+            }
+            row.status = "left"
+            row.message = if why == "mine" { "you kept your own" } else { "it was there before its library, so it is left alone" }
+            store(row)?
+            continue
+        }
         let fix = torrent_fix(t.hash)?
         // A corrected torrent needs no looking up.
-        let how = if shelf(kind, s) is .Some(x) { x.how.clone() } else { "name" }
+        let how = place.how.clone()
         let (m, unsure) = if fix.is_some() || how == "name" { (Match { title: "", year: 0, tmdb: "" }, "") } else if list_has(WORKS, how) {
             let got = identify_work(t.hash, how, t.name, row.folder, mut wanted, asks_online(kind, s)?, s, folder)?
             row.files = std.json.encode(wanted)
             got
-        } else { identify(guess_torrent(t.name, how == "series"), how == "series", s, folder)? }
+        } else { try { identify_unless(guess_torrent(t.name, how == "series"), how == "series", s, folder, mut down)? } catch {
+            StepError { message } => {
+                later(row, if message == NO_TOKEN { message.clone() } else { "TMDb could not be asked ($message)" })?
+                continue
+            },
+            _ => ?,
+        } }
         judge(mut row, wanted, s, fix, m, unsure)
+        if row.status == "ready" && row.kind == kind {
+            if !held.contains(kind) { held.insert(kind.clone(), holding_of(place, owned_below(no_slash(place.folder))?)) }
+            let h = held.get(kind) catch { _ => continue }
+            compare(mut row, wanted, h, place.since > 0 && !began_after(t, place.since))?
+        }
         store(row)?
     }
+    for x in new { change_setting("noted:$x", "1")? }
     refresh_linked(linked, now)?
+    count_silence(s, now)?
     note_gone(s, now, folder)?
-    // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library.
+    // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library. An empty
+    // list says nothing: qBittorrent may have lost it.
+    if all.is_empty() { return seen }
     let _ = sql"DELETE FROM torrents WHERE origin = 'qb' AND checked < $now AND hash NOT IN (SELECT hash FROM torrent_links)".exec()?
     seen
+}
+
+fn is_linked(hash: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT status FROM torrents WHERE hash = $hash".scalar_opt<str>()? == .Some("linked") }
+
+/// Something that had to be asked did not answer. What was found out before still counts, and otherwise the torrent waits
+/// for the next check, by itself.
+fn later(row: TorrentRow, why: str) needs { sql.Db } fails { sql.Error } {
+    if torrent(row.hash)? is .Some(old) { if old.kind == row.kind && list_has("ready,review", old.status) { return refresh_one(row, row.checked)? } }
+    store(TorrentRow { status: if why == NO_TOKEN { "problem" } else { "later" }, message: if why == NO_TOKEN { "$why. Check it under Settings, qBittorrent" } else { "$why. It is tried again at the next check" }, ..row.clone() })?
 }
 
 /// The files of a torrent as last seen, if it still has the same name and place.
@@ -641,7 +732,7 @@ fn known_files(hash: str, name: str, folder: str) -> Vec<TorrentFile> needs { sq
 }
 
 fn torrent(hash: str) -> Option<TorrentRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE hash = $hash".query_opt<TorrentRow>()?
+    sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, files, fixed, origin, tracker, ratio, seeded, stage, gone, lost, content, '' AS next FROM torrents WHERE hash = $hash".query_opt<TorrentRow>()?
 }
 
 fn set_status(hash: str, status: str, message: str, hold: bool) needs { sql.Db } fails { sql.Error } {
@@ -651,6 +742,16 @@ fn set_status(hash: str, status: str, message: str, hold: bool) needs { sql.Db }
 /// The folder of a destination; empty when it has none, or is gone.
 fn library_for(kind: str, s: TorrentSettings) -> str { if shelf(kind, s) is .Some(x) { no_slash(x.folder) } else { "" } }
 
+/// A video that already has the name a planned one would get, but for the ending: another version that came in just now.
+fn twin_of(p: Plan, root: str) -> str needs { std.sys.Fs } {
+    for l in p.links {
+        if !list_has(VIDEO, extension(l.to)) { continue }
+        let to = std.path.join(root, l.to)
+        for e in (std.sys.Fs.list(parent_dir(to)) ?? []) { if e.kind is .File && stem(e.name) == stem(to) && list_has(VIDEO, extension(e.name)) && e.name != file_name(to) { return std.path.join(parent_dir(to), e.name) } }
+    }
+    ""
+}
+
 /// Links one torrent and records the outcome on it. Returns whether it was linked.
 pub fn link_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
     let .Some(t) = torrent(hash)? else { return false }
@@ -658,6 +759,11 @@ pub fn link_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.s
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
     let .Some(p) = plan else { return false }
     let root = library_for(t.kind, s)
+    let twin = if t.origin == "qb" && get_fix("have:$hash")? != "both" { twin_of(p, root) } else { "" }
+    if !twin.is_empty() {
+        set_status(hash, "problem", "$twin is there already, so nothing was linked", false)?
+        return false
+    }
     let (ok, note) = try {
         let n = if t.origin == "lib" { apply_tidy(hash, p, t.folder)? } else { link_plan(hash, p, t.folder, root)? }
         if t.origin == "lib" { (true, if n == 1 { "1 file was renamed" } else { "$n files were renamed" }) } else { (true, if n == 1 { "1 file is in the library" } else { "$n files are in the library" }) }
@@ -673,7 +779,7 @@ pub fn link_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.s
 /// Undoes one torrent. It is then held back from automatic linking.
 pub fn undo_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
     let .Some(t) = torrent(hash)? else { return false }
-    if t.status != "linked" { return false }
+    if t.status != "linked" || !made_links(hash)?.is_empty() && !made_links(hash)?.any({ l => l.own }) { return false }
     let kept = if t.origin == "lib" { undo_tidy(hash, t.folder)? } else { undo_links(hash, library_for(t.kind, s))? }
     if kept.is_empty() { set_status(hash, "ready", if t.origin == "lib" { "undone" } else { "undone; it will not be linked by itself" }, true)? }
     else { set_status(hash, "linked", "partly undone: ${std.text.join(kept, "; ")}", true)? }
@@ -752,39 +858,66 @@ pub fn torrent_guard() -> Guard needs { sql.Db } fails { sql.Error } {
     let s = torrent_settings()?
     let folders: Vec<str> = []
     for t in sql"SELECT DISTINCT folder AS target FROM torrents WHERE origin = 'qb' AND folder <> ''".query_as<TargetRow>()? { folders.push(std.path.normalize(t.target)) }
-    Guard { folders: move folders, except: [no_slash(x.folder) for x in shelves_of(s) if !x.folder.is_empty()] }
+    let except = [no_slash(x.folder) for x in shelves_of(s) if !x.folder.is_empty()]
+    let owned: Vec<str> = []
+    for l in except { owned_below(l)?.for_each({ x => owned.push(x.clone()) }) }
+    Guard { folders: move folders, except: move except, owned: move owned }
 }
+
+/// qBittorrent bans an address for an hour, unless told otherwise. One try after that cannot make it worse.
+const REFUSED_S: i64 = 3700
 
 pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } {
     let last: i64 = 0
     let round: u64 = 0
     // The login that was refused. qBittorrent bans an address that keeps failing, so it is not retried
-    // until the login changes or someone presses Check now.
+    // until the login changes, someone presses Check now, or a ban is over.
     let refused = ""
+    let refused_at: i64 = 0
+    // A library was saved, which wants to know its torrents. This is no reason to try a refused login again.
+    let soon = false
     while !Jobs.stopping() {
         let asked = Jobs.take_torrent_check()
         let s = torrent_settings() ?? TorrentSettings {}
-        let checked = false
+        // `answered` when all of it could be seen: what is missing after a check that failed says nothing.
+        let (checked, answered) = (false, false)
         let login = "${s.url}|${s.username}|${s.password}"
-        if asked || (s.enabled && login != refused && now_s() - last >= std.num.max(s.minutes, 1) * 60) {
+        if now_s() - refused_at >= REFUSED_S { refused = "" }
+        if asked || soon && login != refused || (s.enabled && login != refused && now_s() - last >= std.num.max(s.minutes, 1) * 60) {
             Jobs.torrent_note("Checking qBittorrent.")
-            let note = try { "Checked ${check_torrents(f, asked || round % 12 == 0)?} finished torrents." } catch {
-                StepError { message } => "Check failed: $message",
+            soon = false
+            let note = try {
+                let n = check_torrents(f, asked || round % 12 == 0)?
+                answered = true
+                "Checked $n finished torrents."
+            } catch {
+                StepError { message } => {
+                    Jobs.names_trouble(message)
+                    "Check failed: $message"
+                },
                 e => "Check failed: ${std.text.show(e)}",
             }
             refused = if login_refused(note) { login.clone() } else { "" }
-            Jobs.torrent_note(if refused.is_empty() || !s.enabled { note } else { "$note. Automatic checks are paused until the login changes." })
+            refused_at = now_s()
+            Jobs.torrent_note(if refused.is_empty() || !s.enabled { note } else { "$note. Automatic checks are paused for an hour, or until the login changes." })
             last = now_s()
             round += 1
             checked = true
         }
         if Jobs.take_names() {
             if login != refused {
-                try { refresh_names(f)? } catch {
-                    // The page keeps the names it has. The next check says what is wrong.
-                    StepError { message } => { if login_refused(message) { refused = login.clone() } },
-                    _ => (),
+                let why = try {
+                    refresh_names(f)?
+                    ""
+                } catch {
+                    StepError { message } => message.clone(),
+                    e => std.text.show(e),
                 }
+                if login_refused(why) {
+                    refused = login.clone()
+                    refused_at = now_s()
+                }
+                Jobs.names_trouble(why)
             }
             Jobs.names_done()
         }
@@ -801,14 +934,30 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
                 Jobs.torrent_note(note)
                 continue
             }
-            let ok = try { if ask.0 == "link" { link_torrent(ask.1, s)? } else { undo_torrent(ask.1, s)? } } catch { _ => false }
+            if ask.0 == "check" {
+                soon = true
+                continue
+            }
+            if list_has("bring,both", ask.0) {
+                Jobs.torrent_note("Bringing in what was left alone.")
+                let note = try {
+                    if bring_in(ask.1, ask.0 == "both", f)? { acted = true }
+                    "Brought in what was certain."
+                } catch {
+                    StepError { message } => "Not brought in: $message",
+                    e => "Not brought in: ${std.text.show(e)}",
+                }
+                Jobs.torrent_note(note)
+                continue
+            }
+            let ok = try { if ask.0 == "replace" { take_place(ask.1, s, f)? } else if ask.0 == "link" { link_torrent(ask.1, s)? } else { undo_torrent(ask.1, s)? } } catch { _ => false }
             acted = acted || ok
         }
-        if s.auto_link && checked {
+        if s.auto_link && answered {
             for t in (torrents() ?? []) { if t.status == "ready" && !t.hold { if link_torrent(t.hash, s) ?? false { acted = true } } }
         }
         if acted { Jobs.ask_look() }
-        if checked && login != refused { advance_all(s, f) ?? () }
+        if answered { advance_all(s, f) ?? () }
         if s.tag_back && (acted || checked) && login != refused {
             let note = try {
                 sync_tags(s, f)?
@@ -823,4 +972,6 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
     }
 }
 
-pub fn login_refused(note: str) -> bool { note.contains("refused the user name") || note.contains("too many failed logins") || note.contains("wants a login") }
+/// Only an answer to the login itself. A session that ends later says nothing about the password: it happens when
+/// qBittorrent restarts, and the next check logs in again.
+pub fn login_refused(note: str) -> bool { note.contains("refused the user name") || note.contains("too many failed logins") }

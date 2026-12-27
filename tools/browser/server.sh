@@ -2,6 +2,7 @@
 # Starts BloodFlow on port 19330 with generated clips, and stand-ins for qBittorrent, TMDb and a language model.
 # Usage: server.sh NEW_EMPTY_FOLDER. Then, in a folder where `npm install playwright` was run, in this order:
 #   node 9-variables.mjs FOLDER; node 8-library.mjs FOLDER; node 6-paths.mjs FOLDER; node 7-labels.mjs FOLDER; node 5-fileflows.mjs FOLDER; node 4-assistant.mjs FOLDER; node 1-flows.mjs FOLDER; node a-books.mjs FOLDER; REAL=1 node 2-everything-else.mjs FOLDER; node 3-layout.mjs
+# b-already.mjs wants a fresh server of its own.
 # Without REAL=1 the page comes from ui/index.html, so a change needs no rebuild.
 set -u
 S=$(realpath "${1:?give a new empty folder}"); R=$(realpath "$(dirname "$0")/../.."); P=19330

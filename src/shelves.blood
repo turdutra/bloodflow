@@ -25,6 +25,12 @@ pub struct Shelf {
     /// What happens to a torrent that has seeded enough and whose copies here are done: keep, remove, or all to
     /// remove it although some of its videos are not in the library. Empty means keep.
     after: str = "",
+    /// Torrents that had finished before the library was saved, at `since`, are left alone. Without `since` nobody was
+    /// asked, and every torrent counts as new.
+    leave: bool = false,
+    since: i64 = 0,
+    /// Sent once by the page: someone has just asked for the torrents of the category that was added.
+    fetch: bool = false,
 }
 
 /// What the page needs to offer a destination.

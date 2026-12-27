@@ -23,7 +23,7 @@ const WAITS: i64 = 2
 const RUNS: i64 = 3
 const DONE: i64 = 4
 
-const ITEM_FROM: str = "items m LEFT JOIN files f ON f.path = m.path LEFT JOIN torrent_links k ON k.id = (SELECT min(z.id) FROM torrent_links z WHERE z.target = m.path) LEFT JOIN torrents t ON t.hash = k.hash AND t.status = 'linked'"
+const ITEM_FROM: str = "items m LEFT JOIN files f ON f.path = m.path LEFT JOIN torrent_links k ON k.id = (SELECT min(z.id) FROM torrent_links z WHERE z.target = m.path) LEFT JOIN torrents t ON t.hash = k.hash AND t.status IN ('linked', 'left')"
 /// Where a file stands, by the numbers above.
 const ITEM_STAGE: str = "CASE WHEN f.status = 'processing' THEN 3 WHEN f.status = 'failed' THEN 0 WHEN f.status = 'queued' THEN 2 WHEN t.hash IS NULL OR f.status = 'done' THEN 4 WHEN t.gone > 0 THEN 2 WHEN t.stage = '' THEN 1 WHEN instr(t.message, 'waiting for') > 0 THEN 2 ELSE 4 END"
 /// Which one of its files a poster speaks for: a failure first, then what runs, waits and seeds.
@@ -49,7 +49,9 @@ pub struct LibraryPage { cards: Vec<Card>, found: u64, total: u64, stages: Vec<u
     /// Files that wait for this library to be started, and the kinds of files that are in none of its lists.
     ready: i64, outside: str,
     /// Torrents for this library that are not in it yet.
-    torrents: Vec<TorrentRow> }
+    torrents: Vec<TorrentRow>,
+    /// How many torrents it leaves alone, and what stops it.
+    old: i64 = 0, trouble: Trouble = Trouble {} }
 
 /// Pictures one part of the page shows. More come as someone scrolls.
 const PAGE_CARDS: i64 = 120
@@ -403,7 +405,7 @@ pub fn arriving(library: i64, find: str = "") -> Vec<TorrentRow> needs { sql.Db 
     let s = torrent_settings()?
     let kinds = [x.id.clone() for x in s.shelves if x.library == library]
     if kinds.is_empty() { return [] }
-    let rows = sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, '' AS next FROM torrents WHERE origin = 'qb' AND kind IN ${sql.list(kinds)} AND status IN ('review', 'problem', 'ready') AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 ELSE 2 END, name LIMIT 300".query_as<TorrentRow>()?
+    let rows = sql"SELECT hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, hold, '[]' AS files, fixed, origin, tracker, ratio, seeded, stage, gone, lost, content, '' AS next FROM torrents WHERE origin = 'qb' AND kind IN ${sql.list(kinds)} AND status IN ('review', 'problem', 'ready') AND ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) ORDER BY CASE status WHEN 'problem' THEN 0 WHEN 'review' THEN 1 ELSE 2 END, name LIMIT 300".query_as<TorrentRow>()?
     // Linked by themselves in a moment.
     [t.clone() for t in rows if t.status != "ready" || !s.auto_link || t.hold]
 }
@@ -503,9 +505,14 @@ fn finish_once(id: i64, x: RunResult) needs { sql.Db } fails { sql.Error } {
 
 // ---- starting a new library ----
 
-/// Lets a library that waits begin: `all`, only a few to `try`, or only what is `new` from now on.
+/// Lets a library that waits begin: `all`, only a few to `try`, or only what is `new` from now on. One that was
+/// held goes on with the files that failed (`again`) or without them (`on`).
 pub fn start_library(id: i64, how: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let .Some(l) = libraries()?.find({ x => x.id == id }) else { return 0 }
+    if how == "again" || how == "on" {
+        let _ = let_go(id, how == "again")?
+        return 1
+    }
     if how == "try" { return sql"UPDATE files SET next = 1 WHERE id IN (SELECT id FROM files WHERE library_id = $id AND status = 'queued' AND next = 0 ORDER BY id LIMIT 3)".exec()? }
     if how == "new" { let _ = save_library(Library { only_new: true, waiting: false, ..l.clone() })? } else { let _ = sql"UPDATE libraries SET waiting = 0 WHERE id = $id".exec()? }
     1

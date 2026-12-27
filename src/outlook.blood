@@ -50,21 +50,25 @@ fn note_gone(s: TorrentSettings, now: i64, folder: str) needs { sql.Db, std.sys.
     let missed = sql"SELECT DISTINCT hash FROM torrent_links WHERE hash NOT IN (SELECT hash FROM torrents WHERE checked >= $now)".query_as<HashRow>()?
     if missed.is_empty() { return }
     let there = Set.new<str>()
+    let fresh: Vec<str> = []
     for x in qb_list(s, "all", folder)? { let _ = there.insert(x.hash.clone()) }
     for m in missed {
         if there.contains(m.hash) {
-            let _ = sql"UPDATE torrents SET gone = 0, checked = $now WHERE rowid = ${torrent_at(m.hash)?}".exec()?
+            let _ = sql"UPDATE torrents SET gone = 0, lost = 0, checked = $now WHERE rowid = ${torrent_at(m.hash)?}".exec()?
             continue
         }
         // Forgotten by an earlier version, which kept only the links.
         if torrent_at(m.hash)? < 0 { store(TorrentRow { hash: m.hash.clone(), name: file_name(made_links(m.hash)?[0].target), labels: "", kind: "", status: "linked", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now })? }
-        let _ = sql"UPDATE torrents SET gone = $now WHERE gone = 0 AND rowid = ${torrent_at(m.hash)?}".exec()?
+        if sql"UPDATE torrents SET gone = $now WHERE gone = 0 AND rowid = ${torrent_at(m.hash)?}".exec()? > 0 { fresh.push(m.hash.clone()) }
     }
+    let all = sql"SELECT count(DISTINCT hash) FROM torrent_links".scalar<i64>()?.to_u64()
+    if looks_lost(fresh.len(), all, there.is_empty()) { for x in fresh { let _ = sql"UPDATE torrents SET lost = $LOST_ASKS WHERE rowid = ${torrent_at(x)?}".exec()? } }
 }
 
 /// Lets the files of such a torrent go through their flow, with the values its labels chose, and then
 /// forgets it. Nothing is deleted.
-fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.lost != LOST_NO { return "it vanished from qBittorrent together with others, so nothing happens to its files until you decide" }
     if now - t.gone < AWAY_S { return "no longer in qBittorrent. If it stays away for an hour, its files count as the library's own" }
     if t.stage.is_empty() {
         set_stage(t.hash, "transcode")?
@@ -78,6 +82,7 @@ fn advance_gone(t: TorrentRow, now: i64) -> str needs { sql.Db } fails { sql.Err
         if x.status == "aside" { return "no longer in qBittorrent: waiting for the next scan" }
         if x.status == "queued" || x.status == "processing" { return "no longer in qBittorrent: waiting for its flow" }
     }
+    keep_past(t)?
     let hash = t.hash.clone()
     let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
     let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?

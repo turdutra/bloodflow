@@ -28,12 +28,19 @@ fn folders_in(root: str) -> Vec<str> needs { std.sys.Fs } {
     [std.path.join(root, e.name) for e in (std.sys.Fs.list(root) ?? []) if e.kind is .Dir && !odd_name(e.name)]
 }
 
-pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, Jobs } fails { sql.Error } {
+    note_place(given)?
+    let l = libraries()?.find({ x => x.id == given.id }) ?? given.clone()
     let skip: Option<regex.Matcher> = if l.exclude.is_empty() { .None } else { try { .Some(regex.Matcher.compile(l.exclude, regex.CompileOptions {})?) } catch { _ => return 0 } }
     let queued: u64 = 0
     let parts = parts_of(l)
     let found: Vec<Found> = []
     let shared = linked_targets()?
+    let owned = owned_below(no_slash(l.path))?
+    // What is there before a library that only takes new files is noted as such, although it still seeds.
+    let before = l.only_new && l.first_look
+    let adopted = if before { adopted_targets()? } else { Set.new<str>() }
+    let unsure = !before && waits_for_torrents(l)?
     // One folder at a time, so a large library is never in memory as a whole. Links and hidden names
     // are skipped, so a loop cannot happen.
     let dirs: Vec<str> = [l.path.clone()]
@@ -42,7 +49,8 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
         let items = if l.folders { folders_in(dir) } else { files_and_folders(dir, mut dirs) }
         for path in items {
             // Still seeding: a flow would only make a second copy.
-            if shared.contains(path) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
+            if shared.contains(path) && !(before && adopted.contains(path)) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
+            if is_owned(owned, path, no_slash(l.path)) || (l.folders && owned.items_view().to_vec().any({ s => inside(s, path) })) { continue }
             // The app's own folders may sit inside a library.
             if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(path, x) }) { continue }
             // A list without a flow only shows its files.
@@ -51,6 +59,8 @@ pub fn scan(l: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.C
             if skip is .Some(m) { if regex.is_match(m, path) { continue } }
             let (size, mtime) = measure(path)
             if size == 0 || now_s() - mtime < l.settle_s { continue }
+            // A torrent nobody has seen yet may still seed it.
+            if unsure && !l.folders && (try { std.sys.Fs.stat(path)?.nlink } catch { _ => 0 }) > 1 { continue }
             found.push(Found { path: path.clone(), size, mtime })
             if found.len() >= 200 {
                 queued += offer_all(l, found)?
@@ -163,7 +173,9 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
 /// What a run came to. `at` is the path to remember the file by.
 pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0,
     /// The values of its library, and where the original is kept.
-    used: str = "", kept: str = "" }
+    used: str = "", kept: str = "",
+    /// The kind of the step that failed.
+    failed_at: str = "" }
 
 /// Properties travel as variables called prop.name while a flow runs.
 pub fn load_props(text: str, mut r: Run) {
@@ -205,19 +217,26 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     // Asked to come back: neither done nor failed, and nothing to report yet.
     if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, props: kept_props(r), later: r.later } }
     let kept = if status == "done" && !r.kept.is_empty() && exists(r.kept) { std.json.encode(KeptOriginal { from: path.clone(), at: r.kept.clone() }) } else { "" }
-    RunResult { status, reason, at, size, seen, mtime, props: kept_props(r), kept }
+    RunResult { status, reason, at, size, seen, mtime, props: kept_props(r), kept, failed_at: r.failed_at.clone() }
 }
 
 pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } {
+    let lib = libraries()?.find({ l => l.id == file.library_id })
+    let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
+    if lib.is_some() && !exists(file.path) && is_away(file.library_id, root)? {
+        change_setting("away:${file.library_id}", "1")?
+        return wait_again(file, DISK_AWAY, 300)?
+    }
     Jobs.begin(file.id, file.path)
     defer Jobs.end(file.id)
     std.sys.Fs.remove(log_path(f, file.id)) ?? ()
-    let lib = libraries()?.find({ l => l.id == file.library_id })
-    let root = if lib is .Some(l) { l.path.clone() } else { parent_dir(file.path) }
     // Someone may have asked for another flow than the library's, for this once.
     let asked = if file.once != 0 { sql"SELECT name FROM flows WHERE id = ${file.once}".scalar_opt<str>()? ?? "a deleted flow" } else { "" }
     let part = if lib is .Some(l) { part_for(l, file.path) ?? Part {} } else { Part {} }
     let doc: Option<str> = flow_to_run(if file.once != 0 { file.once } else { part.flow })?
+    let full = short_of_room(doc, measure(file.path).0, [f.temp.clone(), parent_dir(file.path)])
+    if lib.is_some() { change_setting("room:${file.library_id}", full)? }
+    if !full.is_empty() { return wait_again(file, NO_ROOM, ROOM_WAIT_M * 60)? }
     let r = Run.new(file.path, root, std.path.join(f.temp, "run-${file.id}"), f.trash)
     r.guard = torrent_guard()?
     load_props(file.props, mut r)
@@ -232,8 +251,21 @@ pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Pr
     }
     // Stopping the server is not the user's choice about this file, so it is tried again.
     if out.status == "cancelled" && Jobs.stopping() { out.status = "queued" }
+    // A full disk is not the fault of the file that met it.
+    let filled = out.status == "failed" && is_full(out.reason)
+    if filled {
+        out = RunResult { status: "queued", reason: NO_ROOM, later: ROOM_WAIT_M, ..out.clone() }
+    }
     out.used = values_text(given_for(part.given, labels).0)
     record_surely(file.id, out)
+    // Only now: a busy database may refuse these, and then the work must not be lost.
+    if lib.is_some() {
+        if filled {
+            change_setting("room:${file.library_id}", parent_dir(file.path)) ?? ()
+            others_wait(file, NO_ROOM, ROOM_WAIT_M * 60) ?? ()
+        }
+        if file.once == 0 { note_end(file.library_id, file.path, out) ?? () }
+    }
     item_ran(file, out, asked) catch { e => std.sys.Stdio.eprintln("could not note what ${out.at} holds now: ${std.text.show(e)}") }
 }
 

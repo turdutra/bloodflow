@@ -239,6 +239,13 @@ UPDATE items SET mtime = 0, pic = 0 WHERE library_id IN (SELECT id FROM librarie
         sql.Migration { version: 25, name: "trash days", up: r#"
 INSERT INTO settings(name, value) SELECT 'trash_days', '0' WHERE (EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM libraries)) AND NOT EXISTS (SELECT 1 FROM settings WHERE name = 'trash_days');
 "# },
+        sql.Migration { version: 26, name: "what was there already, and what went missing", up: r#"
+ALTER TABLE torrents ADD COLUMN lost INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE torrents ADD COLUMN content TEXT NOT NULL DEFAULT '';
+ALTER TABLE torrent_links ADD COLUMN own INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE old_torrents(hash TEXT NOT NULL, kind TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', PRIMARY KEY(hash, kind)) WITHOUT ROWID;
+CREATE TABLE past_torrents(hash TEXT PRIMARY KEY, links TEXT NOT NULL, doc TEXT NOT NULL, left_at INTEGER NOT NULL);
+"# },
     ]
 }
 
@@ -311,13 +318,6 @@ pub fn libraries() -> Vec<Library> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online FROM libraries ORDER BY name COLLATE NOCASE".query_as<Library>()?
 }
 
-/// Saves a library in one go with what its setting for older files means for those it knows.
-pub fn store_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.tx_write({ mut t =>
-        provide { sql.InTx(t.id()) } { save_library(l)? }
-    })?
-}
-
 pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
     if l.id == 0 {
         return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}, ${l.only_new}, ${l.only_new}, ${l.kind}, ${l.more}, ${l.torrents}, ${l.want}, ${l.waiting}, ${l.online}) RETURNING id".returning_one<IdRow>()?.id
@@ -329,8 +329,8 @@ pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
         look = l.only_new && (old.first_look || !old.only_new || wider)
         // What waits and has never run is left alone from now on, except a film whose torrent waits for it.
         if l.only_new && !old.only_new {
-            let _ = sql"UPDATE files SET status = 'left' WHERE library_id = ${l.id} AND status = 'queued' AND started = 0 AND once = 0 AND path NOT IN (SELECT target FROM torrent_links)".exec()?
-            let _ = sql"UPDATE files SET back = 'left' WHERE library_id = ${l.id} AND once <> 0 AND back = 'queued' AND started = 0 AND path NOT IN (SELECT target FROM torrent_links)".exec()?
+            let _ = sql"UPDATE files SET status = 'left' WHERE library_id = ${l.id} AND status = 'queued' AND started = 0 AND once = 0 AND path NOT IN (SELECT target FROM torrent_links WHERE own = 1)".exec()?
+            let _ = sql"UPDATE files SET back = 'left' WHERE library_id = ${l.id} AND once <> 0 AND back = 'queued' AND started = 0 AND path NOT IN (SELECT target FROM torrent_links WHERE own = 1)".exec()?
         }
         if !l.only_new && old.only_new {
             let _ = sql"UPDATE files SET status = 'queued', hold = 0, priority = ${l.priority} WHERE library_id = ${l.id} AND status = 'left'".exec()?
@@ -344,6 +344,11 @@ pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
 /// Forgets the library and its queue. Files on disk are not touched.
 pub fn delete_library(id: i64) needs { sql.Db } fails { sql.Error } {
     let name = "outside:$id"
+    forget_marks(id)?
+    if libraries()?.find({ l => l.id == id }) is .Some(l) { for x in shelves_in(l) {
+        change_setting("noted:${x.id}", "")?
+        let _ = sql"DELETE FROM old_torrents WHERE kind = ${x.id}".exec()?
+    } }
     let _ = sql"DELETE FROM settings WHERE name = $name".exec()?
     let _ = sql"DELETE FROM files WHERE library_id = $id AND status <> 'processing'".exec()?
     let _ = sql"DELETE FROM past WHERE library_id = $id".exec()?
@@ -358,10 +363,10 @@ pub fn looked(l: Library) needs { sql.Db } fails { sql.Error } {
 
 @derive(sql.Row) struct Target { target: str }
 
-/// Every library file made from a torrent. Their torrents wait until they have been through a flow.
+/// Every library file BloodFlow made from a torrent. Their torrents wait until they have been through a flow.
 pub fn torrent_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
     let out = Set.new<str>()
-    for x in sql"SELECT target FROM torrent_links".query_as<Target>()? { let _ = out.insert(x.target.clone()) }
+    for x in sql"SELECT target FROM torrent_links WHERE own = 1".query_as<Target>()? { let _ = out.insert(x.target.clone()) }
     out
 }
 

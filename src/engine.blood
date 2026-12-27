@@ -70,6 +70,7 @@ fn walk_flow(first: Flow, mut r: Run, mut steps: u64, depth: u64) -> Outcome nee
                 if Monitor.cancelled() { return .Cancelled }
                 Monitor.log("failed: $message")
                 r.fail_reason = message
+                r.failed_at = n.kind.clone()
                 -1
             },
         }

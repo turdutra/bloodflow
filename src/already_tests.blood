@@ -1,0 +1,289 @@
+/// A library that is made where things are already: torrents that seed, films with and without one, and both at once.
+namespace bloodflow
+
+struct Scene { s: TorrentSettings, f: Folders, id: i64, dl: str, lib: str }
+
+/// Films in the library folder before BloodFlow comes, next to the torrents of the stand-in:
+/// a1 Film One (2020) seeds and is hard-linked under someone's own name; a2 Loose Film is there as a converted copy.
+fn scene(t: std.r#test.TempDir, leave: bool, only_new: bool) -> Scene needs { sql.Db, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.tasks.Cancelled, sql.Error, StepError } {
+    let (s, f) = fake_setup(t)?
+    s.url = "http://127.0.0.1:${fake_port(t)?}"
+    s.tmdb_url = "${s.url}/3"
+    put_setting("torrents", std.json.encode(TorrentSettings { listed: true, enabled: true, movies: "", shows: "", ..s.clone() }))?
+    let (dl, lib) = (t.join("downloads")?, t.join("lib/movies")?)
+    std.sys.Fs.make_dir_all("$lib/Film One")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$dl/Film.One.2020.1080p-GRP/film.one.mkv"), std.path.OsPath.from_str("$lib/Film One/Film One.mkv"))?
+    write_file("$lib/Loose Film (2018)/Loose Film.mp4", "converted long ago")?
+    write_file("$lib/Alone (1999)/Alone.mkv", "no torrent has this")?
+    let flow = save_flow(FlowRow { name: "f", doc: film_doc() })?
+    let shelves: Vec<Shelf> = [Shelf { id: "films", name: "", labels: "movies", how: "film", naming: naming("jellyfin", "", "").movie, leave, rules: [rule("any", "", "seed", 1.0, 0.0, false)] }]
+    let id = keep_library(Library { name: "Films", kind: "films", path: lib.clone(), flow_id: flow, extensions: "mkv,mp4", settle_s: 0, only_new, torrents: std.json.encode(shelves) })?
+    Scene { s: torrent_settings()?, f, id, dl, lib }
+}
+
+/// Everything in the library, one path per line.
+fn all_files(lib: str) -> str needs { std.sys.Process } fails { StepError } { sorted_lines(capture("find", [lib.clone(), "-type", "f", "-printf", "%P\n"], 60)?) }
+fn sorted_lines(s: str) -> str {
+    let v = [x.clone() for x in s.trim().split("\n")]
+    v.sort()
+    std.text.join(v, "\n")
+}
+
+const AT_FIRST: str = "Alone (1999)/Alone.mkv\nFilm One/Film One.mkv\nLoose Film (2018)/Loose Film.mp4"
+
+test "leaving everything alone leaves everything alone, and what comes later is taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, true, true)?
+        // Checked before anything was scanned, while it still seeds: one's own file is noted as old all the same.
+        check_later(x.f)?
+        assert made_links("a1")?.len() == 1 && scan(as_saved(x.id)?, x.f)? == 0
+        assert state_of("${x.lib}/Film One/Film One.mkv")? == "left"
+        // Then more than once, and long after the seeding limit was reached.
+        for _ in 0..3 {
+            check_later(x.f)?
+            let _ = step_on("a1", x.s, x.f)?
+            assert scan(as_saved(x.id)?, x.f)? == 0
+        }
+        assert all_files(x.lib)? == AT_FIRST && how_many("left")? == 3 && how_many("queued")? == 0
+        for h in ["a1", "a2", "a9"] { assert row(h)?.status == "left" && !link_torrent(h, x.s)? }
+        assert arriving(x.id)?.is_empty() && library_notes(true)?[0].needs == 0
+        // One that ends later is new, and so is one that gets the category later although it ended long ago.
+        std.sys.write_text(t.join("extra.json")?, "{\"n1\":[\"Part.2020\",[\"Part.2020/part.mkv\"]],\"n2\":[\"Gone.2018\",[\"Twin.Film.2001.mkv\"],\"software\"]}")?
+        std.sys.write_text(t.join("ends.json")?, "{\"n1\":${now_s() + 60}}")?
+        check_later(x.f)?
+        assert row("n1")?.status == "ready" && row("n2")?.status == "skipped"
+        std.sys.write_text(t.join("extra.json")?, "{\"n1\":[\"Part.2020\",[\"Part.2020/part.mkv\"]],\"n2\":[\"Gone.2018\",[\"Twin.Film.2001.mkv\"],\"movies\"]}")?
+        check_later(x.f)?
+        assert row("n2")?.status == "ready" && row("a9")?.status == "left"
+        assert link_torrent("n1", x.s)? && exists("${x.lib}/Part (2020) [tmdbid-41]/Part (2020) [tmdbid-41].mkv")
+        write_file("${x.lib}/New (2025)/New.mkv", "came later")?
+        // The linked one waits for its seeding first.
+        assert scan(as_saved(x.id)?, x.f)? == 1
+    }
+}
+
+test "a torrent that ended while BloodFlow could not see qBittorrent is new" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, true, true)?
+        std.sys.write_text(t.join("ends.json")?, "{\"a9\":${now_s() + 5},\"a2\":${now_s() - 5}}")?
+        check_later(x.f)?
+        assert row("a9")?.status == "ready" && row("a2")?.status == "left"
+        // Changed one's mind: all of them come in, and one's own films still stay as they are.
+        let l = as_saved(x.id)?
+        let shelves = shelves_in(l)
+        shelves[0].leave = false
+        let _ = keep_library(Library { torrents: std.json.encode(shelves), ..l.clone() })?
+        check_later(x.f)?
+        assert row("a1")?.status == "linked" && row("a2")?.message.contains("you have it already") && all_files(x.lib)? == AT_FIRST
+        // And back again: what was not linked is left alone from now on.
+        shelves[0].leave = true
+        let _ = keep_library(Library { torrents: std.json.encode(shelves), ..as_saved(x.id)? })?
+        check_later(x.f)?
+        assert row("a9")?.status == "left" && row("a1")?.status == "linked"
+    }
+}
+
+test "a category added later follows the same choice, and one that is sent to a library comes in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, true, true)?
+        std.sys.write_text(t.join("extra.json")?, "{\"n1\":[\"Part.2020\",[\"Part.2020/part.mkv\"],\"kids\"],\"n2\":[\"Gone.2018\",[\"Twin.Film.2001.mkv\"],\"old\"]}")?
+        std.sys.write_text(t.join("ends.json")?, "{\"a9\":${now_s() + 60}}")?
+        check_later(x.f)?
+        assert row("a9")?.status == "ready" && row("n1")?.status == "skipped" && left_count(x.id)? > 0
+        // Added in the settings: what has it now was there before, but what this library had been given stays new.
+        let shelves = shelves_in(as_saved(x.id)?)
+        shelves[0].labels = "movies, kids"
+        let _ = keep_library(Library { torrents: std.json.encode(shelves), ..as_saved(x.id)? })?
+        std.sys.Fs.remove(t.join("ends.json")?)?
+        check_later(x.f)?
+        assert row("n1")?.status == "left" && row("a9")?.status == "ready"
+        // Sent there from the list of torrents without a library.
+        shelves[0].labels = "movies, kids, old"
+        shelves[0].fetch = true
+        let _ = keep_library(Library { torrents: std.json.encode(shelves), ..as_saved(x.id)? })?
+        check_later(x.f)?
+        assert row("n2")?.status == "ready" && row("n1")?.status == "left" && !shelves_in(as_saved(x.id)?)[0].fetch
+        // One of the old ones is brought in by hand.
+        let before = left_count(x.id)?
+        assert bring_in("n1", false, x.f)? && row("n1")?.status == "linked" && left_count(x.id)? == before - 1
+        // The library goes, and so does what was noted for it.
+        delete_library(x.id)?
+        assert sql"SELECT count(*) FROM old_torrents".scalar<i64>()? == 0 && get_setting("noted:films")? == ""
+    }
+}
+
+test "bringing torrents in recognises what is there, and converts nothing that still seeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, false, false)?
+        // Before qBittorrent was asked: what has a second name somewhere waits, the others need not.
+        assert waits_for_torrents(as_saved(x.id)?)? && scan(as_saved(x.id)?, x.f)? == 2
+        assert state_of("${x.lib}/Film One/Film One.mkv")? == "" && state_of("${x.lib}/Alone (1999)/Alone.mkv")? == "queued"
+        check_later(x.f)?
+        assert !waits_for_torrents(as_saved(x.id)?)?
+        // The hard link is known for what it is, and the converted copy stays without a question.
+        assert row("a1")?.status == "linked" && made_links("a1")?.len() == 1 && !made_links("a1")?[0].own
+        assert row("a2")?.status == "left" && row("a2")?.message == "you have it already: Loose Film (2018)/Loose Film.mp4"
+        assert row("a9")?.status == "ready" && all_files(x.lib)? == AT_FIRST
+        assert scan(as_saved(x.id)?, x.f)? == 0
+        // Seeded enough: now it may be converted. The torrent itself is not for BloodFlow to remove.
+        assert step_on("a1", x.s, x.f)?.contains("next scan") && scan(as_saved(x.id)?, x.f)? == 1
+        while run_next(x.f)? { continue }
+        assert step_on("a1", x.s, x.f)?.contains("only removes torrents it linked itself")
+        check_later(x.f)?
+        assert row("a1")?.status == "linked" && !undo_torrent("a1", x.s)? && all_files(x.lib)? == AT_FIRST
+        assert !std.sys.Fs.read_text(t.join("log")?)?.contains("delete")
+    }
+}
+
+test "files are converted while their torrents are left alone, but not before those have seeded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, true, false)?
+        // The queue had it before anyone knew that it seeds.
+        put_setting("noted:films", "1")?
+        assert scan(as_saved(x.id)?, x.f)? == 3
+        put_setting("noted:films", "")?
+        check_later(x.f)?
+        assert row("a1")?.status == "left" && state_of("${x.lib}/Film One/Film One.mkv")? == "aside"
+        while run_next(x.f)? { continue }
+        assert how_many("done")? == 2 && scan(as_saved(x.id)?, x.f)? == 0
+        // Reached its limit (ratio 1 of 1.5).
+        let _ = step_on("a1", x.s, x.f)?
+        assert row("a1")?.status == "left" && scan(as_saved(x.id)?, x.f)? == 1
+        while run_next(x.f)? { continue }
+        assert how_many("done")? == 3 && all_files(x.lib)? == AT_FIRST
+        // Away with all others, and back: it is not missing any more, although nothing of it was linked.
+        std.sys.write_text(t.join("hidden.json")?, "{\"*\":1}")?
+        check_later(x.f)?
+        assert row("a1")?.lost == LOST_ASKS
+        std.sys.Fs.remove(t.join("hidden.json")?)?
+        check_later(x.f)?
+        assert row("a1")?.lost == LOST_NO && row("a1")?.gone == 0 && lost_torrents()?.is_empty()
+        // One without a limit waits until it has left qBittorrent.
+        let _ = sql"UPDATE torrents SET stage = ''".exec()?
+        let _ = sql"DELETE FROM files".exec()?
+        let l = as_saved(x.id)?
+        let shelves = shelves_in(l)
+        shelves[0].rules = []
+        let _ = keep_library(Library { torrents: std.json.encode(shelves), ..l.clone() })?
+        check_later(x.f)?
+        let _ = step_on("a1", torrent_settings()?, x.f)?
+        assert scan(as_saved(x.id)?, x.f)? == 2
+        std.sys.write_text(t.join("hidden.json")?, "{\"a1\":1}")?
+        check_later(x.f)?
+        an_hour_on()?
+        check_later(x.f)?
+        assert step_on("a1", x.s, x.f)?.contains("next scan") && scan(as_saved(x.id)?, x.f)? == 1
+    }
+}
+
+test "a better version of a film one has is asked about, and each answer does what it says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, true, true)?
+        std.sys.write_text(t.join("ends.json")?, "{\"a2\":${now_s() + 60}}")?
+        check_later(x.f)?
+        let own = "${x.lib}/Loose Film (2018)/Loose Film.mp4"
+        let new = "${x.lib}/Loose Film (2018) [tmdbid-21]/Loose Film (2018) [tmdbid-21].mkv"
+        assert row("a2")?.status == "review" && arriving(x.id)?.len() == 1 && std.json.decode<Plan>(row("a2")?.plan)?.have == [own.clone()]
+        assert !link_torrent("a2", x.s)? && all_files(x.lib)? == AT_FIRST
+        assert keep_mine("a2")? && row("a2")?.status == "left"
+        check_later(x.f)?
+        assert row("a2")?.message == "you kept your own" && arriving(x.id)?.is_empty()
+        // Having both.
+        assert bring_in("a2", true, x.f)? && exists(own) && exists(new)
+        assert undo_torrent("a2", x.s)? && !exists(new) && exists(own)
+        // Taking its place: one's own goes to the trash.
+        let _ = sql"DELETE FROM fixes".exec()?
+        let _ = sql"UPDATE torrents SET hold = 0".exec()?
+        check_later(x.f)?
+        assert row("a2")?.status == "review" && take_place("a2", x.s, x.f)?
+        assert !exists(own) && exists(new) && row("a2")?.status == "linked"
+        assert std.sys.Fs.read_text(std.path.join(x.f.trash, "Loose Film.mp4"))? == "converted long ago"
+        check_later(x.f)?
+        assert row("a2")?.status == "linked"
+    }
+}
+
+test "a place that cannot be taken gives one's own film back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, true, true)?
+        std.sys.write_text(t.join("ends.json")?, "{\"a2\":${now_s() + 60}}")?
+        check_later(x.f)?
+        std.sys.Fs.remove("${x.dl}/Loose.Film.2019.mkv")?
+        assert !take_place("a2", x.s, x.f)? && row("a2")?.status == "problem" && all_files(x.lib)? == AT_FIRST
+    }
+}
+
+test "of a season only the missing episodes come in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let (s, f) = fake_setup(t)?
+        s.url = "http://127.0.0.1:${fake_port(t)?}"
+        s.tmdb_url = "${s.url}/3"
+        put_setting("torrents", std.json.encode(TorrentSettings { listed: true, movies: "", shows: "", ..s.clone() }))?
+        let lib = t.join("lib/tv")?
+        write_file("$lib/Show Name (2015)/Season 1/Show Name - s01e01 - Pilot.mp4", "my own")?
+        write_file("$lib/Other Show (2015)/Season 1/Other Show S01E02.mp4", "another show")?
+        let shelves: Vec<Shelf> = [Shelf { id: "tv", name: "", labels: "tv", how: "series", naming: naming("jellyfin", "", "").episode }]
+        let _ = keep_library(Library { name: "Shows", kind: "series", path: lib.clone(), flow_id: 0, settle_s: 0, torrents: std.json.encode(shelves) })?
+        check_later(f)?
+        let p = std.json.decode<Plan>(row("a3")?.plan)?
+        assert row("a3")?.status == "ready" && p.links.len() == 1 && p.left[0].why.contains("Pilot.mp4")
+        assert link_torrent("a3", torrent_settings()?)?
+        assert exists("$lib/Show Name (2015) [tmdbid-61]/Season 01/Show Name S01E02.mkv") && !exists("$lib/Show Name (2015) [tmdbid-61]/Season 01/Show Name S01E01.mkv")
+    }
+}
+
+test "which file counts as the same film" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for x in ["Dune (1984)/Dune.mkv", "Heat (1995) [tmdbid-949]/Heat.mkv", "Solaris.mkv", "Alien (1979)/extras/Alien trailer.mkv", "Alien (1979)/notes.txt"] { write_file(t.join("lib/$x")?, x)? }
+        let h = holding_of(Shelf { id: "a", name: "", folder: t.join("lib")?, how: "film" }, Set.new<str>())
+        assert has_already(h, "Dune (2021) [tmdbid-438631]/Dune (2021).mkv").is_none()
+        assert has_already(h, "Dune (1984) [tmdbid-841]/Dune (1984).mkv") is .Some(a) && a.1
+        assert has_already(h, "Heat (1995) [tmdbid-949]/Heat (1995).mkv") is .Some(b) && b.1
+        // Another number at TMDb is another film, whatever the title says.
+        assert has_already(h, "Heat (1995) [tmdbid-1]/Heat (1995).mkv").is_none()
+        assert has_already(h, "Solaris (1972) [tmdbid-593]/Solaris (1972).mkv") is .Some(c) && !c.1
+        assert has_already(h, "Alien (1979) [tmdbid-348]/Alien (1979).mkv").is_none()
+    }
+}

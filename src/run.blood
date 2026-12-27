@@ -61,6 +61,8 @@ pub struct Run {
     finished: bool,
     /// Where the trash keeps the original, once a step has replaced it.
     kept: str,
+    /// The kind of the step that failed last.
+    failed_at: str,
 }
 
 /// Several steps ask about the same file; ffprobe runs again only when it is another one or has changed.
@@ -78,13 +80,15 @@ pub struct Guard {
     folders: Vec<str>,
     /// Library folders, which stay writable even when a downloads folder contains them.
     except: Vec<str>,
+    /// What belongs to a torrent although it lies in a library folder. This counts before `except`.
+    owned: Vec<str> = [],
 }
 
 fn inside(path: str, folder: str) -> bool { !folder.is_empty() && (path == folder || path.starts_with(if folder == "/" { "/" } else { "$folder/" })) }
 
 pub fn Guard.covers(g: Guard, path: str) -> bool {
     let p = std.path.normalize(path)
-    g.folders.any({ f => inside(p, f) }) && !g.except.any({ e => inside(p, e) })
+    g.owned.any({ o => inside(p, o) }) || g.folders.any({ f => inside(p, f) }) && !g.except.any({ e => inside(p, e) })
 }
 
 /// Refuses to change a file a torrent client looks after.
@@ -107,6 +111,7 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         reads: [],
         later: 0,
         seen: .None, given: [], defaults: Map.new<str, str>(), used: false, finished: false, kept: "",
+        failed_at: "",
     }
 }
 

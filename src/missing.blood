@@ -1,0 +1,185 @@
+/// When something goes missing: torrents that vanish or come back, disks that are away, and downloads that lie where
+/// a library would find them. The rule for all of it: missing is not proof, so nothing is converted because of it.
+namespace bloodflow
+
+// ---- where qBittorrent saves ----
+
+@derive(std.Json) struct QbCategory { @std.Json(rename: "savePath") folder: str = "" }
+
+/// The folder of a category as this server sees it. `own` when someone has set it in qBittorrent; otherwise it is the
+/// one qBittorrent would make, which it does not use for torrents that were given another place.
+pub struct CategoryFolder { name: str, folder: str, own: bool }
+
+/// Keeps the folders of all categories. They only help to check the setup, so trouble here is no trouble.
+fn note_folders(s: TorrentSettings, answer: str, folder: str) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let all: Map<str, QbCategory> = try { std.json.decode<Map<str, QbCategory>>(answer)? } catch { _ => return }
+    let home = try { qb_get(s, "app/defaultSavePath", folder)?.trim() } catch { StepError { .. } => get_setting("qb_home")? }
+    if home.starts_with("/") { put_setting("qb_home", home)? }
+    let out = Map.new<str, str>()
+    all.for_each({ k, v => out.insert(k.clone(), v.folder.clone()) })
+    put_setting("qb_folders", std.json.encode(out))?
+}
+
+pub fn category_folders(s: TorrentSettings) -> Vec<CategoryFolder> needs { sql.Db } fails { sql.Error } {
+    let all: Map<str, str> = try { std.json.decode<Map<str, str>>(get_setting("qb_folders")?)? } catch { std.json.Bad { .. } => Map.new<str, str>(), _ => ? }
+    let home = get_setting("qb_home")?
+    let out: Vec<CategoryFolder> = []
+    for name in all.keys() {
+        let set = no_slash(all.get_cloned(name) ?? "")
+        let whole = if set.starts_with("/") { set.clone() } else if home.is_empty() { continue } else { std.path.join(home, if set.is_empty() { name.clone() } else { set.clone() }) }
+        out.push(CategoryFolder { name: name.clone(), folder: std.path.normalize(local_path(whole, s)), own: !set.is_empty() })
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+fn real_folder(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? no_slash(path) }
+
+/// Why a library cannot be in this folder, or nothing. A library that lies inside a downloads folder is fine; one that
+/// is it, or has it inside, would send downloads through its flow while they seed.
+pub fn download_trouble(path: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let s = torrent_settings()?
+    let mine = real_folder(path)
+    let used = Set.new<str>()
+    for t in sql"SELECT DISTINCT folder AS target FROM torrents WHERE origin = 'qb' AND folder <> ''".query_as<TargetRow>()? { let _ = used.insert(std.path.normalize(t.target)) }
+    for c in category_folders(s)? {
+        let theirs = real_folder(c.folder)
+        if (c.own || used.contains(c.folder)) && inside(theirs, mine) {
+            return "qBittorrent saves the category ${c.name} in ${c.folder}, so a library cannot be ${if theirs == mine { "there" } else { "around it" }}: its downloads would be converted while they seed. Give the library a folder of its own, and BloodFlow links finished downloads into it"
+        }
+    }
+    ""
+}
+
+/// Everything torrents hold below this folder. A library may have been made there before BloodFlow refused that, and
+/// some people seed straight from their library.
+fn owned_below(root: str) -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out = Set.new<str>()
+    for t in sql"SELECT content AS target FROM torrents WHERE origin = 'qb' AND content <> '' AND status <> 'removed'".query_as<TargetRow>()? { if inside(t.target, root) { let _ = out.insert(t.target.clone()) } }
+    out
+}
+
+/// Whether a file is one of these, or lies in one of them.
+fn is_owned(owned: Set<str>, path: str, root: str) -> bool {
+    if owned.is_empty() { return false }
+    let at = path.clone()
+    while inside(at, root) && at.len() > 1 {
+        if owned.contains(at) { return true }
+        at = parent_dir(at)
+    }
+    false
+}
+
+// ---- torrents that vanish ----
+
+/// Not lost, lost together with others and nobody has decided, and lost but still waited for.
+const LOST_NO: i64 = 0
+const LOST_ASKS: i64 = 1
+const LOST_WAITS: i64 = 2
+
+/// Whether so many torrents went missing at once that a mishap is more likely than someone tidying up.
+pub fn looks_lost(missing: u64, all: u64, none_left: bool) -> bool {
+    missing > 0 && (none_left || missing >= 3 && (missing * 3 >= all || missing >= 10))
+}
+
+/// The hour a torrent may be away only counts while qBittorrent answers. After a longer silence the time in which
+/// nobody could have seen it is taken out.
+fn count_silence(s: TorrentSettings, now: i64) needs { sql.Db } fails { sql.Error } {
+    let before = std.num.parse_i64(get_setting("qb_answered")?) ?? 0
+    put_setting("qb_answered", "$now")?
+    // Without automatic checks, up to an hour between two of them counts.
+    let most = if s.enabled { std.num.max(s.minutes, 1) * 60 + 300 } else { AWAY_S }
+    let silent = now - before - most
+    if before > 0 && silent > 0 { let _ = sql"UPDATE torrents SET gone = gone + $silent WHERE gone > 0".exec()? }
+}
+
+/// What a person decided about torrents that vanished together: `wait` for them, or they are `gone`.
+pub fn decide_lost(how: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if how == "wait" { return sql"UPDATE torrents SET lost = $LOST_WAITS WHERE lost = $LOST_ASKS".exec()? }
+    let since = now_s() - AWAY_S
+    sql"UPDATE torrents SET lost = $LOST_NO, gone = $since WHERE lost <> $LOST_NO AND gone > 0".exec()?
+}
+
+/// Remembers which library files a torrent had, before that is forgotten.
+fn keep_past(t: TorrentRow) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let links = made_links(t.hash)?
+    if links.is_empty() { return }
+    // The list of torrents leaves out the plan, which it needs again.
+    let whole = torrent(t.hash)? ?? t.clone()
+    let (a, b, now) = (std.json.encode(links), std.json.encode(whole), now_s())
+    let _ = sql"INSERT INTO past_torrents(hash, links, doc, left_at) VALUES(${t.hash}, $a, $b, $now) ON CONFLICT(hash) DO UPDATE SET links = excluded.links, doc = excluded.doc, left_at = excluded.left_at".exec()?
+    let old = now - 365 * DAY_S
+    let _ = sql"DELETE FROM past_torrents WHERE left_at < $old".exec()?
+}
+
+@derive(sql.Row) struct PastRow { links: str, doc: str }
+
+/// A torrent that was here before gets its library files back, instead of being linked a second time.
+fn come_back(row: TorrentRow) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(p) = sql"SELECT links, doc FROM past_torrents WHERE hash = ${row.hash}".query_opt<PastRow>()? else { return false }
+    let _ = sql"DELETE FROM past_torrents WHERE hash = ${row.hash}".exec()?
+    let links: Vec<MadeLink> = try { std.json.decode<Vec<MadeLink>>(p.links)? } catch { _ => return false }
+    let old: TorrentRow = try { std.json.decode<TorrentRow>(p.doc)? } catch { _ => return false }
+    let here = [l.clone() for l in links if exists(l.target)]
+    if here.is_empty() { return false }
+    let now = now_s()
+    for l in here { let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made, own) VALUES(${row.hash}, ${std.path.join(row.folder, rest_of(l.source, old.folder))}, ${l.target}, ${l.dev}, ${l.inode}, $now, ${l.own})".exec()? }
+    store(TorrentRow { status: if old.status == "left" { "left" } else { "linked" }, message: "it is back in qBittorrent, and its files in the library are known", labels: row.labels.clone(), folder: row.folder.clone(), checked: row.checked, tracker: row.tracker.clone(), ratio: row.ratio, seeded: row.seeded, content: row.content.clone(), ..old.clone() })?
+    let _ = sql"UPDATE torrents SET gone = 0, lost = 0, stage = '' WHERE rowid = ${torrent_at(row.hash)?}".exec()?
+    true
+}
+
+/// The part of a path below a folder, or its name when it is elsewhere.
+fn rest_of(path: str, folder: str) -> str { if !folder.is_empty() && path.starts_with("$folder/") { path[folder.len() + 1..path.len()].clone() } else { file_name(path) } }
+
+// ---- disks that are away ----
+
+/// Which folder this really is: the same path is another one once a disk is mounted there.
+fn place_of(path: str) -> str needs { std.sys.Fs } {
+    let info = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/mountinfo") ?? [])
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    let mount = mount_of(info, real)
+    let at = mount.find(" ") ?? 0
+    let inode = try { std.sys.Fs.stat(real)?.inode } catch { _ => 0 }
+    "$inode${mount[at..mount.len()].clone()}"
+}
+
+fn change_setting(name: str, value: str) needs { sql.Db } fails { sql.Error } {
+    if get_setting(name)? == value { return }
+    if value.is_empty() { let _ = sql"DELETE FROM settings WHERE name = $name".exec()? } else { put_setting(name, value)? }
+}
+
+/// Files wait for their disk under this reason.
+const DISK_AWAY: str = "its disk is away"
+
+/// Whether the disk of a library is away: its folder is empty or gone, and not the one that had something in it. A folder
+/// that a flow has emptied is still the same.
+fn is_away(id: i64, path: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if in_reach(path) { return false }
+    let seat = get_setting("seat:$id")?
+    !seat.is_empty() && seat != place_of(path)
+}
+
+/// Before each scan. An empty folder may be a disk that is not mounted. If it is another folder once there is something
+/// in it, what is there was there before this library, whatever the first look at the empty one said.
+fn note_place(l: Library) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let name = "place:${l.id}"
+    let known = sql"SELECT 1 FROM files WHERE library_id = ${l.id} LIMIT 1".scalar_opt<i64>()?.is_some()
+    if !in_reach(l.path) {
+        if known { if is_away(l.id, l.path)? { change_setting("away:${l.id}", "1")? } } else { change_setting(name, place_of(l.path))? }
+        return
+    }
+    change_setting("seat:${l.id}", place_of(l.path))?
+    if !get_setting("away:${l.id}")?.is_empty() {
+        change_setting("away:${l.id}", "")?
+        let _ = sql"UPDATE files SET hold = 0, reason = '' WHERE library_id = ${l.id} AND status = 'queued' AND reason = $DISK_AWAY".exec()?
+    }
+    let was = get_setting(name)?
+    if was.is_empty() { return }
+    change_setting(name, "")?
+    if known || was == place_of(l.path) { return }
+    if l.only_new { let _ = sql"UPDATE libraries SET first_look = 1 WHERE id = ${l.id}".exec()? } else { let _ = sql"UPDATE libraries SET waiting = 1 WHERE id = ${l.id}".exec()? }
+}
+
+/// What the scan and the queue remember about a library, which goes with it.
+fn forget_marks(id: i64) needs { sql.Db } fails { sql.Error } { for x in ["place", "seat", "away", "held", "alike", "fine", "room", "overlap"] { change_setting("$x:$id", "")? } }

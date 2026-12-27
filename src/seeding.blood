@@ -117,6 +117,7 @@ fn waiting_for(hash: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error 
         let state = sql"SELECT status, reason FROM files WHERE path = ${l.target}".query_opt<FileState>()?
         if state is .Some(s) {
             if s.status == "done" { done += 1 }
+            if s.status == "left" { return "stays: ${file_name(l.target)} was in the library before, and is left alone" }
             if s.status == "failed" || s.status == "cancelled" { return "stays: ${file_name(l.target)} ${s.status}${if s.reason.is_empty() { "" } else { " (${tail(s.reason, 200)})" }}" }
         }
     }
@@ -213,6 +214,7 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     }
     let wait = waiting_for(t.hash)?
     if !wait.is_empty() { return wait }
+    if links.any({ l => !l.own }) { return "stays: its files were in the library before BloodFlow, which only removes torrents it linked itself" }
 
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(whole) { whole.plan } else { "" })?) } catch { _ => .None }
     let .Some(p) = plan else { return "stays: its plan could not be read" }
@@ -251,6 +253,7 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders) -> str needs { sql
     note("BloodFlow", "removed torrent", t.name)?
     // Its days in the trash have passed already, unless the trash is never emptied.
     if s.keep_days >= 0 || read_settings()?.trash_days > 0 { plan_trash(links, f)? }
+    keep_past(t)?
     let hash = t.hash.clone()
     let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
     let _ = sql"UPDATE torrents SET status = 'removed', stage = '' WHERE rowid = ${torrent_at(hash)?}".exec()?
@@ -294,10 +297,12 @@ pub fn empty_due(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } 
 
 /// Moves every linked torrent along after a check. Returns whether any tag may have to change.
 pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    let bound = Set.new<str>()
+    for x in sql"SELECT DISTINCT hash FROM torrent_links".query_as<HashRow>()? { let _ = bound.insert(x.hash.clone()) }
     for t in torrents()? {
         if Jobs.stopping() { return }
-        if t.status != "linked" { continue }
-        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else { advance(t, s, f)? } } catch {
+        if t.status == "removed" || t.status != "linked" && !bound.contains(t.hash) { continue }
+        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else if t.status != "linked" { advance_left(t, s)? } else { advance(t, s, f)? } } catch {
             StepError { message } => "stays for now: $message",
             _ => ?,
         }

@@ -1,0 +1,336 @@
+/// What is there before a library begins: torrents that finished long ago, files that are a torrent's data under another
+/// name, and films it has already. Nothing here changes a file, except `take_place`, which someone has to ask for.
+namespace bloodflow
+
+// ---- torrents from before ----
+
+/// Whether a torrent's download ended after its library was saved. When that is not known it did not.
+fn began_after(t: QbTorrent, since: i64) -> bool { t.completion_on > 0 && t.completion_on > since }
+
+/// Whether the first check since a library was saved has noted what was there.
+fn is_noted(x: Shelf) -> bool needs { sql.Db } fails { sql.Error } { x.since == 0 || get_setting("noted:${x.id}")? == "1" }
+
+/// `why` is empty for one that was there before, and `mine` when someone kept their own film instead.
+fn leave_torrent(hash: str, kind: str, why: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO old_torrents(hash, kind, why) VALUES($hash, $kind, $why) ON CONFLICT(hash, kind) DO UPDATE SET why = excluded.why".exec()?
+}
+
+/// Why a torrent is left alone, or nothing.
+fn left_why(hash: str, kind: str) -> Option<str> needs { sql.Db } fails { sql.Error } { sql"SELECT why FROM old_torrents WHERE hash = $hash AND kind = $kind".scalar_opt<str>()? }
+
+/// Whether an earlier check has looked at a torrent for this destination already. Then it is not from before.
+fn judged_before(hash: str, kind: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM torrents WHERE hash = $hash AND kind = $kind AND status IN ('ready', 'review', 'problem', 'later')".scalar_opt<i64>()?.is_some()
+}
+
+/// Saves a library someone has filled in, in one go with what its choices mean for the files and torrents it knows. When its torrents began is decided here, not by the page.
+pub fn keep_library(given: Library) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            let l = given.clone()
+            l.torrents = std.json.encode(begin_shelves(l)?)
+            let id = save_library(l)?
+            // Whatever stopped it may have been put right just now.
+            for x in ["held", "alike", "fine", "overlap"] { change_setting("$x:$id", "")? }
+            id
+        }
+    })?
+}
+
+fn begin_shelves(l: Library) -> Vec<Shelf> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let old = if l.id == 0 { [] } else if libraries()?.find({ x => x.id == l.id }) is .Some(x) { shelves_in(x) } else { [] }
+    let now = now_s()
+    let out: Vec<Shelf> = []
+    for x in shelves_in(l) {
+        let y = x.clone()
+        let kind = x.id.clone()
+        if old.find({ o => o.id == kind }) is .Some(was) {
+            let again = lower(was.labels) != lower(x.labels) && !x.fetch || x.leave && !was.leave
+            y.fetch = false
+            y.since = if again { now } else { was.since }
+            if again { change_setting("noted:$kind", "")? }
+            // Those a check has seen for this library already are there now as well.
+            if x.leave && !was.leave { let _ = sql"INSERT INTO old_torrents(hash, kind, why) SELECT hash, kind, '' FROM torrents WHERE origin = 'qb' AND kind = $kind AND status NOT IN ('linked', 'removed') ON CONFLICT(hash, kind) DO NOTHING".exec()? }
+            if !x.leave && was.leave { let _ = sql"DELETE FROM old_torrents WHERE kind = $kind AND why = ''".exec()? }
+        } else {
+            y.fetch = false
+            y.leave = x.leave && !x.fetch
+            y.since = now
+            change_setting("noted:$kind", "")?
+        }
+        out.push(y)
+    }
+    out
+}
+
+/// Only what is written down, without the one `own_shelves` makes up.
+fn shelves_in(l: Library) -> Vec<Shelf> { try { std.json.decode<Vec<Shelf>>(l.torrents)? } catch { _ => [] } }
+
+/// Whether a library has to wait for a first look at qBittorrent, to know which of its files still seed.
+fn waits_for_torrents(l: Library) -> bool needs { sql.Db } fails { sql.Error } {
+    if !qb_address_ok(stored_settings()?.url) { return false }
+    for x in shelves_in(l) { if !x.labels.trim().is_empty() && !is_noted(x)? { return true } }
+    false
+}
+
+/// Lets torrents in that were left alone: one, or all of a library (`library:3`). Then they are judged like new ones.
+fn let_in(what: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let hashes: Vec<str> = [what.clone()]
+    if what.starts_with("library:") {
+        let id = std.num.parse_i64(what[8..what.len()].clone()) ?? 0
+        let kinds = kinds_of(id)?
+        if kinds.is_empty() { return [] }
+        hashes = [x.hash.clone() for x in sql"SELECT hash FROM torrents WHERE origin = 'qb' AND status = 'left' AND kind IN ${sql.list(kinds)}".query_as<HashRow>()?]
+    }
+    for h in hashes { let _ = sql"DELETE FROM old_torrents WHERE hash = $h".exec()? }
+    hashes
+}
+
+@derive(sql.Row, std.Json) pub struct LostRow { hash: str, name: str, labels: str }
+
+/// The torrents that vanished together, whatever was decided about them.
+pub fn lost_torrents() -> Vec<LostRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, labels FROM torrents WHERE lost <> 0 AND gone > 0 ORDER BY name".query_as<LostRow>()? }
+
+/// How many torrents a library leaves alone.
+pub fn left_count(library: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let kinds = kinds_of(library)?
+    if kinds.is_empty() { return 0 }
+    sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'left' AND kind IN ${sql.list(kinds)}".scalar<i64>()?
+}
+
+/// The destinations of a library, by their ids.
+pub fn kinds_of(library: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } { [x.id.clone() for x in torrent_settings()?.shelves if x.library == library] }
+
+/// Where qBittorrent puts the torrents of a category, and how that goes together with the folder of a library.
+@derive(std.Json) pub struct PlaceCheck { folder: str = "", note: str = "", wrong: bool = false }
+
+pub fn check_place(path: str, category: str) -> PlaceCheck needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let s = torrent_settings()?
+    let here = path.starts_with("/") && exists(path)
+    let trouble = if here { download_trouble(path)? } else { "" }
+    let .Some(c) = category_folders(s)?.find({ x => lower(x.name) == lower(category) }) else { return PlaceCheck { note: trouble.clone(), wrong: !trouble.is_empty() } }
+    if !trouble.is_empty() { return PlaceCheck { folder: c.folder.clone(), note: "$trouble.", wrong: true } }
+    if !exists(c.folder) {
+        // One that nobody set is made with its first torrent, if at all.
+        if !c.own { return PlaceCheck { folder: c.folder.clone() } }
+        return PlaceCheck { folder: c.folder.clone(), note: "BloodFlow cannot see it. If qBittorrent knows it by another path, set both under Settings, qBittorrent.", wrong: true }
+    }
+    if !here { return PlaceCheck { folder: c.folder.clone() } }
+    let apart = link_trouble(c.folder, path)
+    if apart.is_empty() { PlaceCheck { folder: c.folder.clone(), note: "Finished downloads can be linked from there." } } else { PlaceCheck { folder: c.folder.clone(), note: apart, wrong: true } }
+}
+
+// ---- what a library holds ----
+
+/// A film or episode in a library, by what its name says.
+struct Owned { path: str, year: i64, tmdb: str, season: u64, first: u64, last: u64 }
+
+/// A library's files by title and by data. Made once per check, and only when a torrent has to be compared.
+struct Holding { root: str, how: str, titles: Map<str, Vec<Owned>>, data: Map<str, str> }
+
+fn holding_of(x: Shelf, owned: Set<str>) -> Holding needs { std.sys.Fs } {
+    let root = no_slash(x.folder)
+    let h = Holding { root: root.clone(), how: x.how.clone(), titles: Map.new<str, Vec<Owned>>(), data: Map.new<str, str>() }
+    let dirs: Vec<str> = [root.clone()]
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? ""
+        for path in files_and_folders(dir, mut dirs) {
+            if is_owned(owned, path, root) { continue }
+            let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+            if st.nlink > 1 { h.data.insert("${st.dev}:${st.inode}", path.clone()) }
+            if seen_as(x.how, root, path) is .Some(o) {
+                let all = h.titles.get_cloned(o.0) ?? []
+                all.push(o.1.clone())
+                h.titles.insert(o.0.clone(), all)
+            }
+        }
+    }
+    h
+}
+
+/// The title a video counts under, and the rest of what its name says. Trailers and the like are no film.
+fn seen_as(how: str, root: str, path: str) -> Option<(str, Owned)> {
+    if how != "film" && how != "series" || !list_has(VIDEO, extension(path)) || unwanted(path).is_some() { return .None }
+    let dirs = path[std.num.min(root.len() + 1, path.len())..path.len()].clone().split("/")
+    let _ = dirs.pop() ?? ""
+    if dirs.any({ d => beside(d) }) { return .None }
+    let n = name_item(if how == "series" { "series" } else { "films" }, root, path, Map.new<str, str>())
+    let title = plain_title(n.title)
+    if title.is_empty() { return .None }
+    let e = find_episode(file_name(path)) ?? EpisodeName { season: 0, first: 0, last: 0, at: 0 }
+    .Some((title, Owned { path: path.clone(), year: n.year, tmdb: n.tmdb.clone(), season: e.season, first: e.first, last: e.last }))
+}
+
+/// The file a library has of this already, and whether that is certain.
+fn has_already(h: Holding, target: str) -> Option<(str, bool)> {
+    let .Some(x) = seen_as(h.how, h.root, std.path.join(h.root, target)) else { return .None }
+    let (title, want) = (x.0.clone(), x.1.clone())
+    let maybe: Option<(str, bool)> = .None
+    for o in (h.titles.get_cloned(title) ?? []) {
+        if h.how == "series" && (o.season != want.season || o.first == 0 || want.first > o.last || want.last < o.first) { continue }
+        if !o.tmdb.is_empty() && !want.tmdb.is_empty() {
+            if o.tmdb == want.tmdb { return .Some((o.path.clone(), true)) }
+            continue
+        }
+        if o.year > 0 && o.year == want.year { return .Some((o.path.clone(), true)) }
+        // A name without a year may be this one. With years that differ by more than one it is another film.
+        if o.year == 0 || want.year == 0 || o.year == want.year + 1 || want.year == o.year + 1 { maybe = .Some((o.path.clone(), false)) }
+    }
+    maybe
+}
+
+fn below(root: str, path: str) -> str { if path.starts_with("$root/") { path[root.len() + 1..path.len()].clone() } else { path.clone() } }
+
+// ---- files that are a torrent's data ----
+
+/// Notes the files of a library that are this torrent's data under a name BloodFlow did not make. From then on they wait
+/// while it seeds, like the ones it linked. Answers which of the torrent's files they are, and where they lie.
+fn adopt(hash: str, files: Vec<TorrentFile>, folder: str, h: Holding) -> Map<str, str> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let out = Map.new<str, str>()
+    let known = made_links(hash)?
+    for l in known { if !l.own && !exists(l.target) { let _ = sql"DELETE FROM torrent_links WHERE id = ${l.id}".exec()? } }
+    let now = now_s()
+    for f in files {
+        if !sound_source(f.name) { continue }
+        let source = std.path.join(folder, f.name)
+        if known.find({ l => !l.own && l.source == source && exists_in(h, l.target) }) is .Some(l) {
+            out.insert(f.name.clone(), l.target.clone())
+            continue
+        }
+        let st = std.sys.Fs.stat(source) catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) || st.nlink < 2 { continue }
+        let .Some(path) = h.data.get_cloned("${st.dev}:${st.inode}") else { continue }
+        if path == source { continue }
+        out.insert(f.name.clone(), path.clone())
+        if known.any({ l => l.target == path }) { continue }
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made, own) VALUES($hash, $source, $path, ${st.dev.to_i64()}, ${st.inode.to_i64()}, $now, 0)".exec()?
+        // It may have been put in the queue before anyone knew that it still seeds.
+        let _ = sql"UPDATE files SET status = 'aside' WHERE path = $path AND status = 'queued' AND started = 0 AND once = 0".exec()?
+    }
+    out
+}
+
+fn exists_in(h: Holding, path: str) -> bool { inside(path, h.root) }
+
+/// Whether any file of a torrent has a second name somewhere, so that it is worth looking for it.
+fn shares_data(files: Vec<TorrentFile>, folder: str) -> bool needs { std.sys.Fs } {
+    files.any({ f => (try { std.sys.Fs.stat(std.path.join(folder, f.name))?.nlink } catch { _ => 0 }) > 1 })
+}
+
+fn takes_out(mut p: Plan, link: Link, why: str) {
+    // Its subtitles go with it: alone they would only make a second folder.
+    let base = "${link.to[0..link.to.len() - extension(link.to).len()].clone()}"
+    let stay: Vec<Link> = []
+    for x in p.links {
+        if x.from == link.from || list_has(TEXT_SUBS, extension(x.to)) && x.to.starts_with(base) { p.left.push(Left { file: x.from.clone(), why: why.clone() }) } else { stay.push(x.clone()) }
+    }
+    p.links = stay
+}
+
+/// Compares a torrent that could be linked with what its library has. `early` when it was there before the library:
+/// then someone's own files simply stay, and nobody is asked about hundreds of them.
+fn compare(mut row: TorrentRow, files: Vec<TorrentFile>, h: Holding, early: bool) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(row.plan)?) } catch { _ => .None }
+    let .Some(whole) = plan else { return }
+    let p = whole.clone()
+    let mine = adopt(row.hash, files, row.folder, h)?
+    for l in whole.links { if mine.get_cloned(l.from) is .Some(at) { takes_out(mut p, l, "it is in the library already, as ${below(h.root, at)}") } }
+    if p.links.is_empty() && !whole.links.is_empty() {
+        row.plan = std.json.encode(p)
+        row.status = "linked"
+        row.message = "its files were in the library already"
+        return
+    }
+    if get_fix("have:${row.hash}")? != "both" {
+        let have: Vec<str> = []
+        let sure = true
+        for l in p.links.clone() {
+            // The very same name counts for every kind of file; two names cannot be the same file here any more.
+            let at = std.path.join(h.root, l.to)
+            let found: Option<(str, bool)> = if exists(at) { .Some((at.clone(), true)) } else { has_already(h, l.to) }
+            let .Some(o) = found else { continue }
+            if list_has(TEXT_SUBS, extension(l.to)) { continue }
+            if !have.contains(o.0) { have.push(o.0.clone()) }
+            sure = sure && o.1
+            takes_out(mut p, l, "you have it already, as ${below(h.root, o.0)}")
+        }
+        if !have.is_empty() && (p.links.is_empty() || h.how != "series") {
+            // Kept whole, in case someone wants it after all.
+            row.plan = std.json.encode(Plan { have: have.clone(), ..whole.clone() })
+            let more = if have.len() > 1 { " and ${have.len() - 1} more" } else { "" }
+            row.status = if early && sure { "left" } else { "review" }
+            row.message = "you ${if sure { "have" } else { "may have" }} it already: ${below(h.root, have[0])}$more"
+            return
+        }
+    }
+    row.plan = std.json.encode(p)
+}
+
+/// Puts a torrent's files in the place of the ones a library has. Those go to the trash, and come back if it fails.
+pub fn take_place(hash: str, s: TorrentSettings, f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(t) = torrent(hash)? else { return false }
+    let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
+    let .Some(p) = plan else { return false }
+    let root = library_for(t.kind, s)
+    if p.have.is_empty() || root.is_empty() || !list_has("review,left", t.status) { return false }
+    let moved: Vec<(str, str)> = []
+    let (ok, note) = try {
+        for x in p.have {
+            if !inside(x, root) || !exists(x) { continue }
+            if sql"SELECT 1 FROM files WHERE path = $x AND status = 'processing'".scalar_opt<i64>()?.is_some() { fail step_error("${file_name(x)} is being converted right now; try it again afterwards") }
+            let kept = keep_in_trash(x, f.trash)?
+            moved.push((x.clone(), kept))
+            try { std.sys.Fs.remove(x)? } catch { e => fail io_step(e, "could not take $x away") }
+        }
+        let n = link_plan(hash, Plan { have: [], ..p.clone() }, t.folder, root)?
+        (true, if n == 1 { "1 file is in the library, in place of your own" } else { "$n files are in the library, in place of your own" })
+    } catch {
+        StepError { message } => (false, message.clone()),
+        _ => ?,
+    }
+    if !ok {
+        for m in moved { if !exists(m.0) { copy_safely(m.1, m.0) catch { StepError { message } => { note = "$note. Your own file is in the trash as ${m.1}: $message" } } } }
+        set_status(hash, "problem", note, false)?
+        return false
+    }
+    for m in moved {
+        let x = m.0.clone()
+        // The torrent of the film that went has nothing here any more.
+        for o in sql"SELECT DISTINCT hash FROM torrent_links WHERE target = $x AND hash <> $hash".query_as<HashRow>()? {
+            leave_torrent(o.hash, t.kind, "mine")?
+            let _ = sql"DELETE FROM torrent_links WHERE hash = ${o.hash} AND target = $x".exec()?
+            if made_links(o.hash)?.is_empty() { set_status(o.hash, "left", "another torrent has taken its place", false)? }
+        }
+        let _ = sql"DELETE FROM files WHERE path = $x AND status <> 'processing'".exec()?
+    }
+    let _ = sql"DELETE FROM old_torrents WHERE hash = $hash".exec()?
+    set_status(hash, "linked", note, false)?
+    true
+}
+
+/// What to do with a torrent whose library has the film: `mine` keeps the library's.
+pub fn keep_mine(hash: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = torrent(hash)? else { return false }
+    if t.status == "linked" { return false }
+    leave_torrent(hash, t.kind, "mine")?
+    set_status(hash, "left", "you kept your own", false)?
+    true
+}
+
+/// Lets torrents in and links the ones that are certain. `both` also when the library has the film.
+fn bring_in(what: str, both: bool, f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { StepError, sql.Error } {
+    if both { put_fix("have:$what", "both")? }
+    let hashes = let_in(what)?
+    let _ = check_torrents(f, false)?
+    let s = torrent_settings()?
+    let any = false
+    for h in hashes { if link_torrent(h, s)? { any = true } }
+    any
+}
+
+/// What a torrent does that is not linked, but whose data lies in a library: its files there wait while it seeds.
+fn advance_left(t: TorrentRow, s: TorrentSettings) -> str needs { sql.Db } fails { sql.Error } {
+    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
+    if v.met == t.stage.is_empty() { set_stage(t.hash, if v.met { "transcode" } else { "" })? }
+    t.message.clone()
+}

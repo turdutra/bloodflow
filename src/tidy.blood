@@ -151,7 +151,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     let folder = std.path.join(f.temp, "tidy")
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()
-    let linked = linked_targets()?
+    let linked = own_targets()?
     let now = now_s()
     let seen: u64 = 0
     let _ = try { std.sys.Fs.list(base)? } catch { e => fail io_step(e, "could not read $base") }
@@ -165,7 +165,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
 /// Albums and books of a library, each with what lies in its folders. What they are is known from looking through it.
 fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let _ = look_through(l, f)?
-    let linked = linked_targets()?
+    let linked = own_targets()?
     let now = now_s()
     let seen: u64 = 0
     // Whose folder it is: with things of two albums in it, nothing else in it is touched.
@@ -328,6 +328,7 @@ fn rename_new(from: str, to: str, id: FileId) -> str needs { std.sys.Fs } {
 
 /// Keeps the file queue in step, or the next scan would process the renamed file again.
 fn move_record(from: str, to: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE torrent_links SET target = $to WHERE target = $from AND own = 0".exec()?
     // By id, because a change by path reads the whole table.
     let .Some(id) = sql"SELECT id FROM files WHERE path = $from".scalar_opt<i64>()? else { return }
     if sql"SELECT id FROM files WHERE path = $to".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
@@ -352,7 +353,7 @@ pub fn apply_tidy(hash: str, plan: Plan, root: str) -> u64 needs { sql.Db, std.s
     let trouble = tidy_trouble(root)?
     if !trouble.is_empty() { fail StepError { message: trouble } }
     if !plan.doubt.is_empty() { fail StepError { message: plan.doubt.clone() } }
-    let linked = linked_targets()?
+    let linked = own_targets()?
     let todo: Vec<(str, str, FileId)> = []
     for l in plan.links {
         if l.from == l.to { continue }

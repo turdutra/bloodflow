@@ -1,0 +1,142 @@
+/// Trouble that is not about one file: a disk without room or that is away, a broken encoder, a program that is not
+/// there. It must not turn a whole queue into failures, one file after another.
+namespace bloodflow
+
+/// The failures in a row that look alike. `reason` is the last one in full.
+@derive(std.Json)
+struct Alike { cause: str = "", reason: str = "", files: u64 = 0 }
+
+/// So many alike failures in a row stop their library.
+const ALIKE_MOST: u64 = 3
+
+/// Files wait for more room under this reason.
+const NO_ROOM: str = "there is too little room on the disk"
+const ROOM_WAIT_M: i64 = 10
+const GIB: i64 = 1_073_741_824
+
+/// What is left of a reason without what differs from file to file: its name, other paths and numbers.
+fn cause_of(reason: str, path: str) -> str {
+    let t = reason.clone()
+    for x in [path.clone(), file_name(path), stem(path)] { if x.len() > 2 { t = t.replace(x, "") } }
+    let out: Vec<str> = []
+    for w in lower(t).replace("\n", " ").split(" ") {
+        let plain = !w.is_empty()
+        for i in 0..w.len() { if w.byte(i) == '/' || digit(w.byte(i)) { plain = false } }
+        if plain { out.push(w.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// Whether a step only judges its file. A flow that turns files down on purpose is working well.
+fn judges(kind: str) -> bool { kind.starts_with("input.") || kind.starts_with("logic.") }
+
+fn alike_of(id: i64, name: str) -> Alike needs { sql.Db } fails { sql.Error } {
+    try { std.json.decode<Alike>(get_setting("$name:$id")?)? } catch { std.json.Bad { .. } => Alike {}, _ => ? }
+}
+
+/// Why nothing of a library runs, after failures that looked alike. Empty when it goes on.
+pub fn held(id: i64) -> str needs { sql.Db } fails { sql.Error } { alike_of(id, "held")?.reason.clone() }
+
+/// Counts failures that look alike, and holds the library when there are too many in a row.
+fn note_end(id: i64, path: str, x: RunResult) needs { sql.Db } fails { sql.Error } {
+    if x.status == "done" { return change_setting("alike:$id", "")? }
+    if x.status != "failed" || judges(x.failed_at) || x.reason == "the file is gone" { return }
+    let cause = cause_of(x.reason, path)
+    if cause == get_setting("fine:$id")? { return }
+    let before = alike_of(id, "alike")?
+    let now = Alike { files: if before.cause == cause { before.files + 1 } else { 1 }, cause, reason: x.reason.clone() }
+    put_setting("alike:$id", std.json.encode(now))?
+    if now.files >= ALIKE_MOST { put_setting("held:$id", std.json.encode(now))? }
+}
+
+@derive(sql.Row) struct FailedFile { id: i64, path: str, reason: str }
+
+/// Lets a held library go on. With `again` the files that failed alike get another turn; otherwise they stay failed, and
+/// this kind of failure does not stop the library again.
+fn let_go(id: i64, again: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    let cause = alike_of(id, "held")?.cause.clone()
+    change_setting("held:$id", "")?
+    change_setting("alike:$id", "")?
+    if cause.is_empty() { return 0 }
+    if !again {
+        put_setting("fine:$id", cause)?
+        return 0
+    }
+    let n: i64 = 0
+    for x in sql"SELECT id, path, reason FROM files WHERE library_id = $id AND status = 'failed'".query_as<FailedFile>()? { if cause_of(x.reason, x.path) == cause { n += set_queued(x.id)? } }
+    n
+}
+
+// ---- room ----
+
+/// The free bytes of the disk a folder is on, or nothing when that cannot be told.
+fn room_at(folder: str) -> Option<i64> needs { std.sys.Process } {
+    try {
+        let lines = capture("df", ["-B1", "--output=avail", "--", folder.clone()], 20)?.trim().split("\n")
+        .Some(std.num.parse_i64(lines[lines.len() - 1].trim())?)
+    } catch { _ => .None }
+}
+
+/// A new film is nearly always much smaller than the old one, so a quarter of it and one spare gibibyte are enough to
+/// begin with. A disk that fills up all the same is noticed when it happens.
+fn enough_room(free: i64, size: i64) -> bool { free >= size / 4 + GIB }
+
+fn is_full(reason: str) -> bool { reason.contains("No space left on device") || reason.contains("Disk quota exceeded") }
+
+/// The folder without room for this file, or nothing. Only flows that write a new film need any.
+fn short_of_room(doc: Option<str>, size: i64, folders: Vec<str>) -> str needs { std.sys.Process } {
+    if !(doc ?? "").contains("\"ff.run\"") { return "" }
+    for x in folders { if room_at(x) is .Some(free) { if !enough_room(free, size) { return x.clone() } } }
+    ""
+}
+
+/// Puts a file back that could not even begin, and lets the others of its library wait as long.
+fn wait_again(file: FileRow, reason: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let until = now_s() + seconds
+    let _ = sql"UPDATE files SET status = 'queued', reason = $reason, hold = $until WHERE id = ${file.id}".exec()?
+    others_wait(file, reason, seconds)?
+}
+
+fn others_wait(file: FileRow, reason: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let until = now + seconds
+    let _ = sql"UPDATE files SET reason = $reason, hold = $until WHERE library_id = ${file.library_id} AND status = 'queued' AND once = 0 AND hold <= $now".exec()?
+}
+
+// ---- what the page says about it ----
+
+/// Something that needs a person, or that they may wonder about. `to` is the page about it.
+@derive(std.Json)
+pub struct Ask { to: str, title: str, sub: str, warn: bool = true }
+
+/// What stops a library, in words, and what someone can do: `held` when they can let it go on.
+@derive(std.Json)
+pub struct Trouble { text: str = "", held: bool = false }
+
+pub fn trouble_of(l: Library) -> Trouble needs { sql.Db } fails { sql.Error } {
+    let why = held(l.id)?
+    if !why.is_empty() { return Trouble { text: "$ALIKE_MOST files in a row failed for the same reason, so the others wait. The last one said: $why", held: true } }
+    if !get_setting("away:${l.id}")?.is_empty() { return Trouble { text: "Its folder ${l.path} is empty or gone, so its disk seems to be away. Nothing runs until it is back." } }
+    let full = get_setting("room:${l.id}")?
+    if !full.is_empty() { return Trouble { text: "There is too little room on the disk with $full. Its files wait until there is more." } }
+    if waits_for_torrents(l)? { return Trouble { text: "qBittorrent has not been checked since this library was saved. Until then, files that share their data with another name wait, because a torrent may still seed them." } }
+    Trouble {}
+}
+
+/// Everything of this kind, for Home.
+pub fn asks() -> Vec<Ask> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Ask> = []
+    let lost = sql"SELECT count(*) FROM torrents WHERE lost = $LOST_ASKS AND gone > 0".scalar<i64>()?
+    if lost > 0 { out.push(Ask { to: "home/lost", title: if lost == 1 { "1 torrent has vanished from qBittorrent" } else { "$lost torrents have vanished from qBittorrent" }, sub: "Nothing happens to their files until you say what to do" }) }
+    let waits = sql"SELECT count(*) FROM torrents WHERE lost = $LOST_WAITS AND gone > 0".scalar<i64>()?
+    if waits > 0 { out.push(Ask { to: "home/lost", title: "Still waiting for $waits ${if waits == 1 { "torrent" } else { "torrents" }} to come back", sub: "They vanished from qBittorrent, and you chose to wait", warn: false }) }
+    for l in libraries()? {
+        let x = trouble_of(l)?
+        if !x.text.is_empty() { out.push(Ask { to: "library/${l.id}", title: if x.held { "${l.name} has stopped" } else { "${l.name} is waiting" }, sub: x.text.clone(), warn: x.held || !get_setting("away:${l.id}")?.is_empty() || !get_setting("room:${l.id}")?.is_empty() }) }
+        let wrong = if l.enabled { get_setting("overlap:${l.id}")? } else { "" }
+        if !wrong.is_empty() { out.push(Ask { to: "library/${l.id}/settings", title: "${l.name} is in a download folder", sub: wrong }) }
+    }
+    let later = sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'later'".scalar<i64>()?
+    if later > 0 { out.push(Ask { to: "settings/torrents", title: "$later ${if later == 1 { "torrent waits" } else { "torrents wait" }} for the next check", sub: "Something did not answer. It is tried again by itself", warn: false }) }
+    out
+}

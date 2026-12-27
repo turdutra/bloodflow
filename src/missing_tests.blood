@@ -1,0 +1,220 @@
+/// Everything that can be missing for a while: torrents, qBittorrent, TMDb and disks. All of it on made-up files.
+namespace bloodflow
+
+/// A library for films with a category, and what the stand-in for qBittorrent needs.
+fn film_place(t: std.r#test.TempDir, flow: i64) -> (TorrentSettings, Folders, i64) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.tasks.Cancelled, sql.Error } {
+    let (s, f) = fake_setup(t)?
+    s.url = "http://127.0.0.1:${fake_port(t)?}"
+    s.tmdb_url = "${s.url}/3"
+    s = TorrentSettings { listed: true, enabled: true, movies: "", shows: "", ..s.clone() }
+    put_setting("torrents", std.json.encode(s))?
+    let shelves: Vec<Shelf> = [Shelf { id: "films", name: "", labels: "movies", how: "film", naming: naming("jellyfin", "", "").movie, rules: [rule("any", "", "seed", 9.0, 0.0, false)] }]
+    let id = save_library(Library { name: "Films", kind: "films", path: t.join("lib/movies")?, flow_id: flow, extensions: "mkv", settle_s: 0, torrents: std.json.encode(shelves) })?
+    (torrent_settings()?, f, id)
+}
+
+/// Checks are minutes apart, but not in a test.
+fn check_later(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { StepError, sql.Error } {
+    let _ = sql"UPDATE torrents SET checked = checked - 60".exec()?
+    let _ = check_torrents(f)?
+}
+
+fn an_hour_on() needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET gone = gone - 3600 WHERE gone > 0".exec()? }
+
+fn film_doc() -> str { std.json.encode(chain([node("a", "input.file", []), node("b", "prop.set", [("name", "ran"), ("value", "yes")])])) }
+
+test "a list that comes back empty converts nothing until someone decides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let (s, f, id) = film_place(t, save_flow(FlowRow { name: "f", doc: film_doc() })?)?
+        check_later(f)?
+        assert link_torrent("a1", s)? && link_torrent("a2", s)? && scan(as_saved(id)?, f)? == 0
+        std.sys.write_text(t.join("hidden.json")?, "{\"*\":1}")?
+        check_later(f)?
+        assert row("a1")?.gone > 0 && row("a1")?.lost == LOST_ASKS && row("a2")?.lost == LOST_ASKS
+        // Not even what was never linked is forgotten because of an empty list.
+        assert row("a9")?.status == "ready"
+        for _ in 0..3 {
+            an_hour_on()?
+            check_later(f)?
+            assert step_on("a1", s, f)?.contains("until you decide") && scan(as_saved(id)?, f)? == 0
+        }
+        // Waiting on is a decision too, and is not asked again.
+        assert decide_lost("wait")? == 2 && row("a1")?.lost == LOST_WAITS
+        check_later(f)?
+        assert row("a1")?.lost == LOST_WAITS && scan(as_saved(id)?, f)? == 0
+        // It was a mishap: everything goes on as if nothing had happened.
+        std.sys.Fs.remove(t.join("hidden.json")?)?
+        check_later(f)?
+        assert row("a1")?.gone == 0 && row("a1")?.lost == LOST_NO && step_on("a1", s, f)?.contains("ratio")
+        // The next time they are gone for good.
+        std.sys.write_text(t.join("hidden.json")?, "{\"*\":1}")?
+        check_later(f)?
+        assert decide_lost("gone")? == 2
+        check_later(f)?
+        assert step_on("a1", s, f)?.contains("next scan") && scan(as_saved(id)?, f)? == 2
+    }
+}
+
+test "how many missing torrents are a mishap" {
+    assert !looks_lost(0, 0, true) && looks_lost(1, 1, true)
+    assert !looks_lost(1, 2, false) && !looks_lost(2, 2, false) && looks_lost(3, 9, false)
+    assert !looks_lost(3, 100, false) && looks_lost(10, 100, false)
+}
+
+test "the hour only counts while qBittorrent answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let (s, f, id) = film_place(t, save_flow(FlowRow { name: "f", doc: film_doc() })?)?
+        check_later(f)?
+        assert link_torrent("a1", s)? && link_torrent("a2", s)?
+        std.sys.write_text(t.join("hidden.json")?, "{\"a1\":1}")?
+        check_later(f)?
+        assert row("a1")?.lost == LOST_NO
+        // Seen missing once, and then qBittorrent was down for three hours.
+        let _ = sql"UPDATE torrents SET gone = gone - 10800 WHERE gone > 0".exec()?
+        put_setting("qb_answered", "${now_s() - 10800}")?
+        check_later(f)?
+        assert step_on("a1", s, f)?.contains("stays away for an hour") && scan(as_saved(id)?, f)? == 0
+        // An hour in which it did answer.
+        an_hour_on()?
+        check_later(f)?
+        assert step_on("a1", s, f)?.contains("next scan") && scan(as_saved(id)?, f)? == 1
+    }
+}
+
+test "a torrent that comes back after its film was converted finds it, and is not linked twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let (s, f, id) = film_place(t, save_flow(FlowRow { name: "f", doc: film_doc() })?)?
+        check_later(f)?
+        assert link_torrent("a1", s)? && link_torrent("a2", s)?
+        std.sys.write_text(t.join("hidden.json")?, "{\"a1\":1}")?
+        check_later(f)?
+        an_hour_on()?
+        check_later(f)?
+        let _ = step_on("a1", s, f)?
+        assert scan(as_saved(id)?, f)? == 1
+        let .Some(job) = claim()? else { fail std.NotFound {} }
+        process(job, f)?
+        // As if the flow had made an mp4 of it.
+        let made = "${job.path[0..job.path.len() - 4].clone()}.mp4"
+        std.sys.write_text(made, "smaller")?
+        std.sys.Fs.remove(job.path)?
+        let _ = sql"UPDATE torrent_links SET target = $made WHERE target = ${job.path}".exec()?
+        let _ = sql"UPDATE files SET path = $made WHERE path = ${job.path}".exec()?
+        assert step_on("a1", s, f)?.contains("the library's own now") && made_links("a1")?.is_empty()
+        check_later(f)?
+        assert torrent("a1")?.is_none()
+        std.sys.Fs.remove(t.join("hidden.json")?)?
+        check_later(f)?
+        assert row("a1")?.status == "linked" && row("a1")?.gone == 0 && made_links("a1")?.any({ l => l.target == made })
+        assert !link_torrent("a1", s)? && !exists(job.path) && std.sys.Fs.read_text(made)? == "smaller"
+        // Its plan is known again too, so its seeding goes on as usual.
+        assert step_on("a1", s, f)?.contains("ratio") && !row("a1")?.plan.is_empty()
+    }
+}
+
+test "a TMDb that does not answer holds up only what it is needed for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let (s, f, _) = film_place(t, 0)?
+        check_later(f)?
+        assert link_torrent("a1", s)?
+        let _ = sql"UPDATE torrents SET ratio = 0.1 WHERE hash = 'a1'".exec()?
+        // The answers it gave are forgotten, and one torrent is new.
+        let _ = sql"DELETE FROM lookups".exec()?
+        std.sys.write_text(t.join("tmdb_down")?, "")?
+        std.sys.write_text(t.join("extra.json")?, "{\"b1\":[\"New.Film.2021\",[\"New.Film.2021/new.mkv\"]],\"b2\":[\"Other.Film.2021\",[\"Other.Film.2021/o.mkv\"]]}")?
+        let before = std.sys.Fs.read_text(t.join("log")?)?.split("/3/search").len()
+        check_later(f)?
+        assert row("b1")?.status == "later" && row("b1")?.message.contains("tried again") && row("b2")?.status == "later"
+        // What was known stays known, the seeding of others is kept up, and TMDb was only asked once.
+        assert row("a2")?.status == "ready" && row("a1")?.ratio == 1.5
+        assert std.sys.Fs.read_text(t.join("log")?)?.split("/3/search").len() == before + 1
+        std.sys.Fs.remove(t.join("tmdb_down")?)?
+        check_later(f)?
+        assert row("b1")?.status != "later" && row("a2")?.status == "ready"
+        // A refused token is for a person to put right.
+        let _ = sql"DELETE FROM torrents WHERE hash = 'b1'".exec()?
+        let _ = sql"DELETE FROM lookups".exec()?
+        put_setting("torrents", std.json.encode(TorrentSettings { tmdb_token: "old", ..s.clone() }))?
+        check_later(f)?
+        assert row("b1")?.status == "problem" && row("b1")?.message.contains("Check it under Settings")
+    }
+}
+
+test "a library whose disk appears later takes nothing on it for new" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let flow = save_flow(FlowRow { name: "f", doc: film_doc() })?
+        for x in ["new", "ask", "quiet"] {
+            std.sys.Fs.make_dir_all(t.join("mnt/$x")?)?
+            write_file(t.join("disks/$x/old.mkv")?, "old film")?
+        }
+        let only = keep_library(Library { name: "new", path: t.join("mnt/new")?, flow_id: flow, settle_s: 0, only_new: true })?
+        let ask = keep_library(Library { name: "ask", path: t.join("mnt/ask")?, flow_id: flow, settle_s: 0, waiting: true })?
+        let quiet = keep_library(Library { name: "quiet", path: t.join("mnt/quiet")?, flow_id: flow, settle_s: 0, only_new: true })?
+        for id in [only, ask, quiet] { assert scan(as_saved(id)?, f)? == 0 }
+        assert !as_saved(only)?.first_look && !as_saved(ask)?.waiting
+        // The disks turn up where the empty folders were.
+        for x in ["new", "ask"] {
+            std.sys.Fs.rename(t.join("mnt/$x")?, t.join("mnt/$x.empty")?)?
+            std.sys.Fs.rename(t.join("disks/$x")?, t.join("mnt/$x")?)?
+        }
+        assert scan(as_saved(only)?, f)? == 0 && state_of(t.join("mnt/new/old.mkv")?)? == "left"
+        let _ = scan(as_saved(ask)?, f)?
+        assert as_saved(ask)?.waiting && claim()?.is_none()
+        // What comes to a folder that was simply empty is new.
+        write_file(t.join("mnt/quiet/first.mkv")?, "first film")?
+        write_file(t.join("mnt/new/later.mkv")?, "later film")?
+        assert scan(as_saved(quiet)?, f)? == 1 && scan(as_saved(only)?, f)? == 1
+    }
+}
+
+test "a library cannot be where qBittorrent saves, and one that is leaves torrents alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let (_, f, _) = film_place(t, 0)?
+        let dl = t.join("downloads")?
+        std.sys.write_text(t.join("categories.json")?, "{\"tv\":{\"name\":\"tv\",\"savePath\":\"/qb/downloads/shows\"},\"movies\":{\"name\":\"movies\",\"savePath\":\"\"},\"home\":{\"name\":\"home\",\"savePath\":\"/qb/downloads\"}}")?
+        check_later(f)?
+        std.sys.Fs.make_dir_all(std.path.join(dl, "shows"))?
+        assert category_folders(torrent_settings()?)?.any({ c => c.name == "movies" && c.folder == "$dl/movies" && !c.own })
+        assert download_trouble(dl)?.contains("cannot be there") && download_trouble(t.path())?.contains("around it") && download_trouble("$dl/shows/")?.contains("category tv")
+        // qBittorrent would make this one, but uses it for nothing. And a library inside the downloads is possible.
+        assert download_trouble("$dl/movies")? == "" && download_trouble(t.join("lib/movies")?)? == ""
+        // A link to it is the same folder.
+        std.sys.Fs.symlink(dl, t.join("elsewhere")?)?
+        assert download_trouble(t.join("elsewhere")?)?.contains("cannot be there")
+
+        // A library that has been there since before that was refused: nothing a torrent holds is touched.
+        write_file("$dl/mine.mkv", "no torrent has this")?
+        let id = save_library(Library { name: "Downloads", kind: "films", path: dl.clone(), flow_id: save_flow(FlowRow { name: "f", doc: film_doc() })?, settle_s: 0, extensions: "mkv" })?
+        assert scan(as_saved(id)?, f)? == 1 && state_of("$dl/mine.mkv")? == "queued"
+        assert torrent_guard()?.covers("$dl/Film.One.2020.1080p-GRP/film.one.mkv") && torrent_guard()?.covers("$dl/Loose.Film.2019.mkv") && !torrent_guard()?.covers("$dl/mine.mkv")
+    }
+}
