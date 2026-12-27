@@ -2,8 +2,8 @@
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git clang lld && rm -rf /var/lib/apt/lists/*
 # Installer and compiler are both checked: the first against the sum below, the second by the installer.
-ARG BLOOD_VERSION=0.0.20
-ARG INSTALLER_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
+ARG BLOOD_VERSION=0.0.24
+ARG INSTALLER_SHA256=274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3
 RUN curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh \
  && echo "${INSTALLER_SHA256}  /tmp/install.sh" | sha256sum -c - \
  && sh /tmp/install.sh --version "${BLOOD_VERSION}" --root /root/.blood

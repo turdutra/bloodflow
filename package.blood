@@ -3,7 +3,7 @@ Package {
     name: "bloodflow"
     version: "0.0.1"
     entry: "bloodflow.main"
-    toolchain: "0.0.20"
+    toolchain: "0.0.24"
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
