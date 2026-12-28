@@ -181,6 +181,8 @@ fn sound_id(id: str) -> bool {
 }
 
 @derive(std.Json) struct Start { how: str }
+@derive(std.Json) struct JoinAsk { into: i64 }
+@derive(std.Json) struct ApartAsk { from: str }
 @derive(std.Json) struct Wiped { how: str, hashes: Vec<str> }
 @derive(std.Json) struct TitleAsk { title: str, year: u64 = 0, artist: str = "", how: str = "film" }
 
@@ -385,6 +387,17 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             if !m.cover.is_empty() && !cover_allowed(m.cover, torrent_settings()?) { fail bad("that cover is not from a known service") }
             if !correct_title(id_of(req)?, m)? { return http.Response.text(404, move "That is no longer in the library.") }
             if m.title.trim().is_empty() { Jobs.ask_look() }
+            done()
+        },
+        101 => {
+            let into = try { std.json.decode<JoinAsk>(body_text(req)?)?.into } catch { _ => fail bad("say which show it belongs to") }
+            let why = put_together(id_of(req)?, into)?
+            if !why.is_empty() { fail BadInput { message: why } }
+            done()
+        },
+        102 => {
+            let from = try { std.json.decode<ApartAsk>(body_text(req)?)?.from } catch { _ => fail bad("say which part to take out") }
+            if !take_apart(id_of(req)?, from)? { return http.Response.text(404, move "That part is no longer in this show.") }
             done()
         },
         88 => hit(set_next(id_of(req)?)? > 0),
@@ -771,6 +784,8 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/items/look", 84),
         (.Post, "/api/items/search", 92),
         (.Post, "/api/items/{id}/title", 87),
+        (.Post, "/api/items/{id}/join", 101),
+        (.Post, "/api/items/{id}/apart", 102),
         (.Get, "/api/pics/{id}", 85),
         (.Post, "/api/pics", 86),
         (.Post, "/api/files/{id}/next", 88),

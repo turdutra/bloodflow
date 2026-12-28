@@ -127,12 +127,17 @@ fn tidy_roots(root: str, tv: bool) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// A title someone corrected on the library's page holds here too.
-fn told_title(s: TorrentSettings, kind: str, root: str, files: Vec<TorrentFile>) -> Option<Match> needs { sql.Db } fails { sql.Error } {
-    let .Some(x) = shelf(kind, s) else { return .None }
-    let .Some(l) = libraries()?.find({ y => y.id == x.library }) else { return .None }
-    for f in files { if list_has(VIDEO, extension(f.name)) { if title_fix(l.id, name_item(l.kind, no_slash(l.path), std.path.join(root, f.name), Map.new<str, str>()).grp)? is .Some(m) { return .Some(m) } } }
-    .None
+/// A title someone corrected on the library's page holds here too, and so does a show it was put with there. Of such a
+/// show only the name may be known, which is still to be looked up like that of its other files.
+fn told_title(s: TorrentSettings, kind: str, root: str, files: Vec<TorrentFile>) -> (Option<Match>, Option<Joined>) needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = shelf(kind, s) else { return (.None, .None) }
+    let .Some(l) = libraries()?.find({ y => y.id == x.library }) else { return (.None, .None) }
+    for f in files { if list_has(VIDEO, extension(f.name)) { 
+        let n = own_name(l, std.path.join(root, f.name), Map.new<str, str>())?
+        if title_fix(l.id, placed(l, n)?.grp)? is .Some(m) { return (.Some(m), .None) }
+        if l.kind == "series" { if joined(l.id, n.grp)? is .Some(j) { return (.None, .Some(j)) } }
+    } }
+    (.None, .None)
 }
 
 /// Looks through one library and stores a preview for each entry.
@@ -255,8 +260,8 @@ fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, lin
         }
         row.files = std.json.encode(files)
         let fix = torrent_fix(row.hash)?
-        let told = told_title(s, kind, root, files)?
-        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else if told is .Some(y) { (y.clone(), "") } else { identify_entry(e.name, single, how == "series", s, folder)? }
+        let (told, part) = told_title(s, kind, root, files)?
+        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else if told is .Some(y) { (y.clone(), "") } else if part is .Some(j) { if j.tmdb.is_empty() { identify(Guess { title: j.title.clone(), year: j.year.to_u64(), season: 0, episode: 0 }, true, s, folder)? } else { (Match { title: j.title.clone(), year: j.year.to_u64(), tmdb: j.tmdb.clone() }, "") } } else { identify_entry(e.name, single, how == "series", s, folder)? }
         judge(mut row, files, s, fix, m, unsure)
         store(row)?
     }

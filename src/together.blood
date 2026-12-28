@@ -1,0 +1,121 @@
+/// One show that its folder names split in two: a person puts the parts together, and can take them apart again.
+/// Only what the page shows and what tidying makes of it changes, never a file.
+namespace bloodflow
+
+/// Kept under the group that the files' own names give. `into` is the group it belongs to, with that one's own title;
+/// a title someone corrected there goes before it. `was` is what this part was called before.
+@derive(std.Json)
+pub struct Joined { into: str, title: str, year: i64 = 0, tmdb: str = "", was: str = "" }
+
+/// A part of a show that was put there, as the page lists it.
+@derive(std.Json)
+pub struct PartOf { from: str, title: str }
+
+fn join_key(library: i64, grp: str) -> str { "join:$library:$grp" }
+
+fn joined(library: i64, grp: str) -> Option<Joined> needs { sql.Db } fails { sql.Error } {
+    let text = get_fix(join_key(library, grp))?
+    if text.is_empty() { return .None }
+    try { .Some(std.json.decode<Joined>(text)?) } catch { _ => .None }
+}
+
+/// What a file is by its own name, whatever anybody said about it.
+fn own_name(l: Library, path: str, tags: Map<str, str>) -> ItemName needs { sql.Db } fails { sql.Error } {
+    let n = if l.folders { ItemName { title: file_name(path), grp: path.clone() } } else { name_item(l.kind, no_slash(l.path), path, tags) }
+    // Photos and clips that came together stay together.
+    if n.grp == path && !l.folders { if album_of(path)? is .Some(a) { n = ItemName { title: a.name.clone(), grp: "torrent|${a.hash}", ..n.clone() } } }
+    n
+}
+
+/// The same, in the show it was put with.
+fn placed(l: Library, n: ItemName) -> ItemName needs { sql.Db } fails { sql.Error } {
+    if l.kind != "series" { return n.clone() }
+    if joined(l.id, n.grp)? is .Some(j) { ItemName { title: j.title.clone(), year: j.year, tmdb: j.tmdb.clone(), grp: j.into.clone(), ..n.clone() } } else { n.clone() }
+}
+
+fn with_year(title: str, year: i64) -> str { if year > 0 { "$title ($year)" } else { title.clone() } }
+
+/// The groups that were put into this one.
+fn joined_into(library: i64, grp: str) -> Vec<(str, Joined)> needs { sql.Db } fails { sql.Error } {
+    let start = join_key(library, "")
+    let out: Vec<(str, Joined)> = []
+    for x in sql"SELECT name AS a, value AS b FROM fixes WHERE substr(name, 1, length($start)) = $start ORDER BY name".query_as<Pair>()? {
+        let j = try { std.json.decode<Joined>(x.b)? } catch { _ => continue }
+        if j.into == grp { out.push((x.a[start.len()..x.a.len()].clone(), j)) }
+    }
+    out
+}
+
+/// The parts of a show that can be taken out again. After tidying, all files may have one name, and there are none.
+fn parts_of_show(l: Library, grp: str, all: Vec<Item>) -> Vec<PartOf> needs { sql.Db } fails { sql.Error } {
+    if l.kind != "series" { return [] }
+    let known = joined_into(l.id, grp)?
+    if known.is_empty() { return [] }
+    let here = Set.new<str>()
+    for x in all { let _ = here.insert(own_name(l, x.path, Map.new<str, str>())?.grp.clone()) }
+    if here.len() < 2 { return [] }
+    [PartOf { from: x.0.clone(), title: x.1.was.clone() } for x in known if here.contains(x.0)]
+}
+
+/// The file whose folder says how a show looks: not one of a part that was put there.
+fn speaks_for(l: Library, x: Item) -> Item needs { sql.Db } fails { sql.Error } {
+    if l.kind != "series" || joined_into(l.id, x.grp)?.is_empty() { return x.clone() }
+    for y in items_in(l.id, [x.grp.clone()])? { if own_name(l, y.path, Map.new<str, str>())?.grp == x.grp { return y.clone() } }
+    x.clone()
+}
+
+/// Puts the show of `id` into the one of `into`, which keeps its title and poster. Answers what is wrong, if anything.
+pub fn put_together(id: i64, into: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { put_in(id, into)? }
+    })?
+}
+
+fn put_in(id: i64, into: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = item(id)? else { return "that show is no longer in the library" }
+    let .Some(y) = item(into)? else { return "the show you chose is no longer in the library" }
+    let .Some(l) = libraries()?.find({ z => z.id == x.library_id }) else { return "that library is gone" }
+    if l.kind != "series" { return "only series can be put together" }
+    if y.library_id != x.library_id { return "both have to be in the same library" }
+    if x.grp == y.grp { return "these are one show already" }
+    let to = Joined { into: y.grp.clone(), title: y.title.clone(), year: y.year, tmdb: y.tmdb.clone() }
+    // Its own title is noted, so that taking back a correction there counts here too.
+    for z in items_in(l.id, [y.grp.clone()])? {
+        let n = own_name(l, z.path, Map.new<str, str>())?
+        if n.grp != y.grp { continue }
+        to = Joined { title: n.title.clone(), year: n.year, tmdb: n.tmdb.clone(), ..to.clone() }
+        break
+    }
+    // What was put into this one before comes along.
+    for z in joined_into(l.id, x.grp)? { put_fix(join_key(l.id, z.0), std.json.encode(Joined { was: z.1.was.clone(), ..to.clone() }))? }
+    put_fix(join_key(l.id, x.grp), std.json.encode(Joined { was: with_year(x.title, x.year), ..to.clone() }))?
+    // The one chosen stands for itself.
+    let own = join_key(l.id, y.grp)
+    let _ = sql"DELETE FROM fixes WHERE name = $own".exec()?
+    let _ = sql"UPDATE items SET grp = ${y.grp}, title = ${y.title}, year = ${y.year}, tmdb = ${y.tmdb}, cover = ${y.cover}, pic = 0 WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
+    ""
+}
+
+/// Takes one part out of a show again. Returns false if it is not in there.
+pub fn take_apart(id: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { split_off(id, from)? }
+    })?
+}
+
+fn split_off(id: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(x) = item(id)? else { return false }
+    let .Some(l) = libraries()?.find({ z => z.id == x.library_id }) else { return false }
+    let .Some(j) = joined(l.id, from)? else { return false }
+    if j.into != x.grp { return false }
+    let key = join_key(l.id, from)
+    let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
+    let told = title_fix(l.id, from)?
+    for y in items_in(l.id, [x.grp.clone()])? {
+        let n = own_name(l, y.path, Map.new<str, str>())?
+        if n.grp != from { continue }
+        let m = told ?? Match { title: n.title.clone(), year: n.year.to_u64(), tmdb: n.tmdb.clone() }
+        let _ = sql"UPDATE items SET grp = $from, title = ${m.title}, year = ${m.year.to_i64()}, tmdb = ${m.tmdb}, cover = ${m.cover}, pic = 0 WHERE id = ${y.id}".exec()?
+    }
+    true
+}

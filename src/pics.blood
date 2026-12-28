@@ -125,7 +125,7 @@ fn draw(x: Item, big: bool, folder: str) -> str needs { sql.Db, std.sys.Fs, std.
             let at = x.seconds.to_f64() * 0.2
             if l.kind != "films" && l.kind != "series" { return shrink(x.path, at, if big { LARGE } else { WIDE }, out) }
             if big { return "" }
-            for p in poster_files(l, x) { if exists(p) {
+            for p in poster_files(l, speaks_for(l, x)?) { if exists(p) {
                 let made = shrink(p, 0.0, POSTER, out)
                 if !made.is_empty() { return made }
             } }

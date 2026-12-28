@@ -50,7 +50,8 @@ pub fn name_item(kind: str, root: str, path: str, tags: Map<str, str>) -> ItemNa
     }
     match sort_of(path) {
         "video" => if kind == "series" { name_episode(dirs, path) } else if kind == "films" { name_film(dirs, path, loose) } else { ItemName { title: spaced(stem(path)), grp: path.clone() } },
-        "sound" => name_sound(kind, dirs, path, tags),
+        // Among books, sound is somebody reading one.
+        "sound" => name_sound(if kind == "books" { "audiobooks" } else { kind.clone() }, dirs, path, tags),
         "book" => name_book(dirs, path, tags),
         _ => ItemName { title: file_name(path), grp: path.clone() },
     }

@@ -25,6 +25,9 @@ test "files are called what a person would look for" {
     let n = name_item("audiobooks", "/lib", "/lib/part3.mp3", tags)
     assert n.title == "Dune" && n.artist == "Frank Herbert" && n.year == 1965 && n.episode == 3 && n.grp == "dune|frankherbert"
     assert name_item("audiobooks", "/lib", "/lib/Dune/part3.mp3", tags).grp == "/lib/Dune"
+    // An audiobook among books is one too, not a song.
+    tags.insert("narrator", "Some Reader")
+    assert name_item("books", "/lib", "/lib/part3.mp3", tags).narrator == "Some Reader"
 }
 
 test "each kind of file goes through its own flow" {

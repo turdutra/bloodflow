@@ -1,0 +1,89 @@
+/// Seasons of one show that their folder names keep apart, put together and taken apart by a person.
+namespace bloodflow
+
+fn shown_shows(library: i64) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(["${with_year(c.title, c.year)}: ${c.files}" for c in library_page(ItemFilter { library }, false)?.cards], ", ")
+}
+
+test "two halves of a show are put together, stay so, and come apart again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let lib = t.join("lib")?
+        let (one, two, three) = ("$lib/A.Show.S01.1080p-GRP/a.show.s01e01.mkv", "$lib/A Show (2019)/Season 02/A Show S02E01.mkv", "$lib/Another Name/Another Name S03E01.mkv")
+        for x in [one.clone(), two.clone(), three.clone(), "$lib/Else (2001)/Else S01E01.mkv"] { write_file(x, "x")? }
+        let id = save_library(Library { name: "series", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "series" })?
+        let l = as_saved(id)?
+        assert look_through(l, f)? == 4
+        assert shown_shows(id)? == "A Show: 1, A Show (2019): 1, Another Name: 1, Else (2001): 1"
+
+        provide { WebApp(Folders.under("/nowhere"), ""), http.Call.Loopback } {
+            assert http.call(.Post, "/api/items/${film_of(one)?.id}/join", H, "{\"into\":${film_of(two)?.id}}").status == 204
+            assert http.call(.Post, "/api/items/${film_of(one)?.id}/join", H, "{\"into\":${film_of(two)?.id}}").status == 422
+            assert http.call(.Post, "/api/items/${film_of(one)?.id}/join", H, "{\"into\":999}").status == 422
+        }
+        assert shown_shows(id)? == "A Show (2019): 2, Another Name: 1, Else (2001): 1"
+        assert film_of(one)?.season == 1 && film_of(two)?.season == 2 && film_of(one)?.tmdb == film_of(two)?.tmdb
+        // The poster comes from the folder of the one that was chosen, although the other was found first.
+        assert speaks_for(l, film_of(one)?)?.path == two
+
+        // A new episode of the odd half, and one that changed, go there too.
+        write_file("$lib/A.Show.S01.1080p-GRP/a.show.s01e02.mkv", "x")?
+        write_file(one, "longer")?
+        assert look_through(l, f)? == 2
+        assert shown_shows(id)? == "A Show (2019): 3, Another Name: 1, Else (2001): 1"
+
+        // Put on into a third, all of it comes along, and each part can go by itself.
+        assert put_together(film_of(two)?.id, film_of(three)?.id)? == ""
+        assert shown_shows(id)? == "Another Name: 4, Else (2001): 1"
+        let .Some(v) = item_view(film_of(one)?.id)? else { fail std.NotFound {} }
+        assert std.text.join([p.title.clone() for p in v.joined], ", ") == "A Show, A Show (2019)"
+        let odd = own_name(l, one, Map.new<str, str>())?.grp
+        assert !take_apart(film_of(three)?.id, "nothing")? && take_apart(film_of(three)?.id, odd)? && !take_apart(film_of(three)?.id, odd)?
+        assert shown_shows(id)? == "A Show: 2, Another Name: 2, Else (2001): 1"
+
+        // The other way round works afterwards, and a title corrected on the whole reaches every part.
+        assert put_together(film_of(three)?.id, film_of(one)?.id)? == ""
+        assert correct_title(film_of(three)?.id, Match { title: "Right", year: 2019, tmdb: "5" })?
+        write_file(three, "longer")?
+        assert look_through(l, f)? == 1 && shown_shows(id)? == "Else (2001): 1, Right (2019): 4"
+        assert correct_title(film_of(three)?.id, Match { title: "", year: 0, tmdb: "" })?
+        assert look_through(l, f)? == 4 && shown_shows(id)? == "A Show: 4, Else (2001): 1"
+
+        // Films are not shows, and another library is another place.
+        let other = save_library(Library { name: "films", path: t.join("films")?, flow_id: 0, settle_s: 0, kind: "films" })?
+        write_file(t.join("films/Film (2020).mkv")?, "x")?
+        write_file(t.join("films/Film (2021).mkv")?, "x")?
+        assert look_through(as_saved(other)?, f)? == 2
+        assert put_together(film_of(t.join("films/Film (2020).mkv")?)?.id, film_of(t.join("films/Film (2021).mkv")?)?.id)?.contains("only series")
+        assert put_together(film_of(one)?.id, film_of(t.join("films/Film (2021).mkv")?)?.id)?.contains("same library")
+    }
+}
+
+test "tidying names both halves of a show alike" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let lib = t.join("lib")?
+        let (one, two) = ("$lib/Shou.S01/Shou.S01E01.mkv", "$lib/Show (2019) [tmdbid-7]/Season 02/Show S02E01.mkv")
+        for x in [one.clone(), two.clone()] { write_file(x, "x")? }
+        let id = save_library(Library { name: "series", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "series" })?
+        let _ = look_through(as_saved(id)?, f)?
+        assert put_together(film_of(one)?.id, film_of(two)?.id)? == ""
+        let kind = own_shelves(as_saved(id)?)[0].id.clone()
+        assert check_library(kind, f)? == 2
+        let r = lib_row("Shou.S01")?
+        assert r.status == "ready" && r.title == "Show" && r.year == 2019 && r.tmdb == "7"
+        assert r.plan.contains("Show (2019) [tmdbid-7]/Season 01/Show S01E01.mkv")
+        // Tidied, everything has one name, and there is nothing left to take out.
+        let _ = apply_tidy(r.hash, std.json.decode<Plan>(r.plan)?, lib)?
+        let _ = look_through(as_saved(id)?, f)?
+        assert shown_shows(id)? == "Show (2019): 2"
+        let .Some(v) = item_view(film_of(two)?.id)? else { fail std.NotFound {} }
+        assert v.joined.is_empty() && !exists("$lib/Shou.S01")
+    }
+}

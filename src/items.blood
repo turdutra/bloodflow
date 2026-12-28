@@ -123,9 +123,7 @@ fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool 
         let b = epub_tags(path)
         for x in [("title", b.title.clone()), ("artist", b.author.clone()), ("date", b.year.clone()), ("series", b.series.clone()), ("number", b.number.clone())] { if !x.1.trim().is_empty() { tags.insert(x.0.clone(), x.1.clone()) } }
     }
-    let n = if l.folders { ItemName { title: file_name(path), grp: path.clone() } } else { name_item(l.kind, no_slash(l.path), path, tags) }
-    // Photos and clips that came together stay together.
-    if n.grp == path && !l.folders { if album_of(path)? is .Some(a) { n = ItemName { title: a.name.clone(), grp: "torrent|${a.hash}", ..n.clone() } } }
+    let n = placed(l, own_name(l, path, tags)?)?
     if title_fix(l.id, n.grp)? is .Some(m) { n = ItemName { title: m.title.clone(), year: m.year.to_i64(), tmdb: m.tmdb.clone(), artist: if m.artist.is_empty() { n.artist.clone() } else { m.artist.clone() }, series: if m.series.is_empty() { n.series.clone() } else { m.series.clone() }, number: if m.number.is_empty() { n.number.clone() } else { m.number.clone() }, narrator: if m.narrator.is_empty() { n.narrator.clone() } else { m.narrator.clone() }, ..n.clone() } }
     let _ = sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp, name, narrator, series, number) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}, ${n.name}, ${n.narrator}, ${n.series}, ${n.number}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = CASE WHEN excluded.year = 0 AND items.grp = excluded.grp THEN items.year ELSE excluded.year END, artist = CASE WHEN excluded.artist = '' AND items.grp = excluded.grp THEN items.artist ELSE excluded.artist END, narrator = CASE WHEN excluded.narrator = '' AND items.grp = excluded.grp THEN items.narrator ELSE excluded.narrator END, series = CASE WHEN excluded.series = '' AND items.grp = excluded.grp THEN items.series ELSE excluded.series END, number = CASE WHEN excluded.number = '' AND items.grp = excluded.grp THEN items.number ELSE excluded.number END, name = excluded.name, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp".exec()?
     true
@@ -423,7 +421,9 @@ pub fn arriving(library: i64, find: str = "") -> Vec<TorrentRow> needs { sql.Db 
 
 /// One picture opened: its files, its torrents, and what has changed since they were converted.
 @derive(std.Json)
-pub struct ItemView { card: Card, items: Vec<Item>, torrents: Vec<TorrentRow>, stale: Vec<Stale>, fixed: bool }
+pub struct ItemView { card: Card, items: Vec<Item>, torrents: Vec<TorrentRow>, stale: Vec<Stale>, fixed: bool,
+    /// Parts that someone put into this show.
+    joined: Vec<PartOf> = [] }
 
 /// With `alone`, only this one of the files behind a picture.
 pub fn item_view(id: i64, alone: bool = false) -> Option<ItemView> needs { sql.Db } fails { sql.Error } {
@@ -441,7 +441,7 @@ pub fn item_view(id: i64, alone: bool = false) -> Option<ItemView> needs { sql.D
     }
     let torrents: Vec<TorrentRow> = []
     for h in hashes { if torrent(h)? is .Some(t) { torrents.push(TorrentRow { files: "[]", ..t.clone() }) } }
-    .Some(ItemView { card: card_of(all, if home is .Some(l) { l.want.clone() } else { "" }), items: all, torrents: with_outlook(torrents)?, stale, fixed: title_fix(x.library_id, x.grp)?.is_some() })
+    .Some(ItemView { card: card_of(all, if home is .Some(l) { l.want.clone() } else { "" }), items: all, torrents: with_outlook(torrents)?, stale, fixed: title_fix(x.library_id, x.grp)?.is_some(), joined: if alone { [] } else if home is .Some(l) { parts_of_show(l, x.grp, all)? } else { [] } })
 }
 
 /// The values of a run, to compare them later. A dash stands for none, so that it differs from a run nobody noted.
