@@ -16,7 +16,7 @@ const MAX_ASKS: u64 = 1000
 /// Encoders of one kind on this machine. `most` 0 means no limit.
 struct Slots { most: u64, used: u64 }
 
-struct Board { jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, names: bool, naming: bool, nameless: str, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, pics: Vec<(i64, bool)>, backs: Vec<i64>, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots, loads: Vec<Load> }
+struct Board { tidy: Tidying, jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, names: bool, naming: bool, nameless: str, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, pics: Vec<(i64, bool)>, backs: Vec<i64>, stopping: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots, loads: Vec<Load> }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -59,6 +59,9 @@ pub shareable service Jobs {
     fn ask_torrent(what: str, hash: str)
     fn take_torrent() -> Option<(str, str)>
     fn torrent_note(text: str)
+    /// What tidying does now, for its page. What waits in line is counted when it is read.
+    fn tidying(x: Tidying)
+    fn tidy_now() -> Tidying
     /// One question to the assistant at a time; a new one replaces the last.
     fn ask_assist(ask: AssistantAsk)
     fn take_assist() -> Option<AssistantAsk>
@@ -88,7 +91,7 @@ pub shareable service Jobs {
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { jobs: [], asks: [], check: false, names: false, naming: false, nameless: "", note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, pics: [], backs: [], stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 }, loads: [] })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { tidy: Tidying {}, jobs: [], asks: [], check: false, names: false, naming: false, nameless: "", note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, pics: [], backs: [], stopping: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 }, loads: [] })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -228,6 +231,10 @@ pub layer LiveJobs: Jobs {
     }
     fn search_answer() -> str { std.sync.Shared.with_mutex(board, { b => b.answer.clone() }) }
     fn torrent_note(text: str) { std.sync.Shared.with_mutex(board, { mut b => b.note = text.clone() }) }
+    fn tidying(x: Tidying) { std.sync.Shared.with_mutex(board, { mut b => b.tidy = x.clone() }) }
+    fn tidy_now() -> Tidying {
+        std.sync.Shared.with_mutex(board, { b => Tidying { waiting: b.torrents.filter({ x => x.0 == "tidy" || x.1.starts_with("lib-") }).len(), ..b.tidy.clone() } })
+    }
     fn torrent_status() -> str { std.sync.Shared.with_mutex(board, { b => b.note.clone() }) }
     fn limit(kind: str, most: u64) { std.sync.Shared.with_mutex(board, { mut b => if kind == "gpu" { b.gpu.most = most } else { b.cpu.most = most } }) }
     fn enter(kind: str) -> bool {

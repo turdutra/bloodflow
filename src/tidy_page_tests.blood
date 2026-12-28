@@ -1,0 +1,152 @@
+/// Tidying many entries at once, and a way on for those that used to be stuck.
+namespace bloodflow
+
+const T: str = "[tmdbid-1]"
+
+/// A library of this kind with these files, and its destination.
+fn tidy_library(t: std.r#test.TempDir, kind: str, names: Vec<str>) -> (i64, str) needs { sql.Db, std.sys.Fs } fails { std.sys.IoError, sql.Error } {
+    put(t, [ "$kind/$n" for n in names ])?
+    let id = save_library(Library { name: kind.clone(), path: t.join(kind)?, flow_id: 0, settle_s: 0, kind: kind.clone() })?
+    (id, own_shelves(as_saved(id)?)[0].id.clone())
+}
+
+fn said_of(library: i64, show: str = "") -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(["${r.name}: ${r.status}${if r.message.is_empty() { "" } else { ", ${r.message}" }}" for r in tidy_page(library, "", show, Tidying {})?.rows], "\n")
+}
+
+fn tidy_all(library: i64, a: TidyAsk) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let s = torrent_settings()?
+    let n: u64 = 0
+    for h in meant_entries(library, a)? { if if a.undo { undo_torrent(h, s)? } else { link_torrent(h, s)? } { n += 1 } }
+    n
+}
+
+test "everything that is ready is renamed at once, but for what someone took out or undid" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let (id, kind) = tidy_library(t, "films", ["a 2001 $T/x.mkv", "a 2001 $T/x.srt", "b 2002 $T/x.mkv", "c 2003 $T/x.mkv", "D (2004) $T/D (2004) $T.mkv", "unknown/x.mkv", "papers/read.pdf"])?
+        assert tidy_page(id, "", "", Tidying {})?.looked == 0
+        assert check_library(kind, f)? == 6
+        let p = tidy_page(id, "", "ready", Tidying {})?
+        assert p.looked > 0 && p.fine == 1 && p.found == 3 && p.held == 0 && p.rows.len() == 3
+        assert p.rows[0].before == "a 2001 $T" && p.rows[0].after == "a (2001) $T" && p.rows[0].files == 2
+        // The one that is named well is not counted among those nobody sees.
+        assert std.text.join(["${c.status} ${c.files}" for c in p.counts], ", ") == "ready 3, review 1, skipped 1"
+        assert said_of(id, "skipped")? == "papers: skipped, there is no video in it"
+
+        let b = p.rows[1].hash.clone()
+        assert tidy_all(id, TidyAsk { all: true, but: [b.clone()] })? == 2
+        assert exists(t.join("films/a (2001) $T/a (2001) $T.mkv")?) && exists(t.join("films/b 2002 $T/x.mkv")?) && exists(t.join("films/c (2003) $T")?)
+        assert meant_entries(id, TidyAsk { undo: true, hashes: [b.clone()] })?.is_empty() && meant_entries(id, TidyAsk { all: true, find: "nothing" })?.is_empty()
+        assert tidy_all(id, TidyAsk { undo: true, all: true })? == 2
+        assert exists(t.join("films/a 2001 $T/x.srt")?) && !exists(t.join("films/a (2001) $T")?)
+        // Undone ones are only renamed again when someone picks them.
+        assert tidy_page(id, "", "ready", Tidying {})?.held == 2 && meant_entries(id, TidyAsk { all: true })? == [b.clone()]
+        assert tidy_all(id, TidyAsk { all: true, hashes: [p.rows[0].hash.clone()] })? == 2
+        assert meant_entries(id + 1, TidyAsk { all: true })?.is_empty()
+    }
+}
+
+test "two copies of a film can both stay, as versions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let (id, kind) = tidy_library(t, "films", ["f (2001) $T/f (2001) $T.mkv", "f (2001) $T/poster.jpg", "f.2001.720p $T/f.mkv", "f.2001.720p $T/f.nfo", "f.2001.720p $T/f.eng.srt", "f.2001.720p $T/poster.jpg", "g one 2002 $T/g.mkv", "g.one.2002 $T/g.mkv"])?
+        let _ = check_library(kind, f)?
+        // Of two that want the same name, only one gets it by itself.
+        assert said_of(id)? == "f.2001.720p $T: review, f (2001) $T/f (2001) $T.mkv already exists\ng.one.2002 $T: review, g one 2002 $T becomes g one (2002) $T/g one (2002) $T.mkv as well\ng one 2002 $T: ready"
+        let r = lib_row("f.2001.720p $T")?
+        assert save_fix(r.hash, TorrentFix { kind: kind.clone(), title: r.title.clone(), year: 2001, tmdb: "1", version: "7/20p" })?
+        assert lib_row(r.name)?.status == "ready"
+        let _ = check_library(kind, f)?
+        assert link_torrent(r.hash, torrent_settings()?)?
+        for x in [" - 720p.mkv", " - 720p.nfo", " - 720p.eng.srt", ".mkv"] { assert exists(t.join("films/f (2001) $T/f (2001) $T$x")?) }
+        // Its poster stays, because the folder has one, and nothing was overwritten.
+        assert lib_row(r.name)?.message == "3 files were renamed. poster.jpg stayed, because there is one already"
+        assert std.sys.Fs.read_text(t.join("films/f (2001) $T/poster.jpg")?)? == "films/f (2001) $T/poster.jpg" && exists(t.join("films/f.2001.720p $T/poster.jpg")?)
+        // What stayed is no film, and the rename can still be undone.
+        let _ = check_library(kind, f)?
+        assert said_of(id, "skipped")? == "f.2001.720p $T: skipped, there is no video in it" && said_of(id, "linked")?.starts_with("f.2001.720p $T: linked, 3 files")
+        assert undo_torrent(r.hash, torrent_settings()?)? && exists(t.join("films/f.2001.720p $T/f.eng.srt")?)
+    }
+}
+
+test "both halves of a show go into one folder although each has a poster" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let (id, kind) = tidy_library(t, "series", ["Show S01 $T/show.s01e01.mkv", "Show S01 $T/poster.jpg", "Show S02 $T/show.s02e01.mkv", "Show S02 $T/poster.jpg"])?
+        let _ = check_library(kind, f)?
+        assert tidy_all(id, TidyAsk { all: true })? == 2
+        assert std.text.join([r.message.clone() for r in tidy_page(id, "", "linked", Tidying {})?.rows], "; ") == "2 files were renamed; 1 file was renamed. poster.jpg stayed, because there is one already"
+        assert tidy_all(id, TidyAsk { undo: true, all: true })? == 2
+        for x in ["S01 $T/show.s01e01.mkv", "S01 $T/poster.jpg", "S02 $T/show.s02e01.mkv", "S02 $T/poster.jpg"] { assert exists(t.join("series/Show $x")?) }
+    }
+}
+
+test "what someone leaves alone stays so, and a new thing under an old name is tidied too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let (id, kind) = tidy_library(t, "series", ["odd/odd.s01e01.mkv", "show $T/show.s01e01.mkv"])?
+        let _ = check_library(kind, f)?
+        let odd = lib_row("odd")?.hash
+        assert leave_entry(odd, true)? && !leave_entry("nothing", true)?
+        let _ = check_library(kind, f)?
+        assert said_of(id, "skipped")? == "odd: skipped, left alone by you" && said_of(id, "review")? == ""
+        assert leave_entry(odd, false)? && !leave_entry(odd, false)?
+        assert lib_row("odd")?.status == "review"
+
+        assert tidy_all(id, TidyAsk { all: true })? == 1
+        // Something that was renamed is undone, not left alone.
+        assert !leave_entry(tidy_page(id, "", "linked", Tidying {})?.rows[0].hash, true)?
+        put(t, ["series/show $T/show.s02e01.mkv"])?
+        let _ = check_library(kind, f)?
+        assert tidy_all(id, TidyAsk { all: true })? == 1
+        assert exists(t.join("series/show $T/Season 01/show S01E01.mkv")?) && exists(t.join("series/show $T/Season 02/show S02E01.mkv")?)
+        assert tidy_page(id, "", "linked", Tidying {})?.rows.len() == 2 && tidy_all(id, TidyAsk { undo: true, all: true })? == 2
+        assert exists(t.join("series/show $T/show.s01e01.mkv")?) && exists(t.join("series/show $T/show.s02e01.mkv")?)
+    }
+}
+
+test "without TMDb the entries that need nothing from it are still found, and a token needs no qBittorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        provide { WebApp(f, ""), http.Call.Loopback } {
+            let s = TorrentSettings { tmdb_token: "tok", tmdb_url: "http://127.0.0.1:1" }
+            assert http.call(.Post, "/api/torrents/settings", H, std.json.encode(s)).status == 204
+            assert http.call(.Post, "/api/torrents/settings", H, std.json.encode(TorrentSettings { enabled: true, ..s.clone() })).status == 422
+            assert http.call(.Post, "/api/torrents/settings", H, std.json.encode(TorrentSettings { url: "host:8080", ..s.clone() })).status == 422
+
+            let (id, kind) = tidy_library(t, "films", ["a 2001/x.mkv", "b 2002 $T/x.mkv", "c 2003/x.mkv"])?
+            let why = try {
+                let _ = check_library(kind, f)?
+                ""
+            } catch {
+                StepError { message } => message.clone(),
+                _ => ?,
+            }
+            assert why.starts_with("TMDb could not be reached: ") && why.contains("connect")
+            assert said_of(id)? == "a 2001: problem, $why\nc 2003: problem, $why\nb 2002 $T: ready"
+            assert body_of(http.call(.Get, "/api/tidy?library=$id&show=ready", H)).contains("\"after\":\"b (2002) $T\"")
+            assert http.call(.Post, "/api/tidy/$id/run", H, "{}").status == 422
+            assert body_of(http.call(.Post, "/api/tidy/$id/run", H, "{\"all\":true}")) == "1"
+            assert Jobs.tidy_now().waiting == 1 && Jobs.take_torrent() == .Some(("link", lib_row("b 2002 $T")?.hash))
+            assert http.call(.Post, "/api/tidy/${lib_row("a 2001")?.hash}/leave", H, "{\"on\":true}").status == 204
+            assert http.call(.Post, "/api/tidy/none/leave", H, "{\"on\":true}").status == 404
+        }
+    }
+}

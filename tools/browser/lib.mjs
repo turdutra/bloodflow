@@ -22,5 +22,6 @@ return{b,p,nav,library,addLibrary,token,msg,shot,step,row,asked,answer}}
 // Open a section of library settings without changing any of its values.
 export async function section(p,title){
  const heading=p.locator('.form.lib details>summary').filter({hasText:new RegExp('^'+title)});
- if(!await heading.evaluate(e=>e.parentElement.open))await heading.click()
+ // What is inside is drawn just after the section has opened.
+ if(!await heading.evaluate(e=>e.parentElement.open)){await heading.click();await p.waitForTimeout(200)}
 }

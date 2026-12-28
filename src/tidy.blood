@@ -52,6 +52,30 @@ pub fn plan_tidy(files: Vec<TorrentFile>, tv: bool, m: Match, n: Naming, fixes: 
     p
 }
 
+/// Gives the film and what is named after it a mark behind the name, the way Jellyfin and Plex tell versions apart.
+fn as_version(p: Plan, version: str) -> Plan {
+    let mark = clean_name(version)
+    if mark.is_empty() { return p.clone() }
+    let .Some(film) = p.links.find({ l => list_has(VIDEO, extension(l.to)) }) else { return p.clone() }
+    let base = film.to[0..film.to.len() - extension(film.to).len() - 1].clone()
+    Plan { links: [if l.to.starts_with(base) { Link { from: l.from.clone(), to: "$base - $mark${l.to[base.len()..l.to.len()].clone()}" } } else { l.clone() } for l in p.links], ..p.clone() }
+}
+
+/// Leaves posters and the like behind where the new folder has one already, as with two halves of a show. A video is
+/// never left behind: that is for a person to decide.
+fn without_doubles(p: Plan, root: str) -> Plan needs { std.sys.Fs } {
+    let from = Set.new<str>()
+    for l in p.links { let _ = from.insert(l.from.clone()) }
+    let out = Plan { links: [], ..p.clone() }
+    for l in p.links {
+        if l.from != l.to && !list_has(VIDEO, extension(l.to)) && !from.contains(l.to) && exists(std.path.join(root, l.to)) { out.left.push(Left { file: l.from.clone(), why: "there is one already" }) }
+        else { out.links.push(l.clone()) }
+    }
+    out
+}
+
+fn stayed(p: Plan) -> str { if p.left.is_empty() { "" } else if p.left.len() == 1 { ". ${file_name(p.left[0].file)} stayed, because there is one already" } else { ". ${p.left.len()} files stayed, because there are such files already" } }
+
 /// Keeps a file beside the videos of its folder, or of the nearest folder above it. What sits at a
 /// show's top belongs to the whole show, even when its episodes were there too.
 fn follow(path: str, videos: Vec<Link>, new_top: str, tv: bool) -> str {
@@ -153,18 +177,23 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     if how == "name" { fail step_error("only a library whose titles are looked up can be tidied") }
     let trouble = tidy_trouble(base)?
     if !trouble.is_empty() { fail StepError { message: trouble } }
+    let look = Look { taken: Map.new<str, str>(), down: "", seen: 0, at: 0, of: 0 }
     let folder = std.path.join(f.temp, "tidy")
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()
     let linked = own_targets()?
     let now = now_s()
-    let seen: u64 = 0
     let _ = try { std.sys.Fs.list(base)? } catch { e => fail io_step(e, "could not read $base") }
     let roots = tidy_roots(base, how == "series")
-    for root in roots { seen += check_entries(kind, how, root, base, roots, linked, s, now, folder)? }
+    for root in roots { look.of += (std.sys.Fs.list(root) ?? []).len() }
+    for root in roots { check_entries(kind, how, root, base, roots, linked, s, now, folder, mut look)? }
+    if Jobs.stopping() { return look.seen }
     // An entry that was renamed keeps its row, so it can be undone.
     let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
-    seen
+    put_setting("tidied:$kind", "${now_s()}")?
+    // What was found out is kept, but someone should know that it is not everything.
+    if !look.down.is_empty() { fail StepError { message: look.down.clone() } }
+    look.seen
 }
 
 /// Albums and books of a library, each with what lies in its folders. What they are is known from looking through it.
@@ -179,10 +208,11 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
         let dir = parent_dir(x.a)
         owner.insert(dir.clone(), if (owner.get_cloned(dir) ?? x.b.clone()) == x.b { x.b.clone() } else { "" })
     }
-    for g in sql"SELECT DISTINCT grp AS a, '' AS b FROM items WHERE library_id = ${l.id}".query_as<Pair>()? {
+    let works = sql"SELECT DISTINCT grp AS a, '' AS b FROM items WHERE library_id = ${l.id}".query_as<Pair>()?
+    for g in works {
         if Jobs.stopping() { return seen }
         seen += 1
-        if seen % 20 == 0 { Jobs.torrent_note("Looking through the library: $seen entries so far.") }
+        if seen % 10 == 1 { Jobs.tidying(Tidying { what: "look", kind: kind.clone(), seen, of: works.len() }) }
         let all = items_in(l.id, [g.a.clone()])?
         if all.is_empty() { continue }
         let lead = all[0].clone()
@@ -192,6 +222,7 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
             let _ = sql"UPDATE torrents SET status = 'linked', checked = $now WHERE rowid = ${torrent_at(row.hash)?}".exec()?
             continue
         }
+        if still_left(row.hash, now)? { continue }
         let files: Vec<TorrentFile> = []
         let dirs: Vec<str> = []
         let why = ""
@@ -219,39 +250,61 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
         store(row)?
     }
     let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
+    put_setting("tidied:$kind", "${now_s()}")?
     seen
 }
 
+/// An entry someone wants left alone keeps what is known about it.
+fn still_left(hash: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !is_left(hash)? { return false }
+    sql"UPDATE torrents SET checked = $now WHERE rowid = ${torrent_at(hash)?}".exec()? > 0
+}
+
+/// One look through a library: which entry gets a video's name, why TMDb cannot be asked any more, and how far it is.
+struct Look { taken: Map<str, str>, down: str, seen: u64, at: u64, of: u64 }
+
 @derive(sql.Row) struct Pair { a: str, b: str }
 
-fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, linked: Set<str>, s: TorrentSettings, now: i64, folder: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
-    let seen: u64 = 0
+fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, linked: Set<str>, s: TorrentSettings, now: i64, folder: str, mut look: Look) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     // Below the library's folder the rest of the path tells two folders with one name apart.
     let before = if root == base { "" } else { "${root[base.len() + 1..root.len()].clone()}/" }
     let entries = try { std.sys.Fs.list(root)? } catch { e => fail io_step(e, "could not read $root") }
     let loose = [e.name.clone() for e in entries if e.kind is .File]
     for e in entries {
-        if Jobs.stopping() { return seen }
+        if Jobs.stopping() { return }
+        look.at += 1
+        if look.at % 10 == 1 { Jobs.tidying(Tidying { what: "look", kind: kind.clone(), seen: look.at, of: look.of }) }
         if e.name.starts_with(".") || roots.contains(std.path.join(root, e.name)) { continue }
         let single = e.kind is .File
         if !single && !(e.kind is .Dir) { continue }
         // A loose video brings the loose files named after it; other loose files are not entries.
         if single && !list_has(VIDEO, extension(e.name)) { continue }
-        seen += 1
-        if seen % 20 == 0 { Jobs.torrent_note("Looking through the library: $seen entries so far.") }
-        let row = TorrentRow { hash: "lib-$kind-${hex_name("$before${e.name}")}", name: e.name.clone(), labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: root.clone(), origin: "lib" }
+        look.seen += 1
+        let hash = "lib-$kind-${hex_name("$before${e.name}")}"
+        // Something new under a name that was tidied before is an entry of its own, or it could never be tidied.
+        let n: u64 = 2
+        while came_again(hash)? {
+            let _ = sql"UPDATE torrents SET status = 'linked', checked = $now WHERE rowid = ${torrent_at(hash)?}".exec()?
+            hash = "lib-$kind-${hex_name("$before${e.name}")}-$n"
+            n += 1
+        }
+        let row = TorrentRow { hash, name: e.name.clone(), labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: root.clone(), origin: "lib" }
         // Renamed before and not undone, or interrupted half way: offer the undo, plan nothing new.
         if !moves_of(row.hash)?.is_empty() {
             let _ = sql"UPDATE torrents SET status = 'linked', checked = $now, message = CASE status WHEN 'linked' THEN message ELSE 'renaming was interrupted; undo puts the names back' END WHERE rowid = ${torrent_at(row.hash)?}".exec()?
             continue
         }
+        if still_left(row.hash, now)? { continue }
         let files: Vec<TorrentFile> = []
         let why = try {
             files = entry_files(root, e.name)?
             if single { for other in loose { if other != e.name && !list_has(VIDEO, extension(other)) && named_after(other, e.name) { for x in entry_files(root, other)? { files.push(x.clone()) } } } }
             ""
         } catch { StepError { message } => message.clone() }
-        if why.is_empty() { for x in files { if linked.contains(std.path.join(root, x.name)) { why = "this came from a torrent; undo that torrent to change it" } } }
+        if why.is_empty() && !files.any({ x => list_has(VIDEO, extension(x.name)) }) { why = "there is no video in it" }
+        let own = files.any({ x => linked.contains(std.path.join(root, x.name)) })
+        // One from a torrent keeps its name, and nobody has to be told so when that is the right one.
+        if why.is_empty() && own && split_id(e.name).1.is_empty() { why = FROM_TORRENT }
         if !why.is_empty() {
             row.status = "skipped"
             row.message = why
@@ -261,11 +314,56 @@ fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, lin
         row.files = std.json.encode(files)
         let fix = torrent_fix(row.hash)?
         let (told, part) = told_title(s, kind, root, files)?
-        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else if told is .Some(y) { (y.clone(), "") } else if part is .Some(j) { if j.tmdb.is_empty() { identify(Guess { title: j.title.clone(), year: j.year.to_u64(), season: 0, episode: 0 }, true, s, folder)? } else { (Match { title: j.title.clone(), year: j.year.to_u64(), tmdb: j.tmdb.clone() }, "") } } else { identify_entry(e.name, single, how == "series", s, folder)? }
+        let failed = ""
+        let (m, unsure) = if fix.is_some() { (Match { title: "", year: 0, tmdb: "" }, "") } else if told is .Some(y) { (y.clone(), "") } else {
+            try {
+                if part is .Some(j) { if j.tmdb.is_empty() { identify_unless(Guess { title: j.title.clone(), year: j.year.to_u64(), season: 0, episode: 0 }, true, s, folder, mut look.down)? } else { (Match { title: j.title.clone(), year: j.year.to_u64(), tmdb: j.tmdb.clone() }, "") } }
+                else { identify_entry(e.name, single, how == "series", s, folder, mut look.down)? }
+            } catch {
+                StepError { message } => {
+                    failed = message.clone()
+                    (Match { title: "", year: 0, tmdb: "" }, "")
+                },
+                _ => ?,
+            }
+        }
+        if !failed.is_empty() {
+            row.status = "problem"
+            row.message = failed
+            store(row)?
+            continue
+        }
         judge(mut row, files, s, fix, m, unsure)
+        if own && row.message != NAMED_WELL {
+            row.status = "skipped"
+            row.message = FROM_TORRENT
+        }
+        if row.status == "ready" { claim_names(mut row, before, mut look) }
         store(row)?
     }
-    seen
+}
+
+const FROM_TORRENT: str = "this came from a torrent; undo that torrent to change it"
+
+/// Two entries that would get one name: the first one has it, and a person decides about the other.
+fn claim_names(mut row: TorrentRow, before: str, mut look: Look) {
+    let p = try { std.json.decode<Plan>(row.plan)? } catch { _ => return }
+    for l in p.links {
+        if !list_has(VIDEO, extension(l.to)) { continue }
+        let to = lower("$before${l.to}")
+        if look.taken.get_cloned(to) is .Some(other) {
+            row.status = "review"
+            row.message = "$other becomes ${l.to} as well"
+            return
+        }
+    }
+    for l in p.links { if list_has(VIDEO, extension(l.to)) { look.taken.insert(lower("$before${l.to}"), row.name.clone()) } }
+}
+
+/// Whether an entry was renamed as a whole, so that what has its old name now is something else.
+fn came_again(hash: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let all = moves_of(hash)?
+    !all.is_empty() && !all.any({ m => exists(m.source) })
 }
 
 fn hex_name(name: str) -> str {
@@ -279,16 +377,18 @@ fn hex_name(name: str) -> str {
 }
 
 /// An id already in the name is believed; otherwise the title is looked up.
-fn identify_entry(name: str, single: bool, tv: bool, s: TorrentSettings, folder: str) -> (Match, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+fn identify_entry(name: str, single: bool, tv: bool, s: TorrentSettings, folder: str, mut down: str) -> (Match, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let (rest, id) = split_id(if single { stem(name) } else { name.clone() })
     let g = guess_torrent(rest, tv)
     if !id.is_empty() && !g.title.is_empty() { return (Match { title: g.title, year: g.year, tmdb: id }, "") }
-    identify(g, tv, s, folder)?
+    identify_unless(g, tv, s, folder, mut down)?
 }
 
 /// Finishes a preview: nothing to do, something in the way, or ready.
-fn judge_tidy(mut row: TorrentRow, plan: Plan) needs { std.sys.Fs } {
+fn judge_tidy(mut row: TorrentRow, whole: Plan) needs { std.sys.Fs } {
     if row.status != "ready" { return }
+    let plan = without_doubles(whole, row.folder)
+    row.plan = std.json.encode(plan)
     let from = Set.new<str>()
     for l in plan.links { let _ = from.insert(l.from.clone()) }
     let moves: u64 = 0
@@ -303,7 +403,7 @@ fn judge_tidy(mut row: TorrentRow, plan: Plan) needs { std.sys.Fs } {
     }
     if moves == 0 {
         row.status = "skipped"
-        row.message = "already named well"
+        row.message = NAMED_WELL
     }
 }
 

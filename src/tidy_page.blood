@@ -1,0 +1,98 @@
+/// The page that tidies a library: what it lists, and what someone wants done with many entries at once.
+namespace bloodflow
+
+/// These two are also how the page tells such entries apart.
+const NAMED_WELL: str = "already named well"
+const BY_YOU: str = "left alone by you"
+
+/// What tidying does right now. `what` is look, rename, undo, or empty when it rests; `waiting` counts what was asked
+/// for and has not begun. `note` says why the last look through `kind` failed.
+@derive(std.Json)
+pub struct Tidying { what: str = "", kind: str = "", seen: u64 = 0, of: u64 = 0, waiting: u64 = 0, note: str = "" }
+
+/// One entry with its old and new name. `files` are renamed, and `stay` is the first of those that cannot come along.
+@derive(std.Json)
+pub struct TidyRow { hash: str, kind: str, name: str, status: str, message: str, title: str, year: i64, before: str, after: str, files: u64, stay: str, hold: bool }
+
+/// `fine` counts the ones that are named well, `held` the ones on the list that were undone. `looked` is when the last
+/// look ended, or 0.
+@derive(std.Json)
+pub struct TidyPage { rows: Vec<TidyRow>, counts: Vec<StatusCount>, fine: i64, found: i64, held: i64, looked: i64, now: Tidying }
+
+/// `all` means everything that fits `find` but for the entries in `but` and those that were undone before; `hashes` are
+/// meant in any case.
+@derive(std.Json)
+pub struct TidyAsk { undo: bool = false, all: bool = false, but: Vec<str> = [], hashes: Vec<str> = [], find: str = "" }
+
+fn folder_of(path: str) -> str { if path.contains("/") { parent_dir(path) } else { "" } }
+
+/// What someone has to see of a plan: the folder if it changes, otherwise the file. The video speaks for the others.
+fn old_and_new(p: Plan) -> (str, str, u64) {
+    let moved = [l.clone() for l in p.links if l.from != l.to]
+    if moved.is_empty() { return ("", "", 0) }
+    let lead = moved.find({ l => list_has(VIDEO, extension(l.from)) }) ?? moved[0].clone()
+    let (from, to) = (folder_of(lead.from), folder_of(lead.to))
+    if from == to { return (file_name(lead.from), file_name(lead.to), moved.len()) }
+    (if from.is_empty() { lead.from.clone() } else { from }, if to.is_empty() { lead.to.clone() } else { to }, moved.len())
+}
+
+fn tidy_row(t: TorrentRow) -> TidyRow {
+    let p = try { std.json.decode<Plan>(t.plan)? } catch { _ => Plan { links: [], left: [], doubt: "" } }
+    let (before, after, files) = old_and_new(p)
+    let stay = if p.left.is_empty() { "" } else { p.left[0].file.clone() }
+    TidyRow { hash: t.hash.clone(), kind: t.kind.clone(), name: t.name.clone(), status: t.status.clone(), message: t.message.clone(), title: t.title.clone(), year: t.year, before, after, files, stay, hold: t.hold }
+}
+
+/// The destinations of a library, whose entries are tidied. 0 means every library.
+fn tidy_kinds(library: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } { [x.id.clone() for x in torrent_settings()?.shelves if library == 0 || x.library == library] }
+
+pub fn tidy_page(library: i64, find: str, show: str, now: Tidying) -> TidyPage needs { sql.Db } fails { sql.Error } {
+    let kinds = tidy_kinds(library)?
+    let list = if kinds.is_empty() { "none" } else { std.text.join(kinds, ",") }
+    let page = torrent_page("lib", find, "", show, list)?
+    let fine = if kinds.is_empty() { 0 } else { sql"SELECT count(*) FROM torrents WHERE origin = 'lib' AND kind IN ${sql.list(kinds)} AND message = $NAMED_WELL".scalar<i64>()? }
+    let looked: i64 = 0
+    for k in kinds { looked = std.num.max(looked, std.num.parse_i64(get_setting("tidied:$k")?) ?? 0) }
+    TidyPage {
+        rows: [tidy_row(t) for t in page.rows],
+        counts: [StatusCount { status: c.status.clone(), files: if c.status == "skipped" { c.files - fine } else { c.files } } for c in page.counts],
+        fine, found: page.found, held: entries(library, find, "ready")?.filter({ e => e.hold && e.fits }).len().to_i64(), looked,
+        now: if now.kind.is_empty() || kinds.contains(now.kind) { now.clone() } else { Tidying { note: "", ..now.clone() } },
+    }
+}
+
+@derive(sql.Row) struct Entry { hash: str, hold: bool, fits: bool }
+
+fn entries(library: i64, find: str, status: str) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let kinds = tidy_kinds(library)?
+    if kinds.is_empty() { return [] }
+    sql"SELECT hash, hold, ($find = '' OR instr(lower(name || ' ' || title), lower($find)) > 0) AS fits FROM torrents WHERE origin = 'lib' AND status = $status AND kind IN ${sql.list(kinds)} ORDER BY name".query_as<Entry>()?
+}
+
+/// The entries someone means, as they are now.
+pub fn meant_entries(library: i64, a: TidyAsk) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let (but, picked) = (Set.new<str>(), Set.new<str>())
+    for x in a.but { let _ = but.insert(x.clone()) }
+    for x in a.hashes { let _ = picked.insert(x.clone()) }
+    [e.hash.clone() for e in entries(library, a.find, if a.undo { "linked" } else { "ready" })? if picked.contains(e.hash) || a.all && e.fits && !e.hold && !but.contains(e.hash)]
+}
+
+fn is_left(hash: str) -> bool needs { sql.Db } fails { sql.Error } { !get_fix("leave:$hash")?.is_empty() }
+
+/// Keeps an entry out of tidying, or lets it in again. False if there is nothing to decide about it.
+pub fn leave_entry(hash: str, on: bool) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let .Some(t) = torrent(hash)? else { return false }
+    if t.origin != "lib" || t.status == "linked" || !moves_of(hash)?.is_empty() { return false }
+    let key = "leave:$hash"
+    if on {
+        put_fix(key, "1")?
+        let _ = sql"UPDATE torrents SET status = 'skipped', message = $BY_YOU WHERE rowid = ${torrent_at(hash)?}".exec()?
+        return true
+    }
+    if !is_left(hash)? { return false }
+    let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
+    let row = t.clone()
+    judge(mut row, files_of(t), torrent_settings()?, torrent_fix(hash)?, Match { title: t.title.clone(), year: t.year.to_u64(), tmdb: t.tmdb.clone() }, if t.tmdb.is_empty() { NOT_SURE } else { "" })
+    store(row)?
+    true
+}

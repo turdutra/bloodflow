@@ -352,6 +352,7 @@ pub fn delete_library(id: i64) needs { sql.Db } fails { sql.Error } {
     forget_marks(id)?
     if libraries()?.find({ l => l.id == id }) is .Some(l) { for x in shelves_in(l) {
         change_setting("noted:${x.id}", "")?
+        change_setting("tidied:${x.id}", "")?
         let _ = sql"DELETE FROM old_torrents WHERE kind = ${x.id}".exec()?
     } }
     let _ = sql"DELETE FROM settings WHERE name = $name".exec()?

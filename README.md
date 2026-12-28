@@ -23,7 +23,7 @@ BloodFlow watches folders and sends each file through a flow you draw: convert v
 - **Missing is not proof.** When torrents vanish from qBittorrent all at once, or the disk of a library is away, nothing is converted because of it. Three failures in a row for the same reason stop that library instead of failing its whole queue, and a full disk makes files wait. Home says what happened and what you can do.
 - **Music, audiobooks and books** with covers, artists, authors and narrators. What the files do not say is looked up at MusicBrainz, Audible or Open Library, unless you switch that off. Nothing is written into your files.
 - **One show in two halves?** When folder names split a series, open the odd half and choose **Put with another show**. It can be taken out again, and no file is changed.
-- **Tidying** an existing library of films, series, music or books, always with a preview, and with undo.
+- **Tidying** an existing library of films, series, music or books. See each old and new name, rename them all with one click, and undo any of it. Where a title is not certain, choose the right one from the list. Two copies of a film can both stay, as versions such as `720p`, and what you leave alone stays left alone. Under **Names look like**, choose the names of Jellyfin, of Plex, or your own.
 - **Missing subtitles stand out.** Say which language you want, and films without it are marked. Choose them, and run any flow on just those.
 - **Subtitle translation** with a language model of your choice. The result is a new file beside the film, with the original timing.
 - **An assistant** that drafts flows from a description, through OpenAI, Anthropic, DeepSeek or a compatible address.

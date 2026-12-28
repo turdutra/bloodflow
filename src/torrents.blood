@@ -365,12 +365,13 @@ fn tmdb_picture(path: Option<str>, s: TorrentSettings) -> str {
     if no_slash(s.tmdb_url) == "https://api.themoviedb.org/3" { "https://image.tmdb.org/t/p/w154$p" } else { "${no_slash(s.tmdb_url)}/images/w154$p" }
 }
 
+const NOT_SURE: str = "TMDb has no sure match"
 const NO_TOKEN: str = "TMDb refused the token"
 
 /// Everything TMDb suggests for a title, each with its original title.
 fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, folder: str) -> Vec<(Match, str)> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let year = if year_wanted == 0 { "" } else if tv { "&first_air_date_year=${year_wanted}" } else { "&year=${year_wanted}" }
-    let a = send_from(WebCall { method: "GET", url: "${no_slash(s.tmdb_url)}/search/${if tv { "tv" } else { "movie" }}?query=${url_part(title)}$year", headers: ["Accept: application/json", "Authorization: Bearer ${s.tmdb_token}"], body: "" }, folder, false)?
+    let a = try { send_from(WebCall { method: "GET", url: "${no_slash(s.tmdb_url)}/search/${if tv { "tv" } else { "movie" }}?query=${url_part(title)}$year", headers: ["Accept: application/json", "Authorization: Bearer ${s.tmdb_token}"], body: "" }, folder, false)? } catch { StepError { message } => fail step_error("TMDb could not be reached: ${message.replace("curl ended with code", "code ")}") }
     if a.status == 401 { fail step_error(NO_TOKEN) }
     if a.status == 0 { fail step_error("TMDb could not be reached") }
     if a.status != 200 { fail step_error("TMDb answered ${a.status}") }
@@ -458,7 +459,7 @@ fn identify_unless(g: Guess, tv: bool, s: TorrentSettings, folder: str, mut down
     let week = now_s() - 7 * 86400
     if sql"SELECT value FROM lookups WHERE name = $key AND saved > $week".scalar_opt<str>()? is .Some(text) {
         let kept: Option<Match> = try { .Some(std.json.decode<Match>(text)?) } catch { _ => .None }
-        if kept is .Some(m) { return (m.clone(), if m.tmdb.is_empty() { "TMDb has no sure match" } else { "" }) }
+        if kept is .Some(m) { return (m.clone(), if m.tmdb.is_empty() { NOT_SURE } else { "" }) }
     }
     if !down.is_empty() { fail StepError { message: down.clone() } }
     let found = try { search_titles(g.title, g.year, tv, s, folder)? } catch { StepError { message } => {
@@ -470,7 +471,7 @@ fn identify_unless(g: Guess, tv: bool, s: TorrentSettings, folder: str, mut down
     let text = std.json.encode(keep)
     let now = now_s()
     let _ = sql"INSERT INTO lookups(name, value, saved) VALUES($key, $text, $now) ON CONFLICT(name) DO UPDATE SET value = excluded.value, saved = excluded.saved".exec()?
-    if keep.tmdb.is_empty() { (keep, "TMDb has no sure match") } else { (keep, "") }
+    if keep.tmdb.is_empty() { (keep, NOT_SURE) } else { (keep, "") }
 }
 
 fn year_of(date: str) -> u64 { if date.len() >= 4 { std.num.parse_u64(date[0..4].clone()) ?? 0 } else { 0 } }
@@ -500,6 +501,8 @@ pub struct TorrentFix {
     files: Vec<FileFix> = [],
     /// Use this title for the rest of the show too.
     remember: bool = false,
+    /// Tells a second copy of a film apart, such as 720p. Only for what is tidied.
+    version: str = "",
     /// The words of a destination that goes by the download's name.
     values: Map<str, str> = Map.new<str, str>(),
 }
@@ -518,13 +521,13 @@ pub fn torrent_fix(hash: str) -> Option<TorrentFix> needs { sql.Db } fails { sql
 
 fn files_of(t: TorrentRow) -> Vec<TorrentFile> { try { std.json.decode<Vec<TorrentFile>>(t.files)? } catch { _ => [] } }
 
-fn plan_for(origin: str, x: Shelf, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>) -> Plan {
+fn plan_for(origin: str, x: Shelf, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>, version: str = "") -> Plan {
     if x.how == "name" { return plan_named(x, download, files, told, fixes) }
     // What a person typed counts, and otherwise what was found out.
     if list_has(WORKS, x.how) { return plan_named(x, download, files, .Some(if told is .Some(v) && !v.is_empty() { v.clone() } else { words_of_work(x.how, m) }), fixes) }
     let n = Naming { movie: x.naming.clone(), episode: x.naming.clone() }
     let tv = x.how == "series"
-    if origin == "lib" { plan_tidy(files, tv, m, n, fixes) } else { plan_fixed(files, tv, m, n, fixes) }
+    if origin == "lib" { as_version(plan_tidy(files, tv, m, n, fixes), if tv { "" } else { version.clone() }) } else { plan_fixed(files, tv, m, n, fixes) }
 }
 
 /// What a correction would lead to. Changes nothing.
@@ -533,7 +536,7 @@ pub fn preview_fix(hash: str, x: TorrentFix) -> Option<Plan> needs { sql.Db } fa
     let s = torrent_settings()?
     let m = Match { title: x.title.trim(), year: x.year, tmdb: x.tmdb.clone() }
     let .Some(place) = shelf(if t.origin == "lib" { t.kind.clone() } else { x.kind.clone() }, s) else { return .Some(Plan { links: [], left: [], doubt: "that destination is gone" }) }
-    .Some(plan_for(t.origin, place, t.name, files_of(t), m, .Some(x.values.clone()), x.files))
+    .Some(plan_for(t.origin, place, t.name, files_of(t), m, .Some(x.values.clone()), x.files, x.version))
 }
 
 /// Saves a correction and judges the torrent again. A linked torrent has to be undone first.
@@ -568,8 +571,10 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     let m = found.clone()
     let doubt = unsure.clone()
     let marks: Vec<FileFix> = []
+    let version = ""
     let told: Option<Map<str, str>> = .None
     if fix is .Some(x) {
+        version = x.version.clone()
         told = .Some(x.values.clone())
         // A library entry stays in its own library.
         if row.origin != "lib" { row.kind = x.kind.clone() }
@@ -579,7 +584,7 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     }
     row.fixed = fix.is_some()
     let place = shelf(row.kind, s)
-    let plan = if place is .Some(p) { plan_for(row.origin, p, row.name, files, m, told, marks) } else { Plan { links: [], left: [], doubt: "its destination is no longer in the settings; choose another one" } }
+    let plan = if place is .Some(p) { plan_for(row.origin, p, row.name, files, m, told, marks, version) } else { Plan { links: [], left: [], doubt: "its destination is no longer in the settings; choose another one" } }
     if place is .Some(p) && list_has(WORKS, p.how) {
         let w = work_of_words(p.how, plan.values)
         m = Match { title: if w.artist.is_empty() { w.title.clone() } else { "${w.artist} - ${w.title}" }, tmdb: m.tmdb.clone(), ..w.clone() }
@@ -778,8 +783,10 @@ pub fn link_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.s
         return false
     }
     let (ok, note) = try {
-        let n = if t.origin == "lib" { apply_tidy(hash, p, t.folder)? } else { link_plan(hash, p, t.folder, root)? }
-        if t.origin == "lib" { (true, if n == 1 { "1 file was renamed" } else { "$n files were renamed" }) } else { (true, if n == 1 { "1 file is in the library" } else { "$n files are in the library" }) }
+        // Another entry may have brought a poster of its own there since the preview.
+        let now = if t.origin == "lib" { without_doubles(p, t.folder) } else { p.clone() }
+        let n = if t.origin == "lib" { apply_tidy(hash, now, t.folder)? } else { link_plan(hash, p, t.folder, root)? }
+        if t.origin == "lib" { (true, "${if n == 1 { "1 file was renamed" } else { "$n files were renamed" }}${stayed(now)}") } else { (true, if n == 1 { "1 file is in the library" } else { "$n files are in the library" }) }
     } catch {
         StepError { message } => (false, message.clone()),
         _ => ?,
@@ -939,12 +946,15 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
         while !Jobs.stopping() {
             let .Some(ask) = Jobs.take_torrent() else { break }
             if ask.0 == "tidy" {
-                Jobs.torrent_note("Looking through the library.")
-                let note = try { "Looked at ${check_library(ask.1, f)?} library entries." } catch {
-                    StepError { message } => "Not tidied: $message",
-                    e => "Not tidied: ${std.text.show(e)}",
+                Jobs.tidying(Tidying { what: "look", kind: ask.1.clone() })
+                let note = try {
+                    let _ = check_library(ask.1, f)?
+                    ""
+                } catch {
+                    StepError { message } => message.clone(),
+                    e => std.text.show(e),
                 }
-                Jobs.torrent_note(note)
+                Jobs.tidying(Tidying { kind: ask.1.clone(), note })
                 continue
             }
             if ask.0 == "check" {
@@ -963,7 +973,10 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
                 Jobs.torrent_note(note)
                 continue
             }
+            let entry = ask.1.starts_with("lib-")
+            if entry { Jobs.tidying(Tidying { what: if ask.0 == "link" { "rename" } else { "undo" } }) }
             let ok = try { if ask.0 == "replace" { take_place(ask.1, s, f)? } else if ask.0 == "link" { link_torrent(ask.1, s)? } else { undo_torrent(ask.1, s)? } } catch { _ => false }
+            if entry { Jobs.tidying(Tidying {}) }
             acted = acted || ok
         }
         if s.auto_link && answered {
