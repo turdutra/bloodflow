@@ -57,11 +57,11 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
             let mine: Option<Part> = if l.folders { .Some(parts[0].clone()) } else { part_in(parts, path) }
             if !(mine is .Some(p) && p.flow != 0) { continue }
             if skip is .Some(m) { if regex.is_match(m, path) { continue } }
-            let (size, mtime) = measure(path)
-            if size == 0 || now_s() - mtime < l.settle_s { continue }
+            let x = found_at(path)
+            if x.size == 0 || now_s() - x.mtime < l.settle_s { continue }
             // A torrent nobody has seen yet may still seed it.
-            if unsure && !l.folders && (try { std.sys.Fs.stat(path)?.nlink } catch { _ => 0 }) > 1 { continue }
-            found.push(Found { path: path.clone(), size, mtime })
+            if unsure && !l.folders && x.mark.names > 1 { continue }
+            found.push(x)
             if found.len() >= 200 {
                 queued += offer_all(l, found)?
                 found = []
@@ -69,6 +69,8 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
         }
     }
     queued += offer_all(l, found)?
+    // Some have another name now, which says what they are.
+    if sql"SELECT 1 FROM items WHERE library_id = ${l.id} AND mtime = 0 LIMIT 1".scalar_opt<i64>()?.is_some() { Jobs.ask_look() }
     // An unreadable folder has shown nothing yet.
     if l.waiting && !Jobs.stopping() { nothing_waits(l)? }
     if l.first_look && !Jobs.stopping() && (try { std.sys.Fs.list(l.path)?; true } catch { _ => false }) { looked(l)? }
@@ -93,8 +95,6 @@ fn files_and_folders(dir: str, mut dirs: Vec<str>) -> Vec<str> needs { std.sys.F
     out
 }
 
-struct Found { path: str, size: i64, mtime: i64 }
-
 /// Many files in one write: on a busy disk each write may have to wait.
 fn offer_all(l: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if all.is_empty() { return 0 }
@@ -110,8 +110,12 @@ fn offer_each(given: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs
     let first = l.only_new && l.first_look
     let torrents = if first { torrent_targets()? } else { Set.new<str>() }
     for x in all {
-        if l.only_new && !first && renamed(l, x.path, x.size, x.mtime)? { continue }
-        if offer(l, x.path, x.size, x.mtime, first && !torrents.contains(x.path))? { n += 1 }
+        let known = sql"SELECT 1 FROM files WHERE path = ${x.path}".scalar_opt<i64>()?.is_some()
+        // A file that merely got another name or folder keeps its place, instead of passing for new.
+        if !known && follow_file(l, x)? { continue }
+        // Asked again here: the list the scan began with does not know a name that was given since.
+        if (!known || x.mark.names > 1) && still_seeds(l, x, first)? { continue }
+        if offer(l, x.path, x.size, x.mtime, first && !torrents.contains(x.path), x.mark.inode)? { n += 1 }
     }
     n
 }
@@ -174,7 +178,7 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
 const FILE_GONE: str = "the file is gone"
 
 /// What a run came to. `at` is the path to remember the file by.
-pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0,
+pub struct RunResult { status: str, reason: str, at: str, size: i64, seen: i64, mtime: i64, inode: i64 = 0, props: Map<str, str> = Map.new<str, str>(), later: i64 = 0,
     /// The values of its library, and where the original is kept.
     used: str = "", kept: str = "",
     /// The kind of the step that failed.
@@ -214,14 +218,15 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     // The work folder is gone in a moment, so nothing in it can be.
     let at = if exists(path) || r.working.starts_with("${r.temp}/") { path } else { r.working.clone() }
     let (seen, mtime) = stat_pair(at)
+    let inode = mark_of(at).inode
     // A result that went nowhere, for example because it was not smaller, is thrown away with the work folder.
     let dropped = r.working.starts_with("${r.temp}/") && !r.used && exists(path)
     let (size, _) = stat_pair(if dropped { path } else { r.working.clone() })
     for x in [r.temp.clone(), "${r.temp}-private"] { std.sys.Fs.remove_tree(x) ?? () }
     // Asked to come back: neither done nor failed, and nothing to report yet.
-    if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, props: kept_props(r), later: r.later } }
+    if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, inode, props: kept_props(r), later: r.later } }
     let kept = if status == "done" && !r.kept.is_empty() && exists(r.kept) { std.json.encode(KeptOriginal { from: path.clone(), at: r.kept.clone() }) } else { "" }
-    RunResult { status, reason, at, size, seen, mtime, props: kept_props(r), kept, failed_at: r.failed_at.clone() }
+    RunResult { status, reason, at, size, seen, mtime, inode, props: kept_props(r), kept, failed_at: r.failed_at.clone() }
 }
 
 pub fn process(file: FileRow, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } {
@@ -313,7 +318,7 @@ pub fn record(id: i64, x: RunResult) needs { sql.Db, std.sys.Clock, Jobs } fails
     // A later run keeps the first original, which is the one worth having back.
     if x.status == "done" { let _ = sql"UPDATE files SET used = ${x.used}, next = 0, kept = CASE WHEN ${x.kept} = '' THEN kept ELSE ${x.kept} END WHERE id = $id".exec()? }
     if x.status == "failed" || x.status == "cancelled" { let _ = sql"UPDATE files SET next = 0 WHERE id = $id".exec()? }
-    if once != 0 && x.status != "queued" { finish_once(id, x)? } else { finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime)? }
+    if once != 0 && x.status != "queued" { finish_once(id, x)? } else { finish(id, x.status, x.reason, x.at, x.size, x.seen, x.mtime, x.inode)? }
     if x.status == "done" { raise("file_done", x.at, "") }
     if x.status == "failed" { raise("file_failed", x.at, x.reason) }
 }
@@ -360,7 +365,7 @@ pub fn give_back(id: i64, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Proces
     // It may have had another extension, and its torrent has to find it.
     if kept.from != x.path { let _ = sql"UPDATE torrent_links SET target = ${kept.from} WHERE target = ${x.path}".exec()? }
     // Left alone from now on, or the next scan would convert it again.
-    finish(id, "left", "The original was put back. It is left alone until you run it again.", kept.from, 0, size, mtime)?
+    finish(id, "left", "The original was put back. It is left alone until you run it again.", kept.from, 0, size, mtime, mark_of(kept.from).inode)?
     let _ = sql"UPDATE files SET size_before = $size, kept = '', used = '' WHERE id = $id".exec()?
     item_ran(x, RunResult { status: "left", reason: "", at: kept.from.clone(), size, seen: size, mtime }, "")?
 }

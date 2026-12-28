@@ -23,7 +23,7 @@ fn film_of(path: str) -> Item needs { sql.Db } fails { sql.Error, std.NotFound }
     x
 }
 fn spot(path: str) -> str needs { sql.Db } fails { sql.Error } {
-    let x = sql"SELECT id, status, size_seen, mtime_seen, once, back FROM files WHERE path = $path".query_opt<Seen>()?
+    let x = sql"SELECT id, status, size_seen, mtime_seen, once, back, inode FROM files WHERE path = $path".query_opt<Seen>()?
     if x is .Some(s) { "${s.status} ${s.once} ${s.back}".trim() } else { "none" }
 }
 

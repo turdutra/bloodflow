@@ -85,10 +85,20 @@ pub fn lines_of(w: i64, h: i64) -> i64 {
 /// Notes what one file holds, unless nothing changed since. `sides` are the subtitle files beside it. Photos are
 /// not opened here: with tens of thousands of them, that waits until their small picture is made.
 fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
-    let (size, mtime) = if l.folders { folder_state(path) } else { measure(path) }
+    let now = found_at(path)
+    let (size, mtime) = (if l.folders { std.num.max(now.size, 1) } else { now.size }, now.mtime)
     if size == 0 { return false }
     let beside = std.text.join(sides, "/")
-    if !again && sql"SELECT size, mtime, sides FROM items WHERE path = $path".query_opt<Looked>()? is .Some(x) { if x.size == size && x.mtime == mtime && x.sides == beside { return false } }
+    let before = sql"SELECT size, mtime, sides FROM items WHERE path = $path".query_opt<Looked>()?
+    if !again && before is .Some(x) { if x.size == size && x.mtime == mtime && x.sides == beside { return false } }
+    // Under a name nobody knows, it may be a file that is known.
+    if before.is_none() && has_followers(l, now)? {
+        sql.tx_write({ mut t =>
+            provide { sql.InTx(t.id()) } {
+                if sql"SELECT 1 FROM files WHERE path = $path".scalar_opt<i64>()?.is_none() { let _ = follow_file(l, now)? }
+            }
+        })?
+    }
     let audio: Vec<str> = []
     let subs: Vec<str> = []
     let pictures: Vec<str> = []
@@ -125,7 +135,7 @@ fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool 
     }
     let n = placed(l, own_name(l, path, tags)?)?
     if title_fix(l.id, n.grp)? is .Some(m) { n = ItemName { title: m.title.clone(), year: m.year.to_i64(), tmdb: m.tmdb.clone(), artist: if m.artist.is_empty() { n.artist.clone() } else { m.artist.clone() }, series: if m.series.is_empty() { n.series.clone() } else { m.series.clone() }, number: if m.number.is_empty() { n.number.clone() } else { m.number.clone() }, narrator: if m.narrator.is_empty() { n.narrator.clone() } else { m.narrator.clone() }, ..n.clone() } }
-    let _ = sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp, name, narrator, series, number) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}, ${n.name}, ${n.narrator}, ${n.series}, ${n.number}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = CASE WHEN excluded.year = 0 AND items.grp = excluded.grp THEN items.year ELSE excluded.year END, artist = CASE WHEN excluded.artist = '' AND items.grp = excluded.grp THEN items.artist ELSE excluded.artist END, narrator = CASE WHEN excluded.narrator = '' AND items.grp = excluded.grp THEN items.narrator ELSE excluded.narrator END, series = CASE WHEN excluded.series = '' AND items.grp = excluded.grp THEN items.series ELSE excluded.series END, number = CASE WHEN excluded.number = '' AND items.grp = excluded.grp THEN items.number ELSE excluded.number END, name = excluded.name, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp".exec()?
+    let _ = sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp, name, narrator, series, number, inode) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}, ${n.name}, ${n.narrator}, ${n.series}, ${n.number}, ${now.mark.inode}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, inode = excluded.inode, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = CASE WHEN excluded.year = 0 AND items.grp = excluded.grp THEN items.year ELSE excluded.year END, artist = CASE WHEN excluded.artist = '' AND items.grp = excluded.grp THEN items.artist ELSE excluded.artist END, narrator = CASE WHEN excluded.narrator = '' AND items.grp = excluded.grp THEN items.narrator ELSE excluded.narrator END, series = CASE WHEN excluded.series = '' AND items.grp = excluded.grp THEN items.series ELSE excluded.series END, number = CASE WHEN excluded.number = '' AND items.grp = excluded.grp THEN items.number ELSE excluded.number END, name = excluded.name, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp".exec()?
     true
 }
 
@@ -135,12 +145,6 @@ fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool 
 fn album_of(path: str) -> Option<Album> needs { sql.Db } fails { sql.Error } {
     let .Some(a) = sql"SELECT k.hash AS hash, t.name AS name FROM torrent_links k JOIN torrents t ON t.hash = k.hash WHERE k.target = $path LIMIT 1".query_opt<Album>()? else { return .None }
     if sql"SELECT count(*) FROM torrent_links WHERE hash = ${a.hash}".scalar<i64>()? > 1 { .Some(a) } else { .None }
-}
-
-/// A folder that is one item counts as large as it is, or as 1 when it is empty of files.
-fn folder_state(path: str) -> (i64, i64) needs { std.sys.Fs } {
-    let (size, mtime) = measure(path)
-    (std.num.max(size, 1), mtime)
 }
 
 /// A title someone corrected.
@@ -208,6 +212,7 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
     }
     if Jobs.stopping() { return n }
     forget_items(l)?
+    mark_items(l.id)?
     let left = outside.keys()
     left.sort()
     if !fresh { put_setting("looked:${l.id}", "$began")? }
@@ -507,7 +512,7 @@ pub fn unask_items(id: i64, library: i64) -> i64 needs { sql.Db } fails { sql.Er
 fn finish_once(id: i64, x: RunResult) needs { sql.Db } fails { sql.Error } {
     if x.seen > 0 {
         if sql"SELECT id FROM files WHERE path = ${x.at}".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
-        let _ = sql"UPDATE files SET path = ${x.at}, size_seen = ${x.seen}, mtime_seen = ${x.mtime}, size_after = CASE WHEN back = 'done' THEN ${x.size} ELSE size_after END, size_before = CASE WHEN back IN ('queued', 'left', 'aside') THEN ${x.size} ELSE size_before END WHERE id = $id".exec()?
+        let _ = sql"UPDATE files SET path = ${x.at}, size_seen = ${x.seen}, mtime_seen = ${x.mtime}, inode = CASE WHEN ${x.inode} = 0 THEN inode ELSE ${x.inode} END, size_after = CASE WHEN back = 'done' THEN ${x.size} ELSE size_after END, size_before = CASE WHEN back IN ('queued', 'left', 'aside') THEN ${x.size} ELSE size_before END WHERE id = $id".exec()?
     }
     // Its flow took it away.
     if x.seen == 0 && x.reason != FILE_GONE { let _ = sql"UPDATE files SET size_seen = 0 WHERE id = $id".exec()? }

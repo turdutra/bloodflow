@@ -160,6 +160,8 @@ fn told_title(s: TorrentSettings, kind: str, root: str, files: Vec<TorrentFile>)
         let n = own_name(l, std.path.join(root, f.name), Map.new<str, str>())?
         if title_fix(l.id, placed(l, n)?.grp)? is .Some(m) { return (.Some(m), .None) }
         if l.kind == "series" { if joined(l.id, n.grp)? is .Some(j) { return (.None, .Some(j)) } }
+        // Its torrent was looked up, or corrected by a person, when it came.
+        if sql"SELECT t.title, t.year, t.tmdb FROM torrent_links k JOIN torrents t ON t.hash = k.hash WHERE k.target = ${std.path.join(root, f.name)} AND t.status = 'linked' AND t.tmdb <> '' LIMIT 1".query_opt<TorrentTitle>()? is .Some(m) { return (.Some(Match { title: m.title.clone(), year: m.year.to_u64(), tmdb: m.tmdb.clone() }), .None) }
     } }
     (.None, .None)
 }
@@ -181,12 +183,11 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     let folder = std.path.join(f.temp, "tidy")
     std.sys.Fs.remove_tree(folder) ?? ()
     defer std.sys.Fs.remove_tree(folder) ?? ()
-    let linked = own_targets()?
     let now = now_s()
     let _ = try { std.sys.Fs.list(base)? } catch { e => fail io_step(e, "could not read $base") }
     let roots = tidy_roots(base, how == "series")
     for root in roots { look.of += (std.sys.Fs.list(root) ?? []).len() }
-    for root in roots { check_entries(kind, how, root, base, roots, linked, s, now, folder, mut look)? }
+    for root in roots { check_entries(kind, how, root, base, roots, s, now, folder, mut look)? }
     if Jobs.stopping() { return look.seen }
     // An entry that was renamed keeps its row, so it can be undone.
     let _ = sql"DELETE FROM torrents WHERE origin = 'lib' AND kind = $kind AND checked < $now AND hash NOT IN (SELECT hash FROM tidy_moves)".exec()?
@@ -199,7 +200,6 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
 /// Albums and books of a library, each with what lies in its folders. What they are is known from looking through it.
 fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     let _ = look_through(l, f)?
-    let linked = own_targets()?
     let now = now_s()
     let seen: u64 = 0
     // Whose folder it is: with things of two albums in it, nothing else in it is touched.
@@ -225,11 +225,9 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
         if still_left(row.hash, now)? { continue }
         let files: Vec<TorrentFile> = []
         let dirs: Vec<str> = []
-        let why = ""
         for x in all {
             let track = if x.episode == 0 { "" } else if x.season > 0 { "${x.season}-${two(x.episode.to_u64())}" } else { two(x.episode.to_u64()) }
             files.push(TorrentFile { name: x.path[base.len() + 1..x.path.len()].clone(), size: x.size.to_u64(), track, song: x.name.clone() })
-            if linked.contains(x.path) { why = "this came from a torrent; undo that torrent to change it" }
             let dir = parent_dir(x.path)
             if dir != base && !dirs.contains(dir) && (owner.get_cloned(dir) ?? "") == g.a { dirs.push(dir) }
         }
@@ -237,12 +235,6 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
             let path = std.path.join(dir, e.name)
             if e.kind is .File && !e.name.starts_with(".") && !all.any({ x => x.path == path }) { files.push(TorrentFile { name: path[base.len() + 1..path.len()].clone(), size: 1 }) }
         } }
-        if !why.is_empty() {
-            row.status = "skipped"
-            row.message = why
-            store(row)?
-            continue
-        }
         row.files = std.json.encode(files)
         let m = Match { title: lead.title.clone(), year: lead.year.to_u64(), tmdb: lead.tmdb.clone(), artist: lead.artist.clone(), series: lead.series.clone(), number: lead.number.clone(), narrator: lead.narrator.clone() }
         let unsure = if m.artist.trim().is_empty() { "it is not known who made it; open it in the library and correct its title" } else { "" }
@@ -264,8 +256,9 @@ fn still_left(hash: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } 
 struct Look { taken: Map<str, str>, down: str, seen: u64, at: u64, of: u64 }
 
 @derive(sql.Row) struct Pair { a: str, b: str }
+@derive(sql.Row) struct TorrentTitle { title: str, year: i64, tmdb: str }
 
-fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, linked: Set<str>, s: TorrentSettings, now: i64, folder: str, mut look: Look) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, s: TorrentSettings, now: i64, folder: str, mut look: Look) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
     // Below the library's folder the rest of the path tells two folders with one name apart.
     let before = if root == base { "" } else { "${root[base.len() + 1..root.len()].clone()}/" }
     let entries = try { std.sys.Fs.list(root)? } catch { e => fail io_step(e, "could not read $root") }
@@ -302,9 +295,6 @@ fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, lin
             ""
         } catch { StepError { message } => message.clone() }
         if why.is_empty() && !files.any({ x => list_has(VIDEO, extension(x.name)) }) { why = "there is no video in it" }
-        let own = files.any({ x => linked.contains(std.path.join(root, x.name)) })
-        // One from a torrent keeps its name, and nobody has to be told so when that is the right one.
-        if why.is_empty() && own && split_id(e.name).1.is_empty() { why = FROM_TORRENT }
         if !why.is_empty() {
             row.status = "skipped"
             row.message = why
@@ -334,16 +324,10 @@ fn check_entries(kind: str, how: str, root: str, base: str, roots: Vec<str>, lin
             continue
         }
         judge(mut row, files, s, fix, m, unsure)
-        if own && row.message != NAMED_WELL {
-            row.status = "skipped"
-            row.message = FROM_TORRENT
-        }
         if row.status == "ready" { claim_names(mut row, before, mut look) }
         store(row)?
     }
 }
-
-const FROM_TORRENT: str = "this came from a torrent; undo that torrent to change it"
 
 /// Two entries that would get one name: the first one has it, and a person decides about the other.
 fn claim_names(mut row: TorrentRow, before: str, mut look: Look) {
@@ -431,15 +415,6 @@ fn rename_new(from: str, to: str, id: FileId) -> str needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => "could not drop the old name $from" }
 }
 
-/// Keeps the file queue in step, or the next scan would process the renamed file again.
-fn move_record(from: str, to: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE torrent_links SET target = $to WHERE target = $from".exec()?
-    // By id, because a change by path reads the whole table.
-    let .Some(id) = sql"SELECT id FROM files WHERE path = $from".scalar_opt<i64>()? else { return }
-    if sql"SELECT id FROM files WHERE path = $to".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
-    let _ = sql"UPDATE files SET path = $to WHERE id = $id".exec()?
-}
-
 /// Drops folders that became empty, never the library itself. rmdir refuses anything else.
 fn drop_empty(dir_of: str, root: str) needs { std.sys.Process } {
     let dir = parent_dir(dir_of)
@@ -458,7 +433,6 @@ pub fn apply_tidy(hash: str, plan: Plan, root: str) -> u64 needs { sql.Db, std.s
     let trouble = tidy_trouble(root)?
     if !trouble.is_empty() { fail StepError { message: trouble } }
     if !plan.doubt.is_empty() { fail StepError { message: plan.doubt.clone() } }
-    let linked = own_targets()?
     let todo: Vec<(str, str, FileId)> = []
     for l in plan.links {
         if l.from == l.to { continue }
@@ -467,7 +441,6 @@ pub fn apply_tidy(hash: str, plan: Plan, root: str) -> u64 needs { sql.Db, std.s
         let to = std.path.join(root, l.to)
         check_target(root, to)?
         if exists(to) { fail step_error("$to already exists, so nothing was renamed") }
-        if linked.contains(std.path.join(root, l.from)) { fail step_error("$from came from a torrent") }
         if sql"SELECT 1 FROM files WHERE path = $from AND status = 'processing'".scalar_opt<i64>()?.is_some() { fail step_error("$from is being processed right now") }
         let .Some(id) = file_id(from) else { fail step_error("$from is not a plain file") }
         todo.push((from, to, id))
@@ -492,10 +465,10 @@ pub fn apply_tidy(hash: str, plan: Plan, root: str) -> u64 needs { sql.Db, std.s
 pub fn undo_tidy(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
     let kept: Vec<str> = []
     for m in moves_of(hash)? {
-        let id = FileId { dev: m.dev, inode: m.inode }
-        let at_old = file_id(m.source) is .Some(a) && a == id
-        let at_new = file_id(m.target) is .Some(b) && b == id
-        let why = if at_old && at_new {
+        let (old, new) = (file_id(m.source), file_id(m.target))
+        let at_old = old is .Some(a) && a.inode == m.inode
+        let at_new = new is .Some(b) && b.inode == m.inode
+        let why = if m.source == m.target { "" } else if at_old && at_new && old == new && mark_of(m.target).names > 1 && place_in(m.source) != place_in(m.target) {
             // Stopped between adding and dropping a name: both are the same file.
             try {
                 std.sys.Fs.remove(m.target)?
@@ -504,7 +477,7 @@ pub fn undo_tidy(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, s
         } else if at_old { "" }
         else if !at_new { "${m.target} has been replaced or moved since, so it stays" }
         else if exists(m.source) { "${m.source} is taken again, so ${m.target} stays" }
-        else { rename_new(m.target, m.source, id) }
+        else if new is .Some(b) { rename_new(m.target, m.source, b) } else { "${m.target} is gone" }
         if why.is_empty() {
             move_record(m.target, m.source)?
             let _ = sql"DELETE FROM tidy_moves WHERE id = ${m.id}".exec()?

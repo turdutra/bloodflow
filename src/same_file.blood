@@ -1,0 +1,222 @@
+/// Knows a file again after it was renamed or moved, whoever did that. On its disk every file has a number that stays the
+/// same then, and that all hard links to its data share. The number alone proves nothing: another disk has the same ones,
+/// and one that was deleted leaves its number to the next. So size and time have to agree as well and the old name has to
+/// be gone, or the file has to be the same as a download at this very moment. The number of the disk itself is no help,
+/// because it may be another one after a restart.
+namespace bloodflow
+
+/// The number of a file, and how many names its data has. 0 is not known, as on some network shares.
+@derive(Copy)
+pub struct Mark { inode: i64 = 0, names: i64 = 0 }
+
+struct Found { path: str, size: i64, mtime: i64, mark: Mark = Mark {} }
+
+fn mark_of(path: str) -> Mark needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return Mark {} }
+    Mark { inode: st.inode.to_i64(), names: st.nlink.to_i64() }
+}
+
+/// What a scan wants to know, with one question to the disk. A folder counts with everything in it.
+fn found_at(path: str) -> Found needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return Found { path: path.clone(), size: 0, mtime: 0 } }
+    let mark = Mark { inode: st.inode.to_i64(), names: st.nlink.to_i64() }
+    let (size, mtime) = if st.kind is .Dir { measure(path) } else { (st.len.to_i64(), st.modified.ns / 1_000_000_000) }
+    Found { path: path.clone(), size, mtime, mark }
+}
+
+/// Without its number, only a file of this size or more is known by size and time alone.
+const TELLING_SIZE: i64 = 1_048_576
+
+@derive(sql.Row) struct Known { path: str, library_id: i64, status: str, reason: str, size_seen: i64, mtime_seen: i64 }
+
+/// The name a file had. `busy` is one a worker has right now, who will note its new name. `here` says whether it was in
+/// this library: in another one it goes through another flow, and begins anew. `lost` was given up because it was gone.
+struct Before { path: str, busy: bool = false, here: bool = true, lost: bool = false }
+
+/// Whether a name is that of a download, also in a library that has the downloads in it or sees them by another way. It
+/// is the same data as its library file, but never that file under another name: undoing would take the download.
+fn is_download(path: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if torrent_guard()?.covers(path) || in_downloads(path)? { return true }
+    let place = place_in(path)
+    sql"SELECT id, source, target, own FROM torrent_links WHERE inode = ${mark_of(path).inode} OR source = $path".query_as<LinkAt>()?.any({ k => k.source == path || !place.is_empty() && place_in(k.source) == place })
+}
+
+fn folder_id(path: str) -> str needs { std.sys.Fs } { try {
+    let st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+    "${st.dev}:${st.inode}"
+} catch { _ => "" } }
+
+/// Whether a file lies in a folder that torrents are saved to, whatever that folder is called here. A library inside such
+/// a folder is a place of its own, unless torrents are saved to just that one.
+fn in_downloads(path: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let saved = Set.new<str>()
+    for t in sql"SELECT DISTINCT folder AS target FROM torrents WHERE origin = 'qb' AND folder <> ''".query_as<TargetRow>()? { let _ = saved.insert(folder_id(t.target)) }
+    let roots = [no_slash(l.path) for l in libraries()?]
+    let dir = parent_dir(path)
+    while dir.len() > 1 {
+        let id = folder_id(dir)
+        if !id.is_empty() && saved.contains(id) { return true }
+        if roots.contains(dir) { return false }
+        dir = parent_dir(dir)
+    }
+    false
+}
+
+/// The name under which this file was known, if that name is gone.
+fn known_before(l: Library, x: Found) -> Option<Before> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let b = had_name(l, x)?
+    if b.is_some() && is_download(x.path)? { .None } else { b }
+}
+
+fn had_name(l: Library, x: Found) -> Option<Before> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if x.size == 0 { return .None }
+    let n = x.mark.inode
+    if n > 0 {
+        for r in sql"SELECT path, library_id, status, reason, size_seen, mtime_seen FROM files INDEXED BY files_by_inode WHERE inode = $n AND inode <> 0 AND path <> ${x.path}".query_as<Known>()? {
+            let here = r.library_id == l.id
+            let same = r.size_seen == x.size && r.mtime_seen == x.mtime
+            let lost = here && r.status == "failed" && r.reason == FILE_GONE
+            if !same && !lost || exists(r.path) { continue }
+            return .Some(Before { path: r.path.clone(), busy: r.status == "processing", here, lost: !same })
+        }
+        for r in sql"SELECT path, library_id, '' AS status, '' AS reason, size AS size_seen, mtime AS mtime_seen FROM items INDEXED BY items_by_inode WHERE inode = $n AND inode <> 0 AND path <> ${x.path} AND size = ${x.size} AND mtime = ${x.mtime}".query_as<Known>()? {
+            if !exists(r.path) { return .Some(Before { path: r.path.clone(), here: r.library_id == l.id }) }
+        }
+    }
+    // Moved to another disk, or on one whose numbers cannot be trusted. Small files are only compared where most are left
+    // alone, and not at the first look: after a large copy very many of them have one size and time.
+    if x.size < TELLING_SIZE && !l.only_new || l.only_new && l.first_look { return .None }
+    let maybe: Vec<Before> = []
+    for r in sql"SELECT path, library_id, status, reason, size_seen, mtime_seen FROM files INDEXED BY files_by_looks WHERE mtime_seen = ${x.mtime} AND size_seen = ${x.size} AND library_id = ${l.id} AND path <> ${x.path} LIMIT 50".query_as<Known>()? {
+        if r.status != "left" && (x.size < TELLING_SIZE || extension(r.path) != extension(x.path)) || exists(r.path) { continue }
+        let b = Before { path: r.path.clone(), busy: r.status == "processing" }
+        // Files that are left alone are all alike: whichever it was, this one is left alone too.
+        if r.status == "left" { return .Some(b) }
+        maybe.push(b)
+    }
+    if maybe.len() == 1 { .Some(maybe[0].clone()) } else { .None }
+}
+
+@derive(sql.Row) struct LinkAt { id: i64, source: str, target: str, own: bool }
+
+/// Whether two names are the same data at this moment.
+fn same_data(a: str, b: str) -> bool needs { std.sys.Fs } { file_id(a) is .Some(x) && file_id(b) == .Some(x) }
+
+/// The torrents' names for this data that are gone, so that this one takes their place.
+fn stale_links(path: str) -> Vec<LinkAt> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let m = mark_of(path)
+    if m.inode == 0 || m.names < 2 { return [] }
+    let out = [k.clone() for k in sql"SELECT id, source, target, own FROM torrent_links WHERE inode = ${m.inode} AND target <> $path".query_as<LinkAt>()? if !exists(k.target) && same_data(k.source, path)]
+    if out.is_empty() || is_download(path)? { [] } else { out }
+}
+
+/// The files behind an entry of a library that may share their data with a torrent: itself, or everything in it when
+/// folders are the entries. Data with one name is nobody else's.
+fn files_of_item(l: Library, x: Found) -> Vec<str> needs { std.sys.Fs } {
+    if !l.folders { return if x.mark.names > 1 { [x.path.clone()] } else { [] } }
+    let path = x.path.clone()
+    let out: Vec<str> = []
+    let dirs: Vec<str> = [path.clone()]
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? ""
+        for x in files_and_folders(dir, mut dirs) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Whether anything is noted under another name for this file.
+fn has_followers(l: Library, x: Found) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    // A scan has come by already, and has seen to it.
+    if sql"SELECT 1 FROM files WHERE path = ${x.path}".scalar_opt<i64>()?.is_some() { return false }
+    if known_before(l, x)?.is_some() { return true }
+    for p in files_of_item(l, x) { if !stale_links(p)?.is_empty() { return true } }
+    false
+}
+
+/// For a name nobody knows: lets everything that is noted about its file follow to it. True when a worker has the file,
+/// so that nothing is to be done now. Runs inside a write.
+fn follow_file(l: Library, x: Found) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if known_before(l, x)? is .Some(b) {
+        if b.busy { return true }
+        if b.lost {
+            // It waits again. Whether its torrent goes with it is up to the data below.
+            let _ = sql"UPDATE files SET path = ${x.path}, gone = 0 WHERE path = ${b.path}".exec()?
+        } else {
+            move_record(b.path, x.path, b.here)?
+            if l.folders { let _ = sql"UPDATE torrent_links SET target = ${x.path} || substr(target, length(${b.path}) + 1) WHERE substr(target, 1, length(${b.path}) + 1) = ${b.path} || '/'".exec()? }
+            if b.here { move_undo(b.path, x.path)? }
+        }
+    }
+    for p in files_of_item(l, x) { for k in stale_links(p)? {
+        let _ = sql"UPDATE torrent_links SET target = $p WHERE id = ${k.id}".exec()?
+        if inside(k.target, no_slash(l.path)) { move_undo(k.target, p)? }
+    } }
+    false
+}
+
+/// Undoing a tidied name finds the file under its new one. Never where it came from: that would pass for two names of one
+/// file, of which one can go. Tidying itself keeps one record for each step, and they are undone one after the other.
+fn move_undo(from: str, to: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE tidy_moves SET target = $to WHERE target = $from AND source <> $to AND NOT EXISTS (SELECT 1 FROM tidy_moves o WHERE o.source = $from AND o.target = $to)".exec()?
+}
+
+/// Everything that is noted under a name goes on under another. With `queue` its place in the queue does as well, or the
+/// next scan would send it through its flow again.
+fn move_record(from: str, to: str, queue: bool = true) needs { sql.Db } fails { sql.Error } {
+    if from == to { return }
+    let _ = sql"UPDATE torrent_links SET target = $to WHERE target = $from".exec()?
+    // It is looked into once more, because its name says what it is. Its picture and its last run stay.
+    if sql"SELECT id FROM items WHERE path = $from".scalar_opt<i64>()? is .Some(id) {
+        let _ = sql"DELETE FROM items WHERE path = $to".exec()?
+        let _ = sql"UPDATE items SET path = $to, mtime = 0 WHERE id = $id".exec()?
+    }
+    if !queue { return }
+    // By id, because a change by path reads the whole table.
+    let .Some(id) = sql"SELECT id FROM files WHERE path = $from".scalar_opt<i64>()? else { return }
+    if sql"SELECT id FROM files WHERE path = $to".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
+    let _ = sql"UPDATE files SET path = $to, gone = 0 WHERE id = $id".exec()?
+}
+
+/// Whether this data still seeds, under whatever name. What was `there` before its library is noted all the same, unless
+/// BloodFlow has put it there.
+fn still_seeds(l: Library, x: Found, there: bool) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for p in files_of_item(l, x) {
+        let m = mark_of(p)
+        if m.inode == 0 || m.names < 2 { continue }
+        for k in sql"SELECT id, source, target, own FROM torrent_links WHERE inode = ${m.inode} AND hash NOT IN (SELECT hash FROM torrents WHERE stage = 'transcode')".query_as<LinkAt>()? {
+            if (k.target == p || same_data(k.source, p)) && !(there && !(k.own && k.target == p)) { return true }
+        }
+    }
+    false
+}
+
+/// A linked torrent with the names its files have in the library now, which may not be the ones that were planned.
+fn with_names(t: TorrentRow) -> TorrentRow needs { sql.Db } fails { sql.Error } {
+    if t.origin != "qb" || t.status != "linked" { return t.clone() }
+    let p = try { std.json.decode<Plan>(t.plan)? } catch { _ => return t.clone() }
+    let (made, root) = (made_links(t.hash)?, library_for(t.kind, torrent_settings()?))
+    if root.is_empty() { return t.clone() }
+    let links = [if made.find({ m => m.source.ends_with("/${l.from}") }) is .Some(m) { Link { from: l.from.clone(), to: below(root, m.target) } } else { l.clone() } for l in p.links]
+    TorrentRow { plan: std.json.encode(Plan { links, ..p.clone() }), ..t.clone() }
+}
+
+@derive(sql.Row) struct Unmarked { id: i64, path: str, size: i64, mtime: i64 }
+
+/// Notes the numbers of files that were looked into before numbers counted.
+fn mark_items(library: i64) needs { sql.Db, std.sys.Fs, Jobs } fails { sql.Error } {
+    let last: i64 = 0
+    while !Jobs.stopping() {
+        let rows = sql"SELECT id, path, size, mtime FROM items WHERE id > $last AND library_id = $library AND inode = 0 ORDER BY id LIMIT 500".query_as<Unmarked>()?
+        if rows.is_empty() { return }
+        last = rows[rows.len() - 1].id
+        let marks: Vec<(i64, i64)> = []
+        for r in rows {
+            let x = found_at(r.path)
+            if x.mark.inode > 0 && x.size == r.size && x.mtime == r.mtime { marks.push((r.id, x.mark.inode)) }
+        }
+        if marks.is_empty() { continue }
+        sql.tx_write({ mut t =>
+            provide { sql.InTx(t.id()) } { for m in marks { let _ = sql"UPDATE items SET inode = ${m.1} WHERE id = ${m.0}".exec()? } }
+        })?
+    }
+}

@@ -78,7 +78,7 @@ pub struct StatusCount { status: str, files: i64 }
 pub struct Savings { before: i64, after: i64 }
 
 @derive(sql.Row)
-struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64, once: i64, back: str }
+struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64, once: i64, back: str, inode: i64 = 0 }
 
 pub fn migrations() -> Vec<sql.Migration> {
     [
@@ -251,6 +251,13 @@ ALTER TABLE torrents ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE torrents ADD COLUMN wiped INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE torrent_links ADD COLUMN changed INTEGER NOT NULL DEFAULT 0;
 "# },
+        sql.Migration { version: 28, name: "files known by their number", up: r#"
+ALTER TABLE files ADD COLUMN inode INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN inode INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX files_by_inode ON files(inode) WHERE inode <> 0;
+CREATE INDEX items_by_inode ON items(inode) WHERE inode <> 0;
+CREATE INDEX torrent_links_by_inode ON torrent_links(inode);
+"# },
     ]
 }
 
@@ -376,26 +383,14 @@ pub fn torrent_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-@derive(sql.Row) struct LeftRow { id: i64, path: str }
-
-/// A file left alone that merely got another name or folder keeps its place, instead of passing for new.
-pub fn renamed(l: Library, path: str, size: i64, mtime: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    if sql"SELECT 1 FROM files WHERE path = $path".scalar_opt<i64>()?.is_some() { return false }
-    for x in sql"SELECT id, path FROM files INDEXED BY files_by_looks WHERE mtime_seen = $mtime AND size_seen = $size AND status = 'left' AND library_id = ${l.id} LIMIT 50".query_as<LeftRow>()? {
-        if exists(x.path) { continue }
-        let _ = sql"UPDATE files SET path = $path, gone = 0 WHERE id = ${x.id}".exec()?
-        return true
-    }
-    false
-}
-
 /// Queues a file the first time it is seen, and again when it has changed since it was handled. With
 /// `leave`, a file seen for the first time is only noted.
-pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false, inode: i64 = 0) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
-    if sql"SELECT id, status, size_seen, mtime_seen, once, back FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
+    if sql"SELECT id, status, size_seen, mtime_seen, once, back, inode FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
         let same = s.size_seen == size && s.mtime_seen == mtime
         if s.status == "processing" { return false }
+        if inode > 0 && inode != s.inode { let _ = sql"UPDATE files SET inode = $inode WHERE id = ${s.id}".exec()? }
         if s.once != 0 {
             // Its library's turn comes after the flow someone asked for.
             if !same || s.back == "aside" { let _ = sql"UPDATE files SET back = ${if leave { "left" } else { "queued" }}, size_seen = $size, mtime_seen = $mtime, size_before = $size WHERE id = ${s.id}".exec()? }
@@ -410,7 +405,7 @@ pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false) 
         return s.status != "queued"
     }
     let status = if leave { "left" } else { "queued" }
-    let _ = sql"INSERT INTO files(library_id, path, status, priority, size_seen, mtime_seen, size_before, added) VALUES(${l.id}, $path, $status, ${l.priority}, $size, $mtime, $size, $now)".exec()?
+    let _ = sql"INSERT INTO files(library_id, path, status, priority, size_seen, mtime_seen, size_before, added, inode) VALUES(${l.id}, $path, $status, ${l.priority}, $size, $mtime, $size, $now, $inode)".exec()?
     !leave
 }
 
@@ -453,11 +448,11 @@ fn next_queued(ids: Vec<i64>) -> Option<i64> needs { sql.Db, std.sys.Clock } fai
 }
 
 /// Records the result, and the file as the flow left it, so the next scan does not queue it again.
-pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64, mtime: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64, mtime: i64, inode: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
     // Looked up first, because a DELETE with both conditions reads the whole table.
     if sql"SELECT id FROM files WHERE path = $path".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
-    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, finished = $now, crashes = 0 WHERE id = $id".exec()?
+    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, inode = CASE WHEN $inode = 0 THEN inode ELSE $inode END, finished = $now, crashes = 0 WHERE id = $id".exec()?
 }
 
 /// After a crash or power cut, whatever was being processed goes back in the queue. A file that was

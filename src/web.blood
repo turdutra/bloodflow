@@ -509,7 +509,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         69 => {
             let .Some(x) = torrent(req.param(0) ?? "")? else { return http.Response.text(404, move "That torrent is gone.") }
-            http.Response.json(200, with_outlook([x])?[0])
+            http.Response.json(200, with_outlook([with_names(x)?])?[0])
         },
         38 => {
             Jobs.ask_torrent("tidy", req.param(0) ?? "")

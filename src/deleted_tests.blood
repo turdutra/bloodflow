@@ -32,6 +32,12 @@ fn removed(t: std.r#test.TempDir, hash: str) -> bool needs { std.sys.Fs } fails 
 fn looks(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } { for l in libraries()? { let _ = look_through(l, f)? } }
 fn long_ago() needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE torrents SET missed = missed - 3700 WHERE missed > 0".exec()? }
 
+/// As on a network share whose files have no numbers that can be trusted: a file with another name is not known again.
+fn without_numbers() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE files SET inode = 0".exec()?
+    let _ = sql"UPDATE items SET inode = 0".exec()?
+}
+
 /// What a torrent says after BloodFlow has looked at everything, waited an hour, and looked again.
 fn hour_later(hash: str, f: Folders) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error, std.NotFound } {
     looks(f)?
@@ -202,7 +208,11 @@ test "a converted film that was moved or renamed is asked about at most" {
         defer child.abort()
         let (_, f, id, lib) = follow_place(t, grow(), seeds(1.0))?
         assert files("done")?.len() == 3 && made_links("a1")?.len() == 2
-        std.sys.Fs.rename("$lib/$ONE", "$lib/My film")?
+        std.sys.Fs.rename("$lib/$ONE", "$lib/Known")?
+        looks(f)?
+        assert fate_of("a1", torrent_settings()?, f)? == Fate.Here
+        without_numbers()?
+        std.sys.Fs.rename("$lib/Known", "$lib/My film")?
         looks(f)?
         assert fate_of("a1", torrent_settings()?, f)? == Fate.Unsure
         // Converted once more under its new name, so that not even its size is known.
@@ -233,11 +243,12 @@ test "what other programs do to a film is no deletion" {
         // Renamed or moved on the same disk: its data still has a second name.
         std.sys.Fs.rename("$lib/$ONE", "$lib/My film")?
         looks(f)?
-        assert fate_of("a1", s, f)? == Fate.Unsure
+        assert fate_of("a1", s, f)? == Fate.Here
         std.sys.Fs.rename("$lib/My film", t.join("elsewhere")?)?
         looks(f)?
         assert fate_of("a1", s, f)? is .Ask { .. }
         std.sys.Fs.rename(t.join("elsewhere")?, "$lib/$ONE")?
+        looks(f)?
         // It is there, but BloodFlow may not look.
         for dir in ["$lib/$ONE", lib.clone(), t.join("lib")?] { for m in ["000", "444", "111"] {
             let _ = capture("chmod", [m.clone(), dir.clone()], 60)?
@@ -523,6 +534,7 @@ test "a film that was replaced or copied by another program is asked about" {
         std.sys.Fs.remove("$lib/$ONE/$ONE.mkv")?
         write_file("$lib/$ONE/$ONE.mkv", "made smaller by another program")?
         let _ = hour_later("a1", f)?
+        without_numbers()?
         std.sys.Fs.rename("$lib/$ONE", "$lib/Film One")?
         assert hour_later("a1", f)?.contains("converted or replaced") && !removed(t, "a1")?
         // Copied to another disk without its time, and then deleted here.

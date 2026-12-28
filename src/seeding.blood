@@ -136,10 +136,9 @@ fn no_library_for(path: str) -> str needs { sql.Db } fails { sql.Error } {
 /// Compares a library file with the download it came from. The flow has decoded it already; this
 /// makes sure the right, whole file is still there at the last moment.
 fn check_copy(l: MadeLink) -> str needs { std.sys.Fs, std.sys.Process } {
-    let ours = FileId { dev: l.dev, inode: l.inode }
     let .Some(now) = file_id(l.target) else { return "${l.target} is missing" }
     // Not transcoded: the library name holds the same data, which outlives the torrent.
-    if now == ours { return "" }
+    if if file_id(l.source) is .Some(s) { s == now } else { now.inode == l.inode } { return "" }
     if !list_has(VIDEO, extension(l.target)) { return if (stat_pair(l.target)).0 > 0 { "" } else { "${l.target} is empty" } }
     try {
         let a = probe(l.source)?
@@ -351,19 +350,24 @@ fn plan_trash(links: Vec<MadeLink>, f: Folders) needs { sql.Db, std.sys.Fs, std.
         let path = std.path.join(f.trash, e.name)
         let .Some(id) = file_id(path) else { continue }
         for l in links {
-            if id.dev == l.dev && id.inode == l.inode { let _ = sql"INSERT INTO trash_due(path, dev, inode, due) VALUES($path, ${l.dev}, ${l.inode}, $due) ON CONFLICT(path) DO UPDATE SET dev = excluded.dev, inode = excluded.inode, due = excluded.due".exec()? }
+            // The download is gone by now, but its library file is on the same disk.
+            let near = mark_disk(l.target)
+            if near != 0 && id.dev == near && id.inode == l.inode { let _ = sql"INSERT INTO trash_due(path, dev, inode, due) VALUES($path, ${l.dev}, ${l.inode}, $due) ON CONFLICT(path) DO UPDATE SET dev = excluded.dev, inode = excluded.inode, due = excluded.due".exec()? }
         }
     }
 }
 
-@derive(sql.Row) struct Due { path: str, dev: i64, inode: i64 }
+/// The disk a name is on, or would be.
+fn mark_disk(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(if exists(path) { path.clone() } else { parent_dir(path) })?.dev.to_i64() } catch { _ => 0 } }
+
+@derive(sql.Row) struct Due { path: str, inode: i64 }
 
 /// Deletes trash copies whose time has come, if they are still the same files.
 pub fn empty_due(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
     let gone: u64 = 0
-    for d in sql"SELECT path, dev, inode FROM trash_due WHERE due <= $now".query_as<Due>()? {
-        let same = file_id(d.path) is .Some(x) && x.dev == d.dev && x.inode == d.inode
+    for d in sql"SELECT path, inode FROM trash_due WHERE due <= $now".query_as<Due>()? {
+        let same = file_id(d.path) is .Some(x) && x.inode == d.inode
         if same && parent_dir(d.path) == no_slash(f.trash) {
             let removed = try {
                 std.sys.Fs.remove(d.path)?

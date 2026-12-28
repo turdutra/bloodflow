@@ -147,7 +147,7 @@ test "a rename that fails half way is taken back, and undo respects later change
     }
 }
 
-test "a folder qBittorrent saves to is never tidied, and linked files are left alone" {
+test "a folder qBittorrent saves to is never tidied, and one in a library with links is" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
@@ -158,7 +158,7 @@ test "a folder qBittorrent saves to is never tidied, and linked files are left a
         let target = t.join("lib/movies/Film 2020 [tmdbid-7]/f.mkv")?
         let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('t', '/x', $target, 1, 1, 1)".exec()?
         assert check_library("movie", f)? == 1
-        assert lib_row("Film 2020 [tmdbid-7]")?.status == "skipped"
+        assert lib_row("Film 2020 [tmdbid-7]")?.status == "ready"
         store(TorrentRow { hash: "q", name: "q", labels: "", kind: "movie", status: "ready", message: "", title: "", year: 0, tmdb: "", plan: "", checked: 1, folder: t.join("lib/movies")? })?
         let why = try {
             let _ = check_library("movie", f)?

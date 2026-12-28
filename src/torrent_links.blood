@@ -23,13 +23,6 @@ pub fn linked_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-/// Those of them that BloodFlow made, which only undoing may rename.
-fn own_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
-    let out = Set.new<str>()
-    for t in sql"SELECT target FROM torrent_links WHERE own = 1 AND hash NOT IN (SELECT hash FROM torrents WHERE stage = 'transcode')".query_as<TargetRow>()? { let _ = out.insert(t.target.clone()) }
-    out
-}
-
 /// Those that were in the library before BloodFlow, which found out that a torrent shares their data.
 fn adopted_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
     let out = Set.new<str>()
@@ -41,7 +34,8 @@ fn adopted_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
 
 @derive(Copy, Eq) struct FileId { dev: i64, inode: i64 }
 
-/// Which data a name points at. A symbolic link is not followed, and does not count as a file.
+/// Which data a name points at, to compare with another name now. For later only `inode` counts (see same_file.blood). A
+/// symbolic link is not followed, and does not count as a file.
 fn file_id(path: str) -> Option<FileId> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
     if !(st.kind is .File) || st.inode == 0 { return .None }
@@ -105,13 +99,12 @@ pub fn link_plan(hash: str, plan: Plan, folder: str, root: str) -> u64 needs { s
 
 /// Takes one library name away again. Says why when it must stay.
 fn unlink(m: MadeLink) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let ours = FileId { dev: m.dev, inode: m.inode }
     let why = match file_id(m.target) {
         .None => if exists(m.target) { "${m.target} is no longer a plain file, so it stays" } else { "" },
         .Some(there) => {
-            if there != ours { "${m.target} has been replaced since, so it stays" }
-            // The last name of the data is never removed.
-            else if !(file_id(m.source) is .Some(s) && s == ours) { "${m.target} may be the only copy left, so it stays" }
+            if there.inode != m.inode { "${m.target} has been replaced since, so it stays" }
+            // The last name of the data is never removed, nor the download itself, whatever the record says.
+            else if !(file_id(m.source) is .Some(s) && s == there) || mark_of(m.target).names < 2 || place_in(m.source) == place_in(m.target) { "${m.target} may be the only copy left, so it stays" }
             else {
                 try {
                     std.sys.Fs.remove(m.target)?
