@@ -18,3 +18,9 @@ const msg=()=>p.locator('#msg').textContent();const shot=n=>p.screenshot({path:n
 const step=async(name,f)=>{const t=Date.now();try{const r=await f();const s=(Date.now()-t)/1000;console.log('ok  ',name,r===undefined?'':r,s>12?`(${Math.round(s)} s)`:'')}catch(e){console.log('FAIL',name,'-',e.message.split('\n')[0]);await shot('fail-'+name.replace(/\W+/g,'-'))}};
 const row=t=>p.locator('.row',{hasText:t}).first();
 return{b,p,nav,library,addLibrary,token,msg,shot,step,row,asked,answer}}
+
+// Open a section of library settings without changing any of its values.
+export async function section(p,title){
+ const heading=p.locator('.form.lib details>summary').filter({hasText:new RegExp('^'+title)});
+ if(!await heading.evaluate(e=>e.parentElement.open))await heading.click()
+}

@@ -184,7 +184,57 @@ details.more>summary{padding:7px 0;color:var(--dim)}
 .single{display:grid;grid-template-columns:220px minmax(0,1fr);gap:26px;margin-bottom:10px;max-width:1000px}.single.big{grid-template-columns:minmax(0,1fr)}.single.big .pic{aspect-ratio:auto;width:max-content;max-width:100%;min-height:160px;background:none}.single.big .art{width:auto;max-width:100%;height:auto;max-height:72vh}.single.big .blank{width:320px;height:220px}.about{min-width:0}.about h1{margin:0 0 10px;font-size:23px;font-weight:650;letter-spacing:-.01em;overflow-wrap:anywhere}.single .pic{align-self:start}
 .steps{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}.steps span{padding:3px 11px;border-radius:14px;border:1px solid var(--line);color:var(--dim);font-size:12.5px}.steps .ok{border-color:var(--casing);color:var(--ink)}.steps .now{background:var(--key);border-color:var(--key);color:#fff}.steps .bad{background:var(--bad);border-color:var(--bad);color:#251500}
 .part{border-top:1px solid var(--line);max-width:1000px}.part>summary{display:flex;gap:12px;padding:10px 3px}.part>summary::before{content:'›';color:var(--dim);transition:transform .15s}.part[open]>summary::before{transform:rotate(90deg)}.part .x{flex:1;min-width:0;overflow-wrap:anywhere}.part>:not(summary){margin-left:18px}
-h3{margin:0;font-size:14px;font-weight:600}.form.lib{max-width:760px}.card h3{margin-bottom:8px}.card .top h3{margin:0}
+h3{margin:0;font-size:14px;font-weight:600}.form.lib{max-width:740px}.card h3{margin-bottom:8px}.card .top h3{margin:0}
+/* Library setup. Keep each file selection next to its flow. */
+.lib .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+.lib label{min-width:0}.lib input[type=checkbox]{accent-color:var(--key);margin-left:0}
+.lib .routing{margin-top:22px}
+.lib .route{padding:15px 17px;margin:0 0 10px}
+.lib .route .top{min-height:28px}.lib .route .top h3{font-size:15px}
+.lib .quiet{background:none;border-color:transparent;color:var(--dim);padding:3px 5px;font-size:13px}
+.lib .quiet:hover,.lib .quiet[aria-expanded=true]{color:var(--ink);background:var(--raise)}
+.lib .quiet[aria-expanded]::after{content:'⌄';margin-left:6px}.lib .quiet[aria-expanded=true]::after{content:'⌃'}
+.lib .quiet.failed{color:var(--bad)}
+.lib .route input,.lib .route select,.lib .route .tokens{background:var(--bg)}
+.lib .lead{gap:10px;margin-bottom:0}.lib .lead+table{margin-top:14px}
+.lib .lead label{color:var(--ink);font-weight:550}.lib .lead select{font-weight:400}
+.lib .route .bar{margin-bottom:0}
+.lib .kinds{margin:8px 0 15px;overflow:visible}
+.lib .chip{display:inline-flex;gap:6px;align-items:center;padding:6px 11px;line-height:1.3}
+.lib .chip[aria-pressed=true]::before{content:'';width:9px;height:5px;transform:translateY(-1px) rotate(-45deg);border:solid var(--hot);border-width:0 0 2px 2px}
+.lib .chip[aria-pressed=mixed]{border-color:var(--hot)}
+.lib .route .hint{margin:-4px 0 12px}
+.lib .under{display:flex;align-items:start;gap:8px;justify-content:space-between;flex-wrap:wrap;margin:0 0 16px}
+.lib .under>div{flex:1 1 210px}.lib .under label{margin:6px 0;color:var(--ink)}
+.lib .under p{margin:0;max-width:55ch}
+.lib .options{border-block:1px solid var(--line)}
+.lib .option{border-bottom:1px solid var(--line)}.lib .options>.option:last-child{border:0}
+.lib .option>summary{display:flex;align-items:center;gap:11px;min-height:51px;padding:10px 3px;font-weight:550;list-style:none}
+.lib .option>summary::-webkit-details-marker{display:none}
+.lib .option>summary .icon{color:var(--dim);width:18px;height:18px}
+.lib .option>summary .value{margin-left:auto;color:var(--dim);font-size:13px;font-weight:400;text-align:right;max-width:55%;overflow-wrap:anywhere}
+.lib .option>summary::after{content:'';width:7px;height:7px;flex:none;border:solid var(--dim);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 5px 3px 4px}
+.lib .option[open]>summary::after{transform:rotate(225deg);margin-bottom:-4px}
+.lib .option[open]>summary .icon,.lib .option>summary:hover .icon{color:var(--hot)}
+.lib .option .more>summary .value{margin-left:10px;color:var(--dim);font-size:13px}
+.lib .option .more>summary .value::before{content:'·  '}
+.lib .source:only-child .quiet.failed{margin-bottom:8px}
+.lib>label{margin:15px 0 0}
+.lib .option>div{padding:6px 3px 4px;overflow-wrap:anywhere}
+.lib .option .more{margin-bottom:5px}.lib .option .more>summary{color:var(--ink);padding:10px 0}
+.lib .option p:empty{display:none}.lib .source+.source{border-top:1px solid var(--line);padding-top:15px}
+.lib .acts{margin-top:6px}.lib .acts .main{padding-inline:22px}
+@media(max-width:760px){
+.lib .route{padding:11px 12px}.lib .chip{font-size:14px;padding:6px 9px}
+.lib .pair{grid-template-columns:minmax(0,1fr)}.lib .route .top{gap:4px}.lib .lead button{font-size:14px}
+.lib .route .bar button{white-space:normal}
+.lib .under>div{flex-basis:175px}.lib .under>button{font-size:14px}
+.lib .under label,.lib .option .more>summary{min-height:42px;display:flex;align-items:center;margin:0}
+.lib .under label input{flex:none;margin-top:0}.lib .option .more>summary{display:list-item}
+.lib .option>summary{gap:8px}.lib .option>summary .value{max-width:42%}
+body:has(.form.lib) #msg{bottom:auto;top:calc(10px + env(safe-area-inset-top));pointer-events:none}
+.lib .acts .main{flex:1}.lib .acts button{font-size:14px;padding-inline:10px}
+}
 .tokens{display:flex;flex-wrap:wrap;gap:6px;padding:6px;border:1px solid var(--line);border-radius:9px;background:var(--panel)}.tokens input{flex:1;width:auto;min-width:110px;margin:0;padding:3px 6px;border:0;background:none;outline-offset:3px;min-height:0}.token{display:inline-flex;align-items:center;gap:3px;padding:2px 3px 2px 10px;border-radius:14px;background:var(--on);font-size:13px}.token button{min-height:0;padding:0 7px;border:0;background:none;font-size:16px;line-height:1.3;color:var(--dim)}.token button:hover{color:var(--ink);background:none}
 .values{width:100%;border-collapse:collapse;margin:2px 0 10px}.values th{padding:0 8px 4px 0;text-align:left;font-weight:500;color:var(--dim);font-size:12.5px}.values td{padding:3px 8px 3px 0;vertical-align:top}.values td:last-child{width:1%;padding-right:0;white-space:nowrap}.values td:last-child button{padding:7px 11px;margin-left:4px}.values td label{margin:0}.values tbody tr>td:first-child:not(:has(input)){padding-top:11px}.limits input[type=number]{width:84px}.limits select{width:auto}
 .hits{display:flex;flex-direction:column;gap:6px;margin:10px 0}.hits button{display:flex;align-items:center;gap:12px;padding:7px;text-align:left;white-space:normal}.hits img,.hits .none{flex:none;width:44px;height:60px;object-fit:cover;border-radius:5px;background:var(--on)}.hits b,.hits span span{display:block}
@@ -307,7 +357,7 @@ fill(list,shown.map((x,i)=>h('li',{role:'option',id:`${id}-${i}`,'aria-selected'
 list.hidden=!list.childElementCount;at=-1;list.scrollTop=0;field1.setAttribute('aria-expanded',String(!list.hidden));field1.removeAttribute('aria-activedescendant')};
 const field1=h('input',{type:'text',value:value??'',placeholder,autocomplete:'off',autocapitalize:'none',spellcheck:false,role:'combobox','aria-autocomplete':'list','aria-expanded':'false','aria-controls':id,onfocus:()=>look(),onclick:()=>{if(list.hidden)look()},oninput:()=>{set(field1.value);clearTimeout(soon);soon=setTimeout(look,120)},
 onblur:()=>{close();const v=field1.value.trim();if(v.length>1&&v.endsWith('/'))write(v.replace(/\/+$/,'')||'/')},
-onkeydown:e=>{const open=!list.hidden;if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(!open)return look();const n=shown.length;if(n)mark(e.key==='ArrowDown'?(at+1)%n:(at<=0?n:at)-1)}else if(e.key==='Escape'&&open){e.preventDefault();e.stopPropagation();close()}
+onkeydown:e=>{const open=!list.hidden;if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(!open)return look();const n=shown.length;if(n)mark(e.key==='ArrowDown'?(at+1)%n:(at<=0?n:at)-1)}else if(e.key==='Escape'){if(open){e.preventDefault();e.stopPropagation()}close()}
 else if((e.key==='Enter'||e.key==='Tab')&&open){const typed=!field1.value.endsWith('/')&&field1.value!=='',fits=shown.filter(x=>!x.up),x=at>=0?shown[at]:typed&&(e.key==='Enter'||fits.length===1)?fits[0]:null;if(x&&!(e.key==='Tab'&&x.path===field1.value)){e.preventDefault();take(x)}else if(e.key==='Enter'){e.preventDefault();close();then&&then()}}else if(e.key==='Enter'&&then){e.preventDefault();then()}}});
 return fill(box,field(text,field1),list)}
 // Offers names under a field while someone types: `options` gives {name, note, off}, and one that is off says why in its
@@ -332,7 +382,7 @@ const pickFile=(text,accept,fn,more={})=>h('label',{className:'btn file',title:m
 const download=(name,data)=>{const a=h('a',{href:URL.createObjectURL(new Blob([data],{type:'application/json'})),download:name});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
 
 // ---- where we are ----
-const ICONS={disk:'M5 5h14l2.500 9v5h-19v-5zM2.500 14h19M17 16.700h1.500',chip:'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',drop:'M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z',play:'M7 4.500l12 7.500-12 7.500z',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 7v5l3.500 2',tick:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM8 12.300l2.800 2.700 5.200-5.700',cross:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM9 9l6 6M15 9l-6 6',home:'M3 11 12 4l9 7M6 9.5V20h12V9.5',files:'M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6',automation:'M8.5 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM20.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM8.5 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM8.5 6H11a4 4 0 0 1 4 4M8.5 18H11a4 4 0 0 0 4-4',library:'M4 5h16v14H4zM8 5v14M16 5v14M4 12h4M16 12h4',series:'M4 7h16v12H4zM8 3l4 4 4-4',videos:'M4 6h11v12H4zM15 10l5-3v10l-5-3',photos:'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01',music:'M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z',audiobooks:'M5 15v-3a7 7 0 0 1 14 0v3M5 14h3v6H5zM16 14h3v6h-3z',books:'M12 6c-2-1.5-5-2-8-1.5v13c3-.5 6 0 8 1.5 2-1.5 5-2 8-1.5v-13c-3-.5-6 0-8 1.5zM12 6v13',settings:'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h9M17 17h3M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM17 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z'};
+const ICONS={download:'M12 3v12M7 10l5 5 5-5M4 15v5h16v-5',captions:'M3 5h18v14H3zM6 12h3M12 12h6M6 15h7M16 15h2',disk:'M5 5h14l2.500 9v5h-19v-5zM2.500 14h19M17 16.700h1.500',chip:'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4',drop:'M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z',play:'M7 4.500l12 7.500-12 7.500z',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 7v5l3.500 2',tick:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM8 12.300l2.800 2.700 5.200-5.700',cross:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM9 9l6 6M15 9l-6 6',home:'M3 11 12 4l9 7M6 9.5V20h12V9.5',files:'M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6',automation:'M8.5 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM20.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM8.5 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM8.5 6H11a4 4 0 0 1 4 4M8.5 18H11a4 4 0 0 0 4-4',library:'M4 5h16v14H4zM8 5v14M16 5v14M4 12h4M16 12h4',series:'M4 7h16v12H4zM8 3l4 4 4-4',videos:'M4 6h11v12H4zM15 10l5-3v10l-5-3',photos:'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01',music:'M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z',audiobooks:'M5 15v-3a7 7 0 0 1 14 0v3M5 14h3v6H5zM16 14h3v6h-3z',books:'M12 6c-2-1.5-5-2-8-1.5v13c3-.5 6 0 8 1.5 2-1.5 5-2 8-1.5v-13c-3-.5-6 0-8 1.5zM12 6v13',settings:'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h9M17 17h3M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM17 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z'};
 const PLACES=[['home','Home',1],['library','Libraries',1],['automation','Flows',3],['settings','Settings',1]];
 let me=null,elements=[],state={},home={fresh:0,libraries:[],untaken:0,asks:[]},leave=null,live=null,last='',lastState=null,turn=0,installer=null;
 const here=()=>decodeURI(location.hash).replace(/^#?\/?/,'');
@@ -661,7 +711,7 @@ const givenParts=t=>{const out=[{labels:'',values:new Map}];for(const x of(t||''
 const readGiven=t=>givenParts(t)[0].values,givenText=parts=>parts.flatMap((p,i)=>[...(i?[`[${p.labels}]`]:[]),...[...p.values].map(([a,b])=>`${a} = ${b}`)]).join('\n'),valuesText=m=>[...m].map(([a,b])=>`${a} ${b}`).join(', ');
 // ---- A library's settings ----
 // Everything about a library is here: what comes in, from which torrents, and which flow each kind of file goes through.
-const TYPES={Videos:'mkv,mp4,m4v,mov,avi,ts,webm',Photos:'jpg,jpeg,png,webp','Music and audiobooks':'mp3,m4a,m4b,flac,ogg,opus,wav',Books:'epub,pdf,azw3,mobi,fb2,djvu',Comics:'cbz,cbr,cb7'};
+const TYPES={Videos:'mkv,mp4,m4v,mov,avi,ts,webm',Photos:'jpg,jpeg,png,webp',Books:'epub,pdf,azw3,mobi,fb2,djvu',Comics:'cbz,cbr,cb7','Music and audiobooks':'mp3,m4a,m4b,flac,ogg,opus,wav'};
 const FITS={films:['Videos','video'],series:['Videos','video'],videos:['Videos','video'],photos:['Photos','image'],music:['Music and audiobooks','audio'],audiobooks:['Music and audiobooks',''],books:['Books,Comics','']};
 const exts=t=>t.split(',').map(x=>x.trim().toLowerCase().replace(/^\*?\./,'')).filter(Boolean),typesIn=list=>Object.entries(TYPES).map(([name,t])=>{const all=exts(t);return{name,all,n:all.filter(x=>list.includes(x)).length}});
 // The names a library's torrents get. For everything but films and series they keep their own.
@@ -676,63 +726,160 @@ async function librarySettings(box,lib,libs){const[fl,known]=await Promise.all([
 const limits=()=>{const l=libs.find(l=>shelvesOf(l).some(x=>(x.rules||[]).length));return l?shelvesOf(l).find(x=>(x.rules||[]).length).rules:[]};
 let d=libDraft&&libDraft.key===key?libDraft:null;if(!d){const v=lib?{...lib}:{id:0,name:'',path:'',flow_id:0,enabled:true,extensions:'',exclude:'',settle_s:60,scan_s:300,priority:0,schedule:'',folders:false,given:'',only_new:true,kind:'films',more:'[]',torrents:'[]',want:'',waiting:false,online:true};
 d={key,v,parts:lib?partsOf(lib).map(p=>({ext:exts(p.extensions),flow:p.flow,given:givenParts(p.given)})):[],shelves:shelvesOf(v)}}
-const{v}=d,parts=d.parts,first=()=>{const[t,input]=FITS[v.kind]||['',''];parts.splice(0,parts.length,{ext:t?exts(t.split(',').map(k=>TYPES[k]).join()):[],flow:input?ready(input):0,given:givenParts('')})};if(!lib&&!parts.length)first();
-const comes=h('div'),flows=h('div'),said=h('div');let tells=[],asked=0;
+const {v,parts}=d;
+const defaults=()=>{const [t,input]=FITS[v.kind]||['',''];return {ext:t?exts(t.split(',').map(k=>TYPES[k]).join()):[],flow:input?ready(input):0,given:givenParts('')}};
+if(!parts.length)parts.push(defaults());
+const comes=h('div'),flows=h('div',{className:'routing'}),there=h('div'),finished=h('div'),about=h('div');
+const option=(id,title,value,body)=>h('details',{className:'option'},h('summary',{},icon(id),h('span',{},title),value),body);
+const summary=()=>h('span',{className:'value'}),sources=summary(),scan=summary();
+const hint=t=>t?h('p',{className:'dim small'},t):null;
+const torrentOptions=option('download','qBittorrent',sources,h('div',{},hint('Link finished downloads into this folder by category or tag. The originals stay in place while seeding.'),comes));
+let tells=[],asked=0;
 // Where qBittorrent puts them, and whether that goes together with the folder of this library.
-const placeOf=async(labels,at)=>{if(!labels.length)return fill(at);const mine=at.asked=++asked;await wait(250);if(at.asked!==mine)return;let r;try{r=await api(`torrents/place?path=${encodeURIComponent(v.path)}&category=${encodeURIComponent(labels[0])}`)}catch{return}if(at.asked!==mine)return;at.className=(r.wrong?'failed':'dim')+' small';at.textContent=[r.folder?`qBittorrent's folder for ${labels[0]} is ${r.folder}.`:'',r.note].filter(Boolean).join(' ')};
+const placeOf=async(labels,at)=>{const mine=at.asked=++asked;if(!labels.length)return fill(at);await wait(250);if(at.asked!==mine)return;let r;try{r=await api(`torrents/place?path=${encodeURIComponent(v.path)}&category=${encodeURIComponent(labels[0])}`)}catch{return}if(at.asked!==mine)return;at.className=(r.wrong?'failed':'dim')+' small';at.textContent=[r.folder?`qBittorrent's folder for ${labels[0]} is ${r.folder}.`:'',r.note].filter(Boolean).join(' ')};
 // A category counts with the ones below it, such as movies/4k. Each goes to one library only.
 const under=(k,name)=>(k+'/').toLowerCase().startsWith(name.toLowerCase()+'/'),same=(a,b)=>a.toLowerCase()===b.toLowerCase(),owners=libs.filter(l=>l.id!==v.id).flatMap(l=>shelvesOf(l).flatMap(x=>x.labels.split(',').map(y=>y.trim()).filter(Boolean).map(name=>({name,to:l.name})))),owner=name=>owners.find(o=>same(o.name,name)),tagOwners=libs.filter(l=>l.id!==v.id).flatMap(l=>shelvesOf(l).flatMap(x=>(x.tags||'').split(',').map(y=>y.trim()).filter(Boolean).map(name=>({name,to:l.name})))),tagOwner=name=>tagOwners.find(o=>same(o.name,name));
-const drawComes=()=>{tells=[];const s=d.shelves.filter(x=>asked1(x)||x.open);fill(comes,s.map(x=>{const labels=x.labels.split(',').map(y=>y.trim()).filter(Boolean),fits=h('p',{className:'dim small'}),stuck=h('p',{className:'small failed',hidden:true}),where=h('p',{className:'dim small'}),offers=()=>known.categories.filter(k=>!labels.some(l=>same(l,k.name))).map(k=>{const o=owner(k.name);return{name:k.name,off:!!o,note:o?'goes to '+o.to:many(k.torrents,'torrent')}}),
-tell=()=>{placeOf(labels,where);stuck.hidden=!known.trouble;if(known.trouble)fill(stuck,`These may not be all categories. qBittorrent could not be asked for the newest: ${known.trouble}. `,link('settings/torrents','qBittorrent settings'));const lost=known.categories.length?labels.filter(l=>!known.categories.some(k=>under(k.name,l))):[],n=known.categories.filter(k=>labels.some(l=>under(k.name,l))&&!owner(k.name)).reduce((n,k)=>n+k.torrents,0);fits.classList.toggle('failed',!!lost.length);
-fits.textContent=lost.length?lost.map(l=>known.tags.some(t=>same(t.name,l))?`${l} is a tag. Write it in the field for tags.`:`qBittorrent has no category ${l} yet.`).join(' '):labels.length&&known.categories.length?`${many(n,'finished torrent has','finished torrents have')} it now.`:labels.length?'Once qBittorrent is connected, this says how many torrents have it.':'';},
-put=l=>{const had=asked1(x),bad=l.filter(owner);for(const y of bad){l.splice(l.indexOf(y),1);say(`The category ${y} already goes to ${owner(y).to}, and it can only go to one library.`)}x.labels=l.join(', ');x.open=true;tell();drawThere();if(had!==asked1(x))drawFlows()},
+const drawComes=()=>{
+tells=[];
+if(!d.shelves.length&&torrentOptions.open)d.shelves.push(newShelf(v,limits()));
+fill(comes,d.shelves.map(x=>{const labels=x.labels.split(',').map(y=>y.trim()).filter(Boolean),fits=h('p',{className:'dim small'}),stuck=h('p',{className:'small failed',hidden:true}),where=h('p',{className:'dim small'}),offers=()=>known.categories.filter(k=>!labels.some(l=>same(l,k.name))).map(k=>{const o=owner(k.name);return{name:k.name,off:!!o,note:o?'goes to '+o.to:many(k.torrents,'torrent')}}),
+tell=()=>{placeOf(labels,where);stuck.hidden=!known.trouble;if(known.trouble)fill(stuck,known.trouble+' ',link('settings/torrents','qBittorrent settings'));const lost=known.categories.length?labels.filter(l=>!known.categories.some(k=>under(k.name,l))):[],n=known.categories.filter(k=>labels.some(l=>under(k.name,l))&&!owner(k.name)).reduce((n,k)=>n+k.torrents,0);fits.classList.toggle('failed',!!lost.length);
+fits.textContent=lost.length?lost.map(l=>known.tags.some(t=>same(t.name,l))?`${l} is a tag. Write it in the tag field.`:`qBittorrent has no category ${l} yet.`).join(' '):labels.length&&known.categories.length?`${many(n,'finished torrent has','finished torrents have')} it now.`:'';},
+put=l=>{const had=asked1(x),bad=l.filter(owner);for(const y of bad){l.splice(l.indexOf(y),1);say(`The category ${y} already goes to ${owner(y).to}, and it can only go to one library.`)}x.labels=l.join(', ');tell();showStop();drawThere();if(had!==asked1(x))drawFlows()},
 box=tokens(labels,put,{name:'Category',placeholder:'movies',known:offers});
 // Tags come before the category, for torrents that share one and belong in different libraries.
 const tags=(x.tags||'').split(',').map(y=>y.trim()).filter(Boolean),tagged=h('p',{className:'dim small'}),
-tellTags=()=>{const seen=t=>known.tags.find(k=>same(k.name,t)),lost=known.tags.length?tags.filter(t=>!seen(t)):[];tagged.classList.toggle('failed',!!lost.length);tagged.textContent=!tags.length?'A torrent with such a tag comes here whatever its category. Set the tag before it finishes: once linked, it stays where it is.':lost.length?lost.map(t=>known.categories.some(k=>same(k.name,t))?`${t} is a category. Write it in the field above.`:`qBittorrent has no tag ${t} yet.`).join(' '):known.tags.length?tags.map(t=>`${t}: ${many(seen(t).torrents,'finished torrent')}`).join(', ')+'. A torrent with such a tag comes here whatever its category.':''},
-putTags=l=>{const had=asked1(x),bad=l.filter(t=>tagOwner(t)||/^bf-/i.test(t));for(const y of bad){l.splice(l.indexOf(y),1);say(tagOwner(y)?`The tag ${y} already goes to ${tagOwner(y).to}, and it can only go to one library.`:`Tags that begin with bf- are BloodFlow's own, so ${y} cannot choose a library.`)}x.tags=l.join(', ');x.open=true;tellTags();drawThere();if(had!==asked1(x))drawFlows()},
+tellTags=()=>{const seen=t=>known.tags.find(k=>same(k.name,t)),lost=known.tags.length?tags.filter(t=>!seen(t)):[];tagged.classList.toggle('failed',!!lost.length);tagged.textContent=!tags.length?'A tagged torrent comes here whatever its category. Set the tag before the download finishes.':lost.length?lost.map(t=>known.categories.some(k=>same(k.name,t))?`${t} is a category. Write it in the Category field.`:`qBittorrent has no tag ${t} yet.`).join(' '):known.tags.length?tags.map(t=>`${t}: ${many(seen(t).torrents,'finished torrent')}`).join(', ')+'. A torrent with such a tag comes here whatever its category.':''},
+putTags=l=>{const had=asked1(x),bad=l.filter(t=>tagOwner(t)||/^bf-/i.test(t));for(const y of bad){l.splice(l.indexOf(y),1);say(tagOwner(y)?`The tag ${y} already goes to ${tagOwner(y).to}, and it can only go to one library.`:`Tags that begin with bf- are BloodFlow's own, so ${y} cannot choose a library.`)}x.tags=l.join(', ');tellTags();showStop();drawThere();if(had!==asked1(x))drawFlows()},
 tagBox=tokens(tags,putTags,{name:'Tag that comes here',placeholder:'manga',known:()=>known.tags.filter(k=>!tags.some(t=>same(t,k.name))).map(k=>{const o=tagOwner(k.name);return{name:k.name,off:!!o,note:o?'goes to '+o.to:many(k.torrents,'torrent')}})});
-tell();tellTags();tells.push(tell,tellTags);
-return h('div',{className:'card'},h('div',{className:'paths'},field('Torrents in this qBittorrent category',box),box.list),stuck,fits,where,h('div',{className:'paths'},field('Or with one of these tags',tagBox),tagBox.list),tagged,
-h('h3',{},'Seeding'),limitsTable(x,known.trackers),field('After seeding and converting',h('select',{onchange:e=>{x.after=e.target.value;drawComes()}},Object.entries({keep:'Keep the torrent and its download',remove:'Remove both, unless extras would be lost',all:'Remove both, and any extras with them'}).map(([k,t])=>h('option',{value:k,selected:k===(x.after||'keep')},t)))),h('p',{className:'dim small',style:'margin-top:-6px'},'They are removed only when the file in the library is done and checked, and then seed on for as long as the original stays in the trash. Both go together. If the flow fails, everything stays. Samples, pictures and text files do not count as extras.'),(x.after||'keep')==='keep'?null:[tick(x,'keep_same','Keep seeding for ever if nothing had to be converted'),h('p',{className:'dim small'},'The file in the library and the download are then the same data, so seeding on takes no extra room. The limits above only decide when its flow may look at it.')],tick(x,'follow','Remove the torrent when I delete its files from the library'),h('p',{className:'dim small'},'In Jellyfin or anywhere else, and never before it has seeded as long as the limits above ask; without a limit it stays. It waits at least an hour, and its download goes to the trash first. BloodFlow asks you when three or more titles go within a day, when a file was converted, when the torrent has more than the library had, or when anything else could explain it. If you move a file to a disk BloodFlow does not know, that looks like deleting it. A season goes when none of its episodes are left. The tag bf-keep prevents it.'),h('details',{className:'more'},h('summary',{},'How the files are named'),namesForm(x)),
-h('div',{className:'bar',style:'margin:0'},button('Take no torrents here',()=>{d.shelves.splice(d.shelves.indexOf(x),1);drawComes();drawFlows();drawThere()},'failed')))}),
-s.length?null:h('div',{className:'bar'},button('Take torrents from qBittorrent',()=>{d.shelves=d.shelves.filter(asked1);d.shelves.push({...newShelf(v,limits()),open:true});drawComes();comes.querySelector('input').focus()}),known.categories.length||known.trackers.length?null:link('settings/torrents','Connect qBittorrent first')))};
-const drawFlows=()=>{fill(flows,parts.map((p,i)=>partCard(p,i)),h('div',{className:'bar'},h('span',{className:'dim'},'Another flow, for:'),typesIn(parts.flatMap(p=>p.ext)).filter(t=>!t.n).map(t=>button('+ '+t.name,()=>{parts.push({ext:[...t.all],flow:0,given:givenParts('')});drawFlows()})),button('+ Other files',()=>{parts.push({ext:[],flow:0,given:givenParts(''),open:true});drawFlows();const all=flows.querySelectorAll('.tokens input');all[all.length-1].focus()})))};
+const stop=button('Stop taking torrents',()=>{
+d.shelves.splice(d.shelves.indexOf(x),1);
+if(!d.shelves.length)torrentOptions.open=false;
+drawComes();drawFlows();drawThere()},'quiet failed');
+const showStop=()=>stop.hidden=!asked1(x);
+tell();tellTags();showStop();tells.push(tell,tellTags);
+const cleanup=summary(),seeding=summary(),extra=h('div');
+const updateCleanup=()=>{
+const keep=(x.after||'keep')==='keep';
+cleanup.textContent=(keep?'Keep downloads':'Remove downloads')+(x.follow?' · Follow deletions':'');
+fill(extra,keep?null:[hint('Removal waits for a verified library file and for the original to leave the trash. Failed conversions keep everything. Samples, pictures and text files do not count as extras.'),
+tick(x,'keep_same','Keep seeding for ever if nothing had to be converted'),hint('The library file and download then share the same data. Seeding takes no extra space.')])};
+const updateSeeding=()=>{
+const all=x.rules.find(r=>r.by==='any'),n=x.rules.length-1;
+seeding.textContent=(all.mode==='keep'?'Keep seeding':all.mode==='now'?'Do not wait':'Use limits')+(n?' · '+many(n,'exception'):'')};
+const limitsBox=limitsTable(x,known.trackers,updateSeeding);
+updateCleanup();
+return h('div',{className:'source'},
+h('div',{className:'pair'},h('div',{className:'paths'},field('Category',box),box.list),h('div',{className:'paths'},field('Or tag',tagBox),tagBox.list)),stuck,fits,where,tagged,x===d.shelves.at(-1)?finished:null,
+h('details',{className:'more'},h('summary',{},'Seeding',seeding),limitsBox),
+h('details',{className:'more'},h('summary',{},'Cleanup',cleanup),
+field('After seeding and converting',h('select',{onchange:e=>{x.after=e.target.value;updateCleanup()}},Object.entries({keep:'Keep the torrent and its download',remove:'Remove both, unless extras would be lost',all:'Remove both, and any extras with them'}).map(([k,t])=>h('option',{value:k,selected:k===(x.after||'keep')},t)))),extra,
+tick(x,'follow','Remove the torrent when I delete its files from the library',updateCleanup),
+hint('Moving files to an unknown disk also counts as deletion. BloodFlow waits at least an hour and respects seeding limits. Without a limit the torrent stays.'),
+h('details',{className:'more'},h('summary',{},'When BloodFlow asks first'),hint('BloodFlow asks if three or more titles disappear in a day, if a file was converted, if the torrent had extra files or if the deletion is uncertain. A season stays until the last episode goes. Downloads go to the trash first. The tag bf-keep prevents removal.'))),
+h('details',{className:'more'},h('summary',{},'How the files are named'),namesForm(x)),
+stop)}))};
+torrentOptions.ontoggle=()=>{if(torrentOptions.open&&!d.shelves.length)drawComes()};
+const addGroup=button('+ Add file group',()=>{
+d.custom=true;
+const empty=parts.find(p=>!p.ext.length);
+if(empty){empty.open=true;say('Choose file types for each flow first.')}
+else parts.push({ext:[],flow:0,given:givenParts('')});
+drawFlows();
+const i=empty?parts.indexOf(empty):parts.length-1;
+flows.children[i].querySelector(empty?'.tokens input':'.chip').focus()});
+const drawFlows=()=>{addGroup.hidden=v.folders;fill(flows,(v.folders?parts.slice(0,1):parts).map(partCard))};
 // A kind of file goes into a card, or out of it, as a whole. From another card it moves here, and one with nothing left goes.
-const putType=(p,name)=>{const t=typesIn(p.ext).find(t=>t.name===name);if(t.n===t.all.length){p.ext=p.ext.filter(x=>!t.all.includes(x));if(!p.ext.length&&parts.length>1)p.open=true;return drawFlows()}const from=parts.filter(o=>o!==p&&o.ext.some(x=>t.all.includes(x)));p.ext=[...new Set([...p.ext,...t.all])];for(const o of from){o.ext=o.ext.filter(x=>!t.all.includes(x));if(!o.ext.length)parts.splice(parts.indexOf(o),1)}if(from.length)say(`${t.name} had another flow, and now go through this one.`);drawFlows()};
-const partCard=(p,i)=>{const types=typesIn(p.ext),mine=types.filter(t=>t.n),loose=p.ext.filter(x=>!types.some(t=>t.all.includes(x))),names=p.flow?asksFor(p.flow,fl):[],rules=p.given.slice(1),input=(m,n,placeholder,words)=>{const put=x=>x.trim()?m.set(n,x.trim()):m.delete(n),kind=asksPath(n,p.flow,fl);return kind?pathField('',m.get(n)||'',put,{files:kind==='file',placeholder}):h('input',{value:m.get(n)||'',placeholder,'aria-label':words,oninput:e=>put(e.target.value)})};
-const kinds=h('div',{className:'chips kinds',role:'group','aria-label':'Files that go through this flow'}),count=h('summary'),drawKinds=()=>{fill(kinds,typesIn(p.ext).map(t=>button(t.name+(t.n&&t.n<t.all.length?` ${t.n} of ${t.all.length}`:''),()=>putType(p,t.name),'chip',{'aria-pressed':t.n===t.all.length?'true':t.n?'mixed':'false'})));count.textContent=p.ext.length?many(p.ext.length,'extension'):parts.length>1?'Extensions':'Every extension'};drawKinds();
-const title=mine.length?new Intl.ListFormat('en').format([...mine.map((t,j)=>j?t.name.toLowerCase():t.name),...(loose.length?['others']:[])]):p.ext.length?'These files':parts.length>1?'Choose some files':'All files',other=`+ Other ${names.length===1?names[0]:'values'} for a tag`;
-return h('div',{className:'card'},h('div',{className:'top'},h('h3',{},title),parts.length>1?button('Remove',()=>{parts.splice(i,1);drawFlows()},'failed'):null),
-kinds,
-h('details',{className:'more',open:!!p.open||p.ext.length>0&&!mine.length,ontoggle:e=>p.open=e.target.open},count,field('Extensions',tokens(p.ext,l=>{p.ext=[...new Set(exts(l.join(',')))];drawKinds();for(const o of parts)if(o!==p){const had=o.ext.length;o.ext=o.ext.filter(x=>!p.ext.includes(x));if(o.ext.length<had){say('An extension can only be in one list, so it has moved here.');setTimeout(drawFlows)}}},{name:'Extension',placeholder:parts.length>1?'mkv':'every file'}))),
-h('div',{className:'lead'},field('Flow',h('select',{'aria-label':'Flow',onchange:e=>{p.flow=Number(e.target.value);drawFlows()}},h('option',{value:0,selected:!p.flow},'None, leave them as they are'),fl.map(f=>h('option',{value:f.id,selected:f.id===p.flow},f.name)))),p.flow?button('Edit flow',()=>{libDraft=d;return go('automation/flows/'+p.flow)}):fl.length?null:button('Make a flow',()=>{libDraft=d;return go('automation/flows/new')})),
+const putType=(p,t)=>{d.custom=true;if(t.n===t.all.length){p.ext=p.ext.filter(x=>!t.all.includes(x));if(!p.ext.length&&parts.length>1)p.open=true;return drawFlows()}const from=parts.filter(o=>o!==p&&o.ext.some(x=>t.all.includes(x)));p.ext=[...new Set([...p.ext,...t.all])];for(const o of from){o.ext=o.ext.filter(x=>!t.all.includes(x));if(!o.ext.length)parts.splice(parts.indexOf(o),1)}if(from.length)say(`${t.name} moved to this flow.`);drawFlows()};
+const partCard=(p,i)=>{const names=p.flow?asksFor(p.flow,fl):[],rules=p.given.slice(1),input=(m,n,placeholder,words)=>{const put=x=>x.trim()?m.set(n,x.trim()):m.delete(n),kind=asksPath(n,p.flow,fl);return kind?pathField('',m.get(n)||'',put,{files:kind==='file',placeholder}):h('input',{value:m.get(n)||'',placeholder,'aria-label':words,oninput:e=>put(e.target.value)})};
+const kinds=h('div',{className:'chips kinds',role:'group','aria-label':'Files that go through this flow'});
+const count=button('',()=>{p.open=!p.open;drawKinds()},'quiet');
+const extensions=field('Extensions',tokens([...p.ext],l=>{
+d.custom=true;p.ext=[...new Set(exts(l.join(',')))];l.splice(0,l.length,...p.ext);drawKinds();
+for(const o of parts)if(o!==p){const had=o.ext.length;o.ext=o.ext.filter(x=>!p.ext.includes(x));if(o.ext.length<had){say('An extension can only be in one list, so it has moved here.');setTimeout(drawFlows)}}
+},{name:'Extension',placeholder:parts.length>1?'mkv':'every file'}));
+const note=h('p',{className:'dim small hint'});
+if(p.open==null){const types=typesIn(p.ext);p.open=p.ext.some(x=>!types.some(t=>t.all.includes(x)))}
+const drawKinds=()=>{
+fill(kinds,typesIn(p.ext).map((t,j)=>{
+const state=t.n===t.all.length?'true':t.n?'mixed':'false';
+const title=state==='mixed'?`${t.name} ${t.n} of ${t.all.length}`:t.name;
+return button(title,()=>{
+putType(p,t);
+flows.children[parts.indexOf(p)].querySelectorAll('.chip')[j].focus()
+},'chip',{'aria-pressed':state})}));
+count.textContent=p.ext.length?many(p.ext.length,'extension'):'Edit extensions';
+count.setAttribute('aria-expanded',String(!!p.open));extensions.hidden=!p.open;
+note.hidden=!!p.ext.length;note.textContent=parts.length>1?'Choose file types or enter extensions.':'All files are included. Select types to limit this flow.'};
+drawKinds();
+const other=`+ Other ${names.length===1?names[0]:'values'} for a tag`;
+return h('div',{className:'card route'},
+v.folders?hint('Each folder goes through this flow as one item.'+(parts.length>1?' Other flows are saved but inactive in folder mode.':'')):[
+h('div',{className:'top'},h('h3',{},'File types'),count,parts.length>1?button('Remove',()=>{parts.splice(i,1);drawFlows()},'quiet failed'):null),
+kinds,note,extensions],
+h('div',{className:'lead'},field('Flow',h('select',{'aria-label':'Flow',onchange:e=>{p.flow=Number(e.target.value);drawFlows()}},h('option',{value:0,selected:!p.flow},'No flow'),fl.map(f=>h('option',{value:f.id,selected:f.id===p.flow},f.name)))),p.flow?button('Edit flow',()=>{libDraft=d;return go('automation/flows/'+p.flow)}):fl.length?null:button('Create flow',()=>{libDraft=d;return go('automation/flows/new')})),
 names.length?[h('table',{className:'values'},h('thead',{},h('tr',{},h('th',{},'Which files'),names.map(n=>h('th',{},n)),h('th'))),h('tbody',{},h('tr',{},h('td',{'data-name':'Which files'},'All'),names.map(n=>{const def=defaultFor(n,p.flow,fl);return h('td',{'data-name':n},input(p.given[0].values,n,def?`${def} (default)`:'Needed, unless a step sets it',n))}),h('td')),
 rules.map((r,j)=>h('tr',{},h('td',{'data-name':'Torrents with the tag'},h('div',{className:'paths'},tagsInput(r.labels,t=>r.labels=t.trim(),{placeholder:'720p','aria-label':'Tag'},()=>known.tags.map(k=>({name:k.name,note:many(k.torrents,'torrent')}))))),names.map(n=>h('td',{'data-name':n},input(r.values,n,'Same as above',`${n} for ${r.labels||'this tag'}`))),h('td',{},j?button('↑',()=>{p.given.splice(j,0,p.given.splice(j+1,1)[0]);drawFlows()},'',{'aria-label':'Move this row up',title:'Move this row up'}):null,button('×',()=>{p.given.splice(j+1,1);drawFlows()},'',{'aria-label':'Remove this row',title:'Remove this row'})))))),
-h('div',{className:'bar'},button(other,()=>{p.given.push({labels:'',values:new Map});drawFlows();const all=flows.querySelectorAll('.card')[i].querySelectorAll('tbody tr');all[all.length-1].querySelector('input').focus()}),rules.length?h('span',{className:'dim small'},d.shelves.some(asked1)?rules.length>1?'The first row that fits counts.':'':'Tags are on torrents, so choose a category or tag above first.'):null)]:p.flow?h('p',{className:'dim small'},'This flow has no variables. Write a name in braces such as {size} in one of its steps, and each library can give its own value.'):null)};
+h('div',{className:'bar'},button(other,()=>{d.custom=true;p.given.push({labels:'',values:new Map});drawFlows();const all=flows.querySelectorAll('.card')[i].querySelectorAll('tbody tr');all[all.length-1].querySelector('input').focus()}),rules.length?h('span',{className:'dim small'},d.shelves.some(asked1)?rules.length>1?'The first row that fits counts.':'':'Choose a category or tag under qBittorrent first.'):null)]:null)};
 // What is there before: two separate choices, because films may be there without a torrent and torrents without a film.
-const there=h('div'),drawThere=()=>{const mine=d.shelves.filter(asked1),byTag=tagOwners.length||mine.some(x=>(x.tags||'').trim()),names=mine.flatMap(x=>x.labels.split(',').map(y=>y.trim()).filter(Boolean)),n=byTag?0:known.categories.filter(k=>names.some(l=>under(k.name,l))&&!owner(k.name)).reduce((n,k)=>n+k.torrents,0),came=mine.length>0&&mine.every(x=>!x.leave),
-box=(on,text,put)=>h('label',{},h('input',{type:'checkbox',checked:on,onchange:e=>{put(e.target.checked);drawThere()}}),text),say1=t=>h('p',{className:'dim small'},t);
-fill(there,box(!v.only_new,'Convert the files that are in the folder already',on=>{v.only_new=!on;if(!lib)v.waiting=on}),
-say1(v.only_new?(lib&&!lib.only_new?'Files that are waiting and have never run will be left alone as well. ':'')+'They stay as they are. You can still run single ones from the library.':(lib?lib.only_new?'Everything that was left alone so far will wait to be converted. ':'':'Nothing starts when you save: you can try three first, or start them all. ')+'Files that a torrent still seeds wait until it has seeded enough.'),
-mine.length?[box(came,n?`Bring in the ${many(n,'finished torrent')} of ${names.join(', ')}`:'Bring in torrents that have finished already',on=>{for(const x of mine)x.leave=!on}),
-say1(came?'They are linked into the folder. Films you have there already stay as they are, and are not linked a second time.':'They are left alone and never removed. Torrents that finish from now on come in. You can bring in old ones later.')]:null)};
-const about=h('div'),drawAbout=()=>fill(about,/music|books/.test(v.kind)?[tick(v,'online',`Look up missing titles and covers online (${WORKS[howOf(v.kind)].service})`),h('p',{className:'dim small'},'Only titles and names are sent, and only when the files do not say enough. Tags inside your files are never changed.')]:/films|series|videos/.test(v.kind)?field('Subtitles you want',h('select',{onchange:e=>v.want=e.target.value},h('option',{value:''},'Does not matter'),LANGS.map(c=>[c,langName(c)]).sort((a,b)=>a[1].localeCompare(b[1])).map(([c,t])=>h('option',{value:c,selected:c===v.want},t)))):null);drawAbout();drawComes();drawFlows();drawThere();
-const save=async()=>{const out={...v,extensions:(parts[0]||{ext:[]}).ext.join(','),flow_id:parts[0]?parts[0].flow:0,given:parts[0]?givenText(parts[0].given):'',more:JSON.stringify(parts.slice(1).map(p=>({extensions:p.ext.join(','),flow:p.flow,given:givenText(p.given)}))),torrents:JSON.stringify(d.shelves.filter(asked1).map(({open,...x})=>({...x,rules:(x.rules||[]).filter(r=>r.by!=='any'||r.mode!=='keep')})))};const{id}=await api('libraries',out);libDraft=null;await attention();say('Library saved.');views.delete(id);return v.id?up('library/'+id):go('library/'+id)};
-fill(box,head(lib?lib.name+' settings':'New library',{back:lib?'library/'+lib.id:'home'}),h('div',{className:'form lib'},input(v,'name','Name'),choose(v,'kind','What is in it',KINDS,()=>{if(!lib){first();drawFlows()}for(const x of d.shelves)if(Object.values(SHELF_NAMES).includes(x.naming)){x.how=howOf(v.kind);x.naming=SHELF_NAMES[x.how]}drawAbout();drawComes()}),pathField('Folder on the server',v.path,x=>{v.path=x;for(const t of tells)t()},{placeholder:'/media/movies'}),
-h('h2',{},'Torrents'),h('p',{className:'dim small'},'BloodFlow links finished downloads into the folder above. The download itself stays as it is while it seeds.'),comes,h('h2',{},'What happens to the files'),flows,about,
-h('h2',{},'What is there already'),there,lib?tick(v,'enabled','On'):null,
-h('details',{className:'more'},h('summary',{},'More settings'),input(v,'exclude','Ignore paths matching (regular expression)'),tick(v,'folders','Each folder is one item, instead of each file'),input(v,'settle_s','Wait until a file is unchanged for (seconds)','number',{min:0}),input(v,'scan_s','Look for new files every (seconds)','number',{min:1}),input(v,'priority','Priority (higher goes first)','number'),h('p',{className:'dim'},'Hours it may run (server time; drag to change), within the working hours in Settings'),grid(v)),
+const drawThere=()=>{const mine=d.shelves.filter(asked1),byTag=tagOwners.length||mine.some(x=>(x.tags||'').trim()),names=mine.flatMap(x=>x.labels.split(',').map(y=>y.trim()).filter(Boolean)),n=byTag?0:known.categories.filter(k=>names.some(l=>under(k.name,l))&&!owner(k.name)).reduce((n,k)=>n+k.torrents,0),came=mine.length>0&&mine.every(x=>!x.leave),
+box=(on,text,put)=>h('label',{},h('input',{type:'checkbox',checked:on,onchange:e=>{put(e.target.checked);drawThere()}}),text);
+sources.textContent=mine.flatMap(x=>[x.labels,x.tags]).filter(Boolean).join(', ')||'Off';
+fill(there,box(!v.only_new,'Convert existing files',on=>{v.only_new=!on;if(!lib)v.waiting=on}),
+v.only_new?lib&&!lib.only_new?hint('Unstarted files already waiting will also be left alone.'):null:
+hint((lib?lib.only_new?'Files left alone so far will wait to be converted. ':'':'Nothing starts until you choose to try three files or start them all. ')+(mine.length?'Seeding files wait for their limits.':'')));
+fill(finished,mine.length?[box(came,n?`Bring in the ${many(n,'finished torrent')} of ${names.join(', ')}`:'Bring in torrents that have finished already',on=>{for(const x of mine)x.leave=!on}),
+hint(came?'Finished downloads are linked into this folder. Films already here are not linked a second time.':'Only future downloads will come in. You can bring in earlier ones later.')]:null)};
+const drawAbout=()=>{
+const value=summary(),work=WORKS[howOf(v.kind)];
+if(work){
+const update=()=>value.textContent=v.online?work.service:'Off';update();
+fill(about,option('books','Title and cover lookup',value,h('div',{},tick(v,'online','Look up missing titles and covers online ('+work.service+')',update),hint('Only titles and names are sent. Tags inside your files stay unchanged.'))))}
+else if(['films','series','videos'].includes(v.kind)){
+const update=()=>value.textContent=v.want?langName(v.want):'No preference';update();
+fill(about,option('captions','Subtitles',value,h('div',{},field('Preferred language',h('select',{onchange:e=>{v.want=e.target.value;update()}},h('option',{value:''},'No preference'),LANGS.map(c=>[c,langName(c)]).sort((a,b)=>a[1].localeCompare(b[1])).map(([c,t])=>h('option',{value:c,selected:c===v.want},t)))))))}
+else fill(about)};
+drawAbout();drawComes();drawFlows();drawThere();
+const save=async()=>{
+if(parts.length>1&&parts.some(p=>!p.ext.length)){
+const i=parts.findIndex(p=>!p.ext.length);
+if(!v.folders)flows.children[i].querySelector('.chip').focus();
+return say('Choose file types for each group or remove the empty group.')}
+const out={...v,extensions:parts[0].ext.join(','),flow_id:parts[0].flow,given:givenText(parts[0].given),more:JSON.stringify(parts.slice(1).map(p=>({extensions:p.ext.join(','),flow:p.flow,given:givenText(p.given)}))),torrents:JSON.stringify(d.shelves.filter(asked1).map(({open,...x})=>({...x,rules:(x.rules||[]).filter(r=>r.by!=='any'||r.mode!=='keep')})))};const{id}=await api('libraries',out);libDraft=null;await attention();say('Library saved.');views.delete(id);return v.id?up('library/'+id):go('library/'+id)};
+const changeKind=()=>{
+if(!lib&&!d.custom){parts[0]=defaults();drawFlows()}
+for(const x of d.shelves)if(Object.values(SHELF_NAMES).includes(x.naming)){x.how=howOf(v.kind);x.naming=SHELF_NAMES[x.how]}
+drawAbout();drawComes()};
+// Once the user has chosen their own routing, switching the library type must not erase it.
+flows.oninput=()=>d.custom=true;
+const updateScan=()=>scan.textContent=['Every '+(v.scan_s%60===0?v.scan_s/60+' min':v.scan_s+' s'),v.schedule?'Custom hours':'',v.folders?'Folders':''].filter(Boolean).join(' · ');
+const folderMode=tick(v,'folders','Each folder is one item, instead of each file',()=>{
+if(v.folders&&parts.length>1&&parts.some(p=>!p.ext.length)){
+v.folders=false;folderMode.querySelector('input').checked=false;
+say('Choose file types for each flow or remove the empty flow first.')}
+drawFlows();updateScan()});
+const scanning=h('div',{oninput:updateScan},
+h('div',{className:'pair'},input(v,'scan_s','Look for new files every (seconds)','number',{min:1}),input(v,'settle_s','Wait until a file is unchanged for (seconds)','number',{min:0})),
+input(v,'exclude','Ignore paths matching (regular expression)'),folderMode,input(v,'priority','Priority (higher goes first)','number'),
+h('p',{className:'dim'},'Drag to set hours in server time. The working hours in Settings still apply.'),grid(v,updateScan));
+updateScan();
+fill(box,head(lib?lib.name+' settings':'New library',{back:lib?'library/'+lib.id:'home'}),h('div',{className:'form lib'},
+h('div',{className:'pair'},input(v,'name','Name','text',{placeholder:'My library'}),choose(v,'kind','Library type',KINDS,changeKind)),
+pathField('Folder on the server',v.path,x=>{v.path=x;for(const t of tells)t()},{placeholder:'Type a path or browse folders'}),
+flows,h('div',{className:'under'},there,addGroup),
+h('div',{className:'options'},about,torrentOptions,option('clock','Scanning and schedule',scan,scanning)),
+lib?tick(v,'enabled','On'):null,
 h('div',{className:'acts'},button('Save library',save,'main'),libDraft===d?button('Forget my changes',()=>{libDraft=null;return show()}):null,lib?button('Remove library',async()=>{if(!confirm(`Remove the library ${lib.name}? Its files stay where they are.${takes(lib)?' Torrents will not come here any more, and those that are here keep seeding.':''}`))return;await api(`libraries/${lib.id}/delete`,{});libDraft=null;await attention();return go('home')},'failed'):null)));
-const told=()=>{for(const t of tells)t();drawThere();const x=document.activeElement;if(x&&x.getAttribute('role')==='combobox'&&box.contains(x))x.dispatchEvent(new Event('input'))};newerNames(known,()=>comes.isConnected,told).catch(e=>{known.trouble=e.message;told()})}
+// Refresh an open list only. Reopening it after a selection covers the next field.
+const told=()=>{for(const t of tells)t();drawThere();const x=document.activeElement;if(x&&comes.contains(x)&&x.getAttribute('aria-expanded')==='true')x.dispatchEvent(new Event('input'))};newerNames(known,()=>comes.isConnected,told).catch(e=>{known.trouble=e.message;told()})}
 // The server keeps the names it saw last. qBittorrent is asked for newer ones while the page is already there, so one
 // made just now is offered too.
 async function newerNames(known,here,then){await api('torrents/known',{});for(let i=0;i<40;i++){await wait(i<20?500:3000);if(!here())return;const x=await api('torrents/known');if(x.asking)continue;known.categories=x.categories;known.tags=x.tags;known.trouble=x.trouble;return then()}known.trouble='BloodFlow is still busy with other torrents';then()}
 // How long torrents seed: one row for all trackers, and more for those that need something else. It keeps them seeding
 // until someone says otherwise, so nothing is removed too early.
-function limitsTable(x,trackers){x.rules=x.rules||[];const all=x.rules.find(r=>r.by==='any')||{by:'any',what:'',mode:'keep',ratio:0,hours:0,both:false};x.rules=[all,...x.rules.filter(r=>r!==all)];const start=what=>({by:'tracker',what,mode:'seed',ratio:1,hours:0,both:false,...(all.mode==='seed'?{ratio:all.ratio,hours:all.hours,both:all.both}:{})});const box=h('div'),draw=()=>{const named=x.rules.filter(r=>r.by==='tracker').flatMap(r=>r.what.split(',').map(y=>y.trim().toLowerCase())),open=trackers.filter(t=>!named.some(n=>n&&(t.name===n||t.name.endsWith('.'+n)))),num=(r,k,words,f=1)=>h('input',{type:'number',min:0,step:'any','aria-label':words,value:r[k]?Number((r[k]/f).toFixed(2)):'',oninput:e=>r[k]=Number(e.target.value)*f}),
+function limitsTable(x,trackers,changed){x.rules=x.rules||[];const all=x.rules.find(r=>r.by==='any')||{by:'any',what:'',mode:'keep',ratio:0,hours:0,both:false};x.rules=[all,...x.rules.filter(r=>r!==all)];const start=what=>({by:'tracker',what,mode:'seed',ratio:1,hours:0,both:false,...(all.mode==='seed'?{ratio:all.ratio,hours:all.hours,both:all.both}:{})});const box=h('div'),draw=()=>{const named=x.rules.filter(r=>r.by==='tracker').flatMap(r=>r.what.split(',').map(y=>y.trim().toLowerCase())),open=trackers.filter(t=>!named.some(n=>n&&(t.name===n||t.name.endsWith('.'+n)))),num=(r,k,words,f=1)=>h('input',{type:'number',min:0,step:'any','aria-label':words,value:r[k]?Number((r[k]/f).toFixed(2)):'',oninput:e=>r[k]=Number(e.target.value)*f}),
 add=()=>{const what=next.value.trim().toLowerCase().replace(/^\w+:\/\//,'').replace(/[/:?].*$/,'');next.value='';if(!what)return;if(named.includes(what))return say(`${what} is in the list already.`);x.rules.push(start(what));draw()},next=h('input',{placeholder:'Type its name',onchange:add,onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();add()}}}),offer=suggest('Trackers of your torrents',()=>open.map(t=>({name:t.name,note:many(t.torrents,'torrent')})),name=>{next.value=name;add()});
-fill(box,h('table',{className:'values limits'},h('thead',{},h('tr',{},h('th',{},'Tracker'),h('th',{},'Then'),h('th',{},'Ratio'),h('th',{}),h('th',{},'Days'),h('th'))),h('tbody',{},x.rules.map((r,i)=>h('tr',{},h('td',{'data-name':r.by==='label'?'Category or tag':'Tracker'},h('span',{style:'overflow-wrap:anywhere'},r===all?x.rules.length>1?'All others':'All':r.what)),h('td',{'data-name':'Then'},h('select',{'aria-label':'Then',onchange:e=>{r.mode=e.target.value;if(r.mode==='seed'&&!r.ratio&&!r.hours)r.ratio=1;draw()}},Object.entries({seed:'Seed until',keep:'Keep seeding',now:'Do not wait'}).map(([k,t])=>h('option',{value:k,selected:k===r.mode},t)))),
+changed();fill(box,h('table',{className:'values limits'},h('thead',{},h('tr',{},h('th',{},'Tracker'),h('th',{},'Then'),h('th',{},'Ratio'),h('th',{}),h('th',{},'Days'),h('th'))),h('tbody',{},x.rules.map((r,i)=>h('tr',{},h('td',{'data-name':r.by==='label'?'Category or tag':'Tracker'},h('span',{style:'overflow-wrap:anywhere'},r===all?x.rules.length>1?'All others':'All':r.what)),h('td',{'data-name':'Then'},h('select',{'aria-label':'Then',onchange:e=>{r.mode=e.target.value;if(r.mode==='seed'&&!r.ratio&&!r.hours)r.ratio=1;draw()}},Object.entries({seed:'Seed until',keep:'Keep seeding',now:'Do not wait'}).map(([k,t])=>h('option',{value:k,selected:k===r.mode},t)))),
 r.mode==='seed'?[h('td',{'data-name':'Ratio'},num(r,'ratio','Ratio')),h('td',{'data-name':'And or or'},h('select',{'aria-label':'And or or',onchange:e=>r.both=e.target.value==='and'},['or','and'].map(t=>h('option',{value:t,selected:(t==='and')===!!r.both},t)))),h('td',{'data-name':'Days'},num(r,'hours','Days',24))]:h('td',{colSpan:3}),h('td',{},r===all?null:button('×',()=>{x.rules.splice(i,1);draw()},'',{'aria-label':'Remove this limit',title:'Remove this limit'})))))),
 h('div',{className:'paths'},field('A tracker with its own limit',offer.bind(next)),offer.list),all.mode==='keep'?h('p',{className:'dim small'},'While a torrent keeps seeding, its files are not converted.'):null)};draw();return box}
 // The names files get in the library, with a line to try them on.
@@ -742,7 +889,7 @@ const text=(k,words,more)=>input(x,k,words,'text',{...more,oninput:e=>{x[k]=e.ta
 text('naming','Name in the folder',{spellcheck:false}),h('p',{className:'dim small',style:'margin-top:-6px'},x.how==='name'?'A / makes a folder. {torrent} is the name of the download, {path} the file with its folders, {file} the file alone, and every word from your patterns works too.':x.how==='music'?'A / makes a folder. You can use {artist}, {album}, {year}, and for each song {track} and {title}.':WORKS[x.how]?`A / makes a folder. You can use {author}, {title}, {year}, {series} and {number}${x.how==='audiobook'?', {narrator}, and {name}: the title if there is one file, and otherwise the name each part has':''}. What is not known is left out, together with its brackets.`:`A / makes a folder. You can use {title}, {year} and {tmdb}${x.how==='series'?', and {season} and {episode}':''}. For Plex, write the number as {tmdb-{tmdb}}.`),
 x.how==='name'?text('files','File types to take, separated by commas (empty for all)',{placeholder:'m4b,mp3,jpg'}):null)};draw();
 return h('div',{},choose(x,'how','Titles',{film:'Look up as a film (TMDb)',series:'Look up as a series (TMDb)',music:'Music, by its tags and MusicBrainz',audiobook:'Audiobook, by its tags, Audible and Open Library',book:'Book, by what it says itself and Open Library',name:'Use the name of the download'},()=>{if(!x.naming.trim()||Object.values(SHELF_NAMES).includes(x.naming))x.naming=SHELF_NAMES[x.how];draw();attempt()}),own,field('Try it on a name',sample),out)}
-function grid(v){let on=null;const days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],get=i=>v.schedule.length!==168||v.schedule[i]==='1',set=(i,x)=>{const a=v.schedule.length===168?[...v.schedule]:Array(168).fill('1');a[i]=x?'1':'0';v.schedule=a.every(c=>c==='1')?'':a.join('')};const g=h('div',{className:'grid'},h('span'),...Array.from({length:24},(_,i)=>h('span',{},i%6?'':String(i))),...days.flatMap((d,y)=>[h('span',{},d),...Array.from({length:24},(_,x)=>{const i=y*24+x,b=h('button',{type:'button','aria-label':`${d} ${x}:00`,'aria-pressed':String(get(i))});const flip=to=>{set(i,to);b.setAttribute('aria-pressed',String(to))};b.onpointerdown=e=>{b.releasePointerCapture&&b.hasPointerCapture(e.pointerId)&&b.releasePointerCapture(e.pointerId);on=!get(i);flip(on)};b.onpointerenter=e=>{if(e.buttons&&on!==null)flip(on)};b.onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();flip(!get(i))}};return b})]));return g}
+function grid(v,changed){let on=null;const days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],get=i=>v.schedule.length!==168||v.schedule[i]==='1',set=(i,x)=>{const a=v.schedule.length===168?[...v.schedule]:Array(168).fill('1');a[i]=x?'1':'0';v.schedule=a.every(c=>c==='1')?'':a.join('');changed&&changed()};const g=h('div',{className:'grid'},h('span'),...Array.from({length:24},(_,i)=>h('span',{},i%6?'':String(i))),...days.flatMap((d,y)=>[h('span',{},d),...Array.from({length:24},(_,x)=>{const i=y*24+x,b=h('button',{type:'button','aria-label':`${d} ${x}:00`,'aria-pressed':String(get(i))});const flip=to=>{set(i,to);b.setAttribute('aria-pressed',String(to))};b.onpointerdown=e=>{b.releasePointerCapture&&b.hasPointerCapture(e.pointerId)&&b.releasePointerCapture(e.pointerId);on=!get(i);flip(on)};b.onpointerenter=e=>{if(e.buttons&&on!==null)flip(on)};b.onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();flip(!get(i))}};return b})]));return g}
 
 // ---- Automation: flows ----
 const templates={'Convert video to HEVC':[['input.video'],['ff.start'],['ff.video'],['ff.run'],['logic.size_compare'],['file.replace']],
