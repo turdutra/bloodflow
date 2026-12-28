@@ -63,6 +63,7 @@ test "what someone typed is checked before it is kept" {
     assert check_shelves([plain_shelf("{title}", "{a}{b}")]).contains("nothing between")
     assert check_shelves([plain_shelf("{title}", "{path} - {b}")]).contains("already stands")
     assert check_shelves([Shelf { labels: " , ", ..plain_shelf("{title}") }]).contains("which categories")
+    assert check_shelves([Shelf { labels: "", tags: "manga", ..plain_shelf("{title}") }]) == "" && check_shelves([Shelf { tags: "manga, BF-keep", ..plain_shelf("{title}") }]).contains("BF-keep cannot choose")
     assert check_shelves([plain_shelf("{title}"), Shelf { id: "d2", ..plain_shelf("{title}") }]).contains("two destinations")
     let film = Shelf { how: "film", ..plain_shelf("{title} ({year}) {tmdb-{tmdb}}/{title}") }
     assert check_shelves([film.clone()]) == "" && check_shelves([Shelf { naming: "{name}", ..film.clone() }]).contains("needs {title}")
@@ -81,7 +82,7 @@ test "settings from before keep their two folders, and their torrents" {
     let seen = view_settings(old).settings
     assert seen.listed && seen.movies == "" && check_shelves(seen.shelves) == ""
     assert shelves_of(std.json.decode<TorrentSettings>(std.json.encode(seen))?).len() == 2
-    assert kind_of("films", "", seen) == "movie" && shelves_of(TorrentSettings {}).is_empty()
+    assert kind_of("films", "", seen).0 == "movie" && shelves_of(TorrentSettings {}).is_empty()
     // An emptied list stays empty.
     assert shelves_of(TorrentSettings { listed: true, ..old }).is_empty()
 }

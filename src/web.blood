@@ -232,7 +232,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let l = read_library(req)?
             let id = keep_library(l)?
             // Its torrents are looked at right away, so that it is known what was there before.
-            if shelves_in(l).any({ x => !x.labels.trim().is_empty() }) && qb_address_ok(stored_settings()?.url) { Jobs.ask_torrent("check", "") }
+            if shelves_in(l).any({ x => takes_any(x) }) && qb_address_ok(stored_settings()?.url) { Jobs.ask_torrent("check", "") }
             Jobs.ask_scan()
             Jobs.ask_look()
             http.Response.json(200, Saved { id })

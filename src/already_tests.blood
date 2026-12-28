@@ -287,3 +287,50 @@ test "which file counts as the same film" {
         assert has_already(h, "Alien (1979) [tmdbid-348]/Alien (1979).mkv").is_none()
     }
 }
+
+fn by_tag(id: str, tags: str) -> str {
+    let all: Vec<Shelf> = [Shelf { id: id.clone(), name: "", tags: tags.clone(), how: "name", naming: "{torrent}/{path}" }]
+    std.json.encode(all)
+}
+
+test "a tag sends a torrent to its library, whatever the category" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let _ = sql.migrate(migrations())?
+        let x = scene(t, false, true)?
+        let kids = t.join("lib/kids")?
+        let docs = t.join("lib/docs")?
+        std.sys.Fs.make_dir_all(kids)?
+        std.sys.Fs.make_dir_all(docs)?
+        let one = keep_library(Library { name: "Kids", kind: "other", path: kids.clone(), flow_id: 0, settle_s: 0, only_new: true, torrents: by_tag("kids", "kids") })?
+        let _ = keep_library(Library { name: "Docs", kind: "other", path: docs.clone(), flow_id: 0, settle_s: 0, only_new: true, torrents: by_tag("docs", "docs") })?
+        // A tag belongs to one library, as a category does.
+        let twin = Library { name: "Twin", kind: "other", path: docs.clone(), flow_id: 0, torrents: by_tag("twin", "x, KIDS") }
+        assert check_torrents_of(twin, libraries()?).contains("the library Kids already takes the tag KIDS")
+        std.sys.write_text(t.join("set.json")?, "{\"a8\":{\"tags\":\"kids, x\"},\"a9\":{\"tags\":\"docs, kids\"},\"a4\":{\"tags\":\"docs\"}}")?
+        std.sys.write_text(t.join("downloads/linux.iso")?, "iso")?
+        std.sys.write_text(t.join("files.json")?, "{\"a4\":[\"linux.iso\"]}")?
+        check_later(x.f)?
+        assert row("a8")?.kind == "kids" && row("a4")?.kind == "docs" && row("a2")?.kind == "films"
+        // Two libraries want this one, and its category is of neither: nobody guesses.
+        assert row("a9")?.status == "skipped" && row("a9")?.kind == "" && row("a9")?.message.contains("several libraries")
+        let s = torrent_settings()?
+        assert link_torrent("a8", s)? && link_torrent("a4", s)?
+        assert all_files(kids)? == "Twin.Film.2001/Twin.Film.2001.mkv" && all_files(docs)?.ends_with("linux.iso") && !all_files(x.lib)?.contains("Twin")
+        // What is linked stays where it is when its tag goes, and the undecided one goes on once one tag is left.
+        std.sys.write_text(t.join("set.json")?, "{\"a9\":{\"tags\":\"docs\"}}")?
+        check_later(x.f)?
+        assert row("a8")?.status == "linked" && row("a8")?.kind == "kids" && row("a9")?.kind == "docs" && row("a9")?.status == "ready"
+        // A tag added later, to a library that leaves alone what was there.
+        let shelves = shelves_in(as_saved(one)?)
+        shelves[0].tags = "kids, small"
+        shelves[0].leave = true
+        std.sys.write_text(t.join("set.json")?, "{\"a9\":{\"tags\":\"docs\"},\"a2\":{\"tags\":\"small\"}}")?
+        let _ = keep_library(Library { torrents: std.json.encode(shelves), ..as_saved(one)? })?
+        check_later(x.f)?
+        assert row("a2")?.kind == "kids" && row("a2")?.status == "left"
+    }
+}

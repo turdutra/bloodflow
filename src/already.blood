@@ -45,7 +45,7 @@ fn begin_shelves(l: Library) -> Vec<Shelf> needs { sql.Db, std.sys.Clock } fails
         let y = x.clone()
         let kind = x.id.clone()
         if old.find({ o => o.id == kind }) is .Some(was) {
-            let again = lower(was.labels) != lower(x.labels) && !x.fetch || x.leave && !was.leave
+            let again = (lower(was.labels) != lower(x.labels) || lower(was.tags) != lower(x.tags)) && !x.fetch || x.leave && !was.leave
             y.fetch = false
             y.since = if again { now } else { was.since }
             if again { change_setting("noted:$kind", "")? }
@@ -69,7 +69,7 @@ fn shelves_in(l: Library) -> Vec<Shelf> { try { std.json.decode<Vec<Shelf>>(l.to
 /// Whether a library has to wait for a first look at qBittorrent, to know which of its files still seed.
 fn waits_for_torrents(l: Library) -> bool needs { sql.Db } fails { sql.Error } {
     if !qb_address_ok(stored_settings()?.url) { return false }
-    for x in shelves_in(l) { if !x.labels.trim().is_empty() && !is_noted(x)? { return true } }
+    for x in shelves_in(l) { if takes_any(x) && !is_noted(x)? { return true } }
     false
 }
 
