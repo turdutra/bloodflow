@@ -84,7 +84,7 @@ pub fn lines_of(w: i64, h: i64) -> i64 {
 
 /// Notes what one file holds, unless nothing changed since. `sides` are the subtitle files beside it. Photos are
 /// not opened here: with tens of thousands of them, that waits until their small picture is made.
-fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+fn look_at(l: Library, path: str, sides: Vec<str>, again: bool = false) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
     let now = found_at(path)
     let (size, mtime) = (if l.folders { std.num.max(now.size, 1) } else { now.size }, now.mtime)
     if size == 0 { return false }

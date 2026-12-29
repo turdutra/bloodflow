@@ -15,18 +15,11 @@ pub fn made_links(hash: str) -> Vec<MadeLink> needs { sql.Db } fails { sql.Error
     sql"SELECT id, hash, source, target, dev, inode, own, changed FROM torrent_links WHERE hash = $hash ORDER BY id".query_as<MadeLink>()?
 }
 
-/// Library files that are still shared with a seeding torrent. Flows leave them alone until the
-/// torrent has seeded enough.
+/// Library files that torrents have a note of and that still seed, by their names. Flows leave them alone until the torrent
+/// has seeded enough, if they still are what they were (see `still_seeds`).
 pub fn linked_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
     let out = Set.new<str>()
     for t in sql"SELECT target FROM torrent_links WHERE hash NOT IN (SELECT hash FROM torrents WHERE stage = 'transcode')".query_as<TargetRow>()? { let _ = out.insert(t.target.clone()) }
-    out
-}
-
-/// Those that were in the library before BloodFlow, which found out that a torrent shares their data.
-fn adopted_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
-    let out = Set.new<str>()
-    for t in sql"SELECT target FROM torrent_links WHERE own = 0".query_as<TargetRow>()? { let _ = out.insert(t.target.clone()) }
     out
 }
 

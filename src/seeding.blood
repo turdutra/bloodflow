@@ -261,7 +261,8 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str
     }
     let wait = waiting_for(t.hash)?
     if !wait.is_empty() { return wait }
-    if links.any({ l => !l.own }) { return "stays: its files were in the library before BloodFlow, which only removes torrents it linked itself" }
+    // A second name beside the one BloodFlow gave is no reason: it keeps the data whatever becomes of the torrent.
+    if links.any({ l => !l.own && !links.any({ o => o.own && o.source == l.source }) }) { return "stays: its files were in the library before BloodFlow, which only removes torrents it linked itself" }
 
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(whole) { whole.plan } else { "" })?) } catch { _ => .None }
     let .Some(p) = plan else { return "stays: its plan could not be read" }
@@ -269,7 +270,8 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str
     let lost = would_lose(p)
     if !lost.is_empty() && after != "all" { return "stays: ${lost.len()} files are not in the library, such as ${file_name(lost[0])}" }
     // Every planned file has to be there under a link that was made here.
-    if p.links.len() > links.len() { return "stays: only ${links.len()} of ${p.links.len()} files were linked by BloodFlow" }
+    let brought = [l.clone() for l in links if l.own]
+    if p.links.len() > brought.len() { return "stays: only ${brought.len()} of ${p.links.len()} files were linked by BloodFlow" }
     for l in links {
         let why = check_copy(l)
         if !why.is_empty() { return "stays: $why" }
@@ -386,6 +388,7 @@ pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, s
     let bound = Set.new<str>()
     for x in sql"SELECT DISTINCT hash FROM torrent_links".query_as<HashRow>()? { let _ = bound.insert(x.hash.clone()) }
     let all = torrents()?
+    drop_foreign()?
     note_deleted(all, s, f)?
     let lists = Map.new<str, Vec<QbFile>>()
     for t in all {

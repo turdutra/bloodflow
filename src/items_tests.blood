@@ -23,7 +23,7 @@ fn film_of(path: str) -> Item needs { sql.Db } fails { sql.Error, std.NotFound }
     x
 }
 fn spot(path: str) -> str needs { sql.Db } fails { sql.Error } {
-    let x = sql"SELECT id, status, size_seen, mtime_seen, once, back, inode FROM files WHERE path = $path".query_opt<Seen>()?
+    let x = sql"SELECT id, status, size_seen, mtime_seen, once, back, inode, reason FROM files WHERE path = $path".query_opt<Seen>()?
     if x is .Some(s) { "${s.status} ${s.once} ${s.back}".trim() } else { "none" }
 }
 
@@ -102,7 +102,7 @@ test "a flow of someone's choice runs once, and leaves every film where it was" 
         let id = save_library(Library { name: "films", path: lib.clone(), flow_id: normal, settle_s: 0, extensions: "mkv" })?
         let l = as_saved(id)?
         // Still seeding, so its library does not know it yet.
-        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('h', '/dl/x', ${"$lib/seed.mkv"}, 1, 1, 1)".exec()?
+        let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES('h', '/dl/x', ${"$lib/seed.mkv"}, 1, ${mark_of("$lib/seed.mkv").inode}, 1)".exec()?
         assert scan(l, f)? == 4 && look_through(l, f)? == 5
         for x in ["done", "left", "fail"] { let _ = sql"UPDATE files SET status = ${if x == "fail" { "failed" } else { x }}, started = 5, finished = 9, reason = ${if x == "fail" { "why" } else { "" }} WHERE path = ${"$lib/$x.mkv"}".exec()? }
         let _ = sql"UPDATE files SET hold = 9999999999 WHERE path = ${"$lib/wait.mkv"}".exec()?

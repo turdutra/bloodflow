@@ -4,7 +4,9 @@ namespace bloodflow
 fn queue_now() -> str needs { sql.Db } fails { sql.Error } {
     std.text.join(["${file_name(x.path)}=${x.status}" for x in sql"SELECT id, library_id, path, status, size_before, size_after, reason, added, started, finished, props, hold, once, used, kept FROM files ORDER BY path".query_as<FileRow>()?], ", ")
 }
-fn target_of(hash: str) -> str needs { sql.Db } fails { sql.Error } { std.text.join([l.target.clone() for l in made_links(hash)?], ", ") }
+/// The names BloodFlow gave, and those of someone's own.
+fn target_of(hash: str, own: bool = true) -> str needs { sql.Db } fails { sql.Error } { std.text.join([l.target.clone() for l in made_links(hash)? if l.own == own], ", ") }
+fn stage_shown(path: str) -> i64 needs { sql.Db } fails { sql.Error, std.NotFound } { film_of(path)?.stage }
 
 /// Renames, with the folder it goes to.
 fn rename_to(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -106,15 +108,19 @@ test "only the same file passes for the same file" {
         let _ = sql"UPDATE files SET status = 'done'".exec()?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$lib/b.mkv"), std.path.OsPath.from_str("$lib/c.mkv"))?
         assert scan(as_saved(id)?, f)? == 1 && state_of("$lib/c.mkv")? == "queued" && state_of("$lib/b.mkv")? == "done"
-        // Small files that look alike say nothing without the number; large ones do.
-        let known = Library { ..as_saved(id)? }
+        // Another file of the same size and second, whatever its size: only ones that are left alone pass for each other.
+        let known = as_saved(id)?
         let _ = sql"DELETE FROM files".exec()?
-        let _ = offer(known, "$lib/x.mkv", 500, 5)?
-        let _ = offer(known, "$lib/y.mkv", TELLING_SIZE, 5)?
-        assert known_before(known, Found { path: "$lib/n.mkv", size: 500, mtime: 5 })?.is_none()
-        assert known_before(known, Found { path: "$lib/n.mkv", size: TELLING_SIZE, mtime: 5 })?.is_some() && known_before(known, Found { path: "$lib/n.mp4", size: TELLING_SIZE, mtime: 5 })?.is_none()
-        let _ = offer(known, "$lib/z.mkv", TELLING_SIZE, 5)?
-        assert known_before(known, Found { path: "$lib/n.mkv", size: TELLING_SIZE, mtime: 5 })?.is_none()
+        let _ = offer(known, "$lib/y.mkv", 50_000_000, 5)?
+        let _ = sql"UPDATE files SET status = 'done', inode = 77".exec()?
+        let other = Found { path: "$lib/n.mkv", size: 50_000_000, mtime: 5, mark: Mark { inode: 78, names: 1 } }
+        assert known_before(known, other)?.is_none() && known_before(Library { only_new: true, ..known.clone() }, other)?.is_none()
+        let _ = sql"UPDATE files SET status = 'left'".exec()?
+        assert known_before(known, other)?.is_none() && known_before(Library { only_new: true, ..known.clone() }, other)?.is_some()
+        // The right number, but another size or time.
+        let _ = sql"UPDATE files SET status = 'done'".exec()?
+        for x in [(50_000_000i64, 6i64), (50_000_001i64, 5i64)] { assert known_before(known, Found { path: "$lib/n.mkv", size: x.0, mtime: x.1, mark: Mark { inode: 77, names: 1 } })?.is_none() }
+        assert known_before(known, Found { path: "$lib/n.mkv", size: 50_000_000, mtime: 5, mark: Mark { inode: 77, names: 1 } })?.is_some()
     }
 }
 
@@ -270,5 +276,127 @@ test "a download is never taken for its library file, and never removed" {
         std.sys.Fs.remove(t.join("dl/cross.mkv")?)?
         let _ = sql"UPDATE torrent_links SET target = $source".exec()?
         assert undo_links("h", t.join("lib")?)?.len() == 1 && exists(source)
+    }
+}
+
+test "a name someone else gave to a download is never taken for BloodFlow's, and never undone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        // It is noticed by the scan, or by the look through the library, in the same library or in another one.
+        for (by_scan, near) in [(true, true), (false, true), (true, false), (false, false)] {
+            let t = std.r#test.TempDir.with_prefix("bf")?
+            defer t.close() ?? ()
+            let _ = sql.migrate(migrations())?
+            for x in ["files", "items", "torrent_links", "torrents", "libraries", "flows"] { let _ = sql"DELETE FROM ${sql.unsafe_raw(x)}".exec()? }
+            let f = Folders.under(t.join("data")?)
+            let id = linked_film(t)?
+            let ours = t.join("lib/Film/Film.mkv")?
+            let theirs = t.join(if near { "lib/Film (2001)/Radarr.mkv" } else { "small/Radarr.mkv" })?
+            std.sys.Fs.make_dir_all(parent_dir(theirs))?
+            let other = if near { id } else { save_library(Library { name: "small", path: t.join("small")?, flow_id: as_saved(id)?.flow_id, settle_s: 0, kind: "films", extensions: "mkv" })? }
+            std.sys.Fs.link_os(std.path.OsPath.from_str(t.join("dl/film.mkv")?), std.path.OsPath.from_str(theirs))?
+            for l in libraries()? { if by_scan { assert scan(l, f)? == 0 } else { let _ = look_through(l, f)? } }
+            assert target_of("h")? == ours && target_of("h", false)? == theirs
+            // It waits like the other one, and the page says so.
+            for l in libraries()? {
+                let _ = look_through(l, f)?
+                assert scan(l, f)? == 0
+            }
+            assert queue_now()? == "" && stage_shown(theirs)? == SEEDS && stage_shown(ours)? == SEEDS
+            // Someone deletes the one BloodFlow gave. The other one stays what it is, also when its owner renames it.
+            std.sys.Fs.remove_tree(t.join("lib/Film")?)?
+            for l in libraries()? {
+                let _ = scan(l, f)?
+                let _ = look_through(l, f)?
+            }
+            assert target_of("h")? == ours && target_of("h", false)? == theirs
+            assert undo_torrent("h", torrent_settings()?)? && exists(theirs) && exists(t.join("dl/film.mkv")?)
+            assert scan(as_saved(other)?, f)? == 0 && queue_now()? == ""
+        }
+    }
+}
+
+test "a torrent does not wait for names of someone's own that are gone, and goes although there are some" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let id = linked_film(t)?
+        let theirs = t.join("lib/mine.mkv")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(t.join("dl/film.mkv")?), std.path.OsPath.from_str(theirs))?
+        assert scan(as_saved(id)?, f)? == 0 && made_links("h")?.len() == 2
+        drop_foreign()?
+        assert made_links("h")?.len() == 2
+        std.sys.Fs.remove(theirs)?
+        drop_foreign()?
+        assert made_links("h")?.len() == 1 && target_of("h")? == t.join("lib/Film/Film.mkv")?
+        // One that was there before its library has no other name beside it, and is kept.
+        let _ = sql"UPDATE torrent_links SET own = 0, target = '/nowhere'".exec()?
+        drop_foreign()?
+        assert made_links("h")?.len() == 1
+    }
+}
+
+test "another release under the name of a film that seeds is a new file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let id = linked_film(t)?
+        let (one, two) = (t.join("lib/Film/Film.mkv")?, t.join("lib/Film/Film (2001).mkv")?)
+        // The name was changed by someone else before, or not.
+        for at in [one.clone(), two.clone()] {
+            if at == two { rename_to(one, two)? }
+            assert scan(as_saved(id)?, f)? == 0 && target_of("h")? == at
+            std.sys.Fs.remove(at)?
+            write_file(at, "a better release")?
+            assert scan(as_saved(id)?, f)? == 1 && state_of(at)? == "queued"
+            // Undoing the torrent has nothing to do with it.
+            assert undo_links("h", t.join("lib")?)?.len() == 1 && std.sys.Fs.read_text(at)? == "a better release"
+            std.sys.Fs.remove(at)?
+            let _ = sql"DELETE FROM files".exec()?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(t.join("dl/film.mkv")?), std.path.OsPath.from_str(one))?
+            let _ = sql"UPDATE torrent_links SET target = $one".exec()?
+        }
+        // What a flow of someone's choice made of it goes on waiting.
+        let _ = look_through(as_saved(id)?, f)?
+        std.sys.Fs.remove(one)?
+        write_file(one, "made smaller by hand")?
+        let (size, mtime) = measure(one)
+        let _ = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, added) VALUES($id, $one, 'aside', $size, $mtime, 1, 1)".exec()?
+        assert scan(as_saved(id)?, f)? == 0 && state_of(one)? == "aside"
+    }
+}
+
+test "a file that was gone when its turn came waits again when it is back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let flow = save_flow(FlowRow { name: "f", doc: std.json.encode(chain([node("a", "input.file", [])])) })?
+        let lib = t.join("lib")?
+        write_file("$lib/a.mkv", "a film")?
+        let id = save_library(Library { name: "films", path: lib.clone(), flow_id: flow, settle_s: 0 })?
+        assert scan(as_saved(id)?, f)? == 1
+        std.sys.Fs.rename("$lib/a.mkv", t.join("away.mkv")?)?
+        while claim()? is .Some(x) { process(x, f)? }
+        assert queue_now()? == "a.mkv=failed" && scan(as_saved(id)?, f)? == 0
+        // Another file that has its number by chance is a file of its own.
+        write_file("$lib/other.mkv", "another film, and longer")?
+        let _ = sql"UPDATE files SET inode = ${mark_of("$lib/other.mkv").inode}, kept = 'the original of a.mkv'".exec()?
+        assert scan(as_saved(id)?, f)? == 1 && queue_now()? == "a.mkv=failed, other.mkv=queued"
+        assert sql"SELECT kept FROM files WHERE path = ${"$lib/other.mkv"}".scalar<str>()? == ""
+        std.sys.Fs.rename(t.join("away.mkv")?, "$lib/a.mkv")?
+        assert scan(as_saved(id)?, f)? == 1 && queue_now()? == "a.mkv=queued, other.mkv=queued"
+        // The time a file has says nothing about looking into it once more.
+        let _ = look_through(as_saved(id)?, f)?
+        let _ = capture("touch", ["-d", "1970-01-01T00:00:00Z", "$lib/a.mkv"], 60)?
+        let _ = look_through(as_saved(id)?, f)?
+        while Jobs.take_look() {}
+        let _ = scan(as_saved(id)?, f)?
+        assert !Jobs.take_look()
     }
 }

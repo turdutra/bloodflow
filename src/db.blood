@@ -78,7 +78,7 @@ pub struct StatusCount { status: str, files: i64 }
 pub struct Savings { before: i64, after: i64 }
 
 @derive(sql.Row)
-struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64, once: i64, back: str, inode: i64 = 0 }
+struct Seen { id: i64, status: str, size_seen: i64, mtime_seen: i64, once: i64, back: str, inode: i64, reason: str }
 
 pub fn migrations() -> Vec<sql.Migration> {
     [
@@ -387,8 +387,9 @@ pub fn torrent_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
 /// `leave`, a file seen for the first time is only noted.
 pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false, inode: i64 = 0) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
-    if sql"SELECT id, status, size_seen, mtime_seen, once, back, inode FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
-        let same = s.size_seen == size && s.mtime_seen == mtime
+    if sql"SELECT id, status, size_seen, mtime_seen, once, back, inode, reason FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
+        // One that was gone when its turn came, and is back, or has another name now, has not had its turn.
+        let same = s.size_seen == size && s.mtime_seen == mtime && !(s.status == "failed" && s.reason == FILE_GONE)
         if s.status == "processing" { return false }
         if inode > 0 && inode != s.inode { let _ = sql"UPDATE files SET inode = $inode WHERE id = ${s.id}".exec()? }
         if s.once != 0 {
@@ -452,7 +453,7 @@ pub fn finish(id: i64, status: str, reason: str, path: str, size: i64, seen: i64
     let now = now_s()
     // Looked up first, because a DELETE with both conditions reads the whole table.
     if sql"SELECT id FROM files WHERE path = $path".scalar_opt<i64>()? is .Some(other) { if other != id { let _ = sql"DELETE FROM files WHERE id = $other".exec()? } }
-    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = $seen, mtime_seen = $mtime, inode = CASE WHEN $inode = 0 THEN inode ELSE $inode END, finished = $now, crashes = 0 WHERE id = $id".exec()?
+    let _ = sql"UPDATE files SET status = $status, reason = $reason, path = $path, size_after = $size, size_seen = CASE WHEN $reason = $FILE_GONE THEN size_seen ELSE $seen END, mtime_seen = CASE WHEN $reason = $FILE_GONE THEN mtime_seen ELSE $mtime END, inode = CASE WHEN $inode = 0 THEN inode ELSE $inode END, finished = $now, crashes = 0 WHERE id = $id".exec()?
 }
 
 /// After a crash or power cut, whatever was being processed goes back in the queue. A file that was

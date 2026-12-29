@@ -35,12 +35,10 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
     let queued: u64 = 0
     let parts = parts_of(l)
     let found: Vec<Found> = []
-    let shared = linked_targets()?
+    let linked = linked_targets()?
     let owned = owned_below(no_slash(l.path))?
     // What is there before a library that only takes new files is noted as such, although it still seeds.
-    let before = l.only_new && l.first_look
-    let adopted = if before { adopted_targets()? } else { Set.new<str>() }
-    let unsure = !before && waits_for_torrents(l)?
+    let unsure = !(l.only_new && l.first_look) && waits_for_torrents(l)?
     // One folder at a time, so a large library is never in memory as a whole. Links and hidden names
     // are skipped, so a loop cannot happen.
     let dirs: Vec<str> = [l.path.clone()]
@@ -48,8 +46,6 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
         let dir = dirs.pop() ?? ""
         let items = if l.folders { folders_in(dir) } else { files_and_folders(dir, mut dirs) }
         for path in items {
-            // Still seeding: a flow would only make a second copy.
-            if shared.contains(path) && !(before && adopted.contains(path)) || (l.folders && shared.items_view().to_vec().any({ s => inside(s, path) })) { continue }
             if is_owned(owned, path, no_slash(l.path)) || (l.folders && owned.items_view().to_vec().any({ s => inside(s, path) })) { continue }
             // The app's own folders may sit inside a library.
             if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(path, x) }) { continue }
@@ -61,6 +57,7 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
             if x.size == 0 || now_s() - x.mtime < l.settle_s { continue }
             // A torrent nobody has seen yet may still seed it.
             if unsure && !l.folders && x.mark.names > 1 { continue }
+            x.linked = if l.folders { linked.items_view().to_vec().any({ s => inside(s, path) }) } else { linked.contains(path) }
             found.push(x)
             if found.len() >= 200 {
                 queued += offer_all(l, found)?
@@ -70,7 +67,7 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
     }
     queued += offer_all(l, found)?
     // Some have another name now, which says what they are.
-    if sql"SELECT 1 FROM items WHERE library_id = ${l.id} AND mtime = 0 LIMIT 1".scalar_opt<i64>()?.is_some() { Jobs.ask_look() }
+    if sql"SELECT 1 FROM items WHERE library_id = ${l.id} AND mtime = $LOOK_AGAIN LIMIT 1".scalar_opt<i64>()?.is_some() { Jobs.ask_look() }
     // An unreadable folder has shown nothing yet.
     if l.waiting && !Jobs.stopping() { nothing_waits(l)? }
     if l.first_look && !Jobs.stopping() && (try { std.sys.Fs.list(l.path)?; true } catch { _ => false }) { looked(l)? }
@@ -111,10 +108,12 @@ fn offer_each(given: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs
     let torrents = if first { torrent_targets()? } else { Set.new<str>() }
     for x in all {
         let known = sql"SELECT 1 FROM files WHERE path = ${x.path}".scalar_opt<i64>()?.is_some()
+        // Still seeding: a flow would only make a second copy.
+        if x.linked && still_seeds(l, x, first)? { continue }
         // A file that merely got another name or folder keeps its place, instead of passing for new.
         if !known && follow_file(l, x)? { continue }
-        // Asked again here: the list the scan began with does not know a name that was given since.
-        if (!known || x.mark.names > 1) && still_seeds(l, x, first)? { continue }
+        // A name that was given since the scan began, or that nobody knew.
+        if !x.linked && (!known || x.mark.names > 1 && !l.folders) && still_seeds(l, x, first)? { continue }
         if offer(l, x.path, x.size, x.mtime, first && !torrents.contains(x.path), x.mark.inode)? { n += 1 }
     }
     n
