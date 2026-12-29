@@ -79,7 +79,7 @@ fn read_library(req: http.Request) -> Library needs { sql.Db, std.sys.Fs } fails
         let overlap = download_trouble(l.path)?
         if !overlap.is_empty() { fail BadInput { message: overlap } }
     }
-    if l.settle_s < 0 || l.scan_s < 1 { fail bad("the times must be positive") }
+    if !sound_times(l) { fail bad("the times must be positive, and at most a year") }
     let wrong = check_schedule(l.schedule)
     if !wrong.is_empty() { fail BadInput { message: wrong } }
     if l.kind.is_empty() { l.kind = kind_by(l.extensions) }
@@ -106,6 +106,7 @@ fn read_task(req: http.Request) -> TaskRow fails { BadInput } {
     if !list_has("every,daily,file_done,file_failed,webhook,manual", t.trigger) { fail bad("unknown trigger ${t.trigger}") }
     if !list_has("sh,bash,python3,node", t.language) { fail bad("unknown language ${t.language}") }
     if t.trigger == "every" && t.minutes < 1 { fail bad("it can run at most once a minute") }
+    if t.minutes > YEAR_M { fail bad("it has to run at least once a year") }
     if t.trigger == "daily" && (t.minutes < 0 || t.minutes > 1439) { fail bad("the time of day is not valid") }
     t
 }
@@ -148,6 +149,7 @@ fn read_torrent_settings(req: http.Request) -> TorrentSettings needs { sql.Db, s
     // Looking up titles needs no qBittorrent. Untouched, the address is http:// and nothing more.
     if (s.enabled || !list_has("http://,https://", s.url) && !s.url.is_empty()) && !qb_address_ok(s.url) { fail bad("Enter the full qBittorrent address including http:// or https:// and a host.") }
     if s.minutes < 1 { fail bad("it can check at most once a minute") }
+    if s.minutes > YEAR_M { fail bad("it has to check at least once a year") }
     // Where torrents go, how long they seed and what happens then is up to the libraries.
     s = TorrentSettings { shelves: [], listed: true, movies: "", shows: "", rules: [], remove: false, drop_extras: false, ..s }
     if !s.map_to.is_empty() && (!s.map_to.starts_with("/") || !exists(s.map_to)) { fail bad("the folder ${s.map_to} does not exist on this server. Give its full path, as BloodFlow sees it, such as /media/downloads") }

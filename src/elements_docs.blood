@@ -398,7 +398,7 @@ pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "image.read_date" => {
             let t = boxed_text("exiftool", "libimage-exiftool-perl", ["-s3", "-d", "%Y-%m-%d %H:%M:%S", "-DateTimeOriginal", "-CreateDate", r.working.clone()], r.place(), 60)?.lines().get(0) ?? ""
-            if t.len() < 19 || t.starts_with("0000") { 2 } else {
+            if t.starts_with("0000") || !matches_text("^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}", t)? { 2 } else {
                 for x in [("photo.Date", t.clone()), ("photo.Year", t[0..4].clone()), ("photo.Month", t[5..7].clone()), ("photo.Day", t[8..10].clone())] { r.vars.insert(x.0.clone(), x.1.clone()) }
                 1
             }

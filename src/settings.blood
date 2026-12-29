@@ -23,6 +23,10 @@ pub fn write_settings(s: Settings) needs { sql.Db } fails { sql.Error } {
 }
 
 const DAY_S: i64 = 86_400
+const YEAR_M: i64 = 525_600
+
+/// Larger numbers would not fit in the sums that are made with them, and stop the server at every start.
+fn sound_times(l: Library) -> bool { l.settle_s >= 0 && l.scan_s >= 1 && std.num.max(l.settle_s, l.scan_s) <= YEAR_M * 60 }
 
 /// `schedule` has one character per hour of the week, starting Monday 00:00 local time; `1` means
 /// the library may run. Anything that is not 168 characters long means always.

@@ -184,7 +184,7 @@ fn music(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monito
     r.vars.insert("music.Title", best.title.clone())
     r.vars.insert("music.Artist", names.clone())
     r.vars.insert("music.Album", if best.releases.is_empty() { "" } else { best.releases[0].title.clone() })
-    r.vars.insert("music.Year", if best.releases.is_empty() || best.releases[0].date.len() < 4 { "" } else { best.releases[0].date[0..4].clone() })
+    r.vars.insert("music.Year", if best.releases.is_empty() || year_of(best.releases[0].date) == 0 { "" } else { "${year_of(best.releases[0].date)}" })
     r.vars.insert("music.MusicBrainzId", best.id.clone())
     Monitor.log("found $names - ${best.title}")
     1

@@ -21,3 +21,18 @@ test "a flow that cannot run is refused" {
     assert check_flow(chain([node("a", "input.file", []), node("a", "tool.log", [])])).is_some()
     assert check_flow(hevc_flow()).is_none()
 }
+
+test "times too long to count with are refused" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        provide { WebApp(Folders.under(t.join("data")?), ""), http.Call.Loopback } {
+            let l = Library { name: "films", path: t.path(), flow_id: 0, kind: "films" }
+            for x in [Library { settle_s: std.i64.MAX, ..l.clone() }, Library { scan_s: std.i64.MAX, ..l.clone() }] { assert http.call(.Post, "/api/libraries", H, std.json.encode(x)).status == 422 }
+            assert http.call(.Post, "/api/libraries", H, std.json.encode(Library { settle_s: 86400, scan_s: 31_536_000, ..l.clone() })).status == 200
+            assert http.call(.Post, "/api/tasks", H, std.json.encode(TaskRow { name: "t", trigger: "every", minutes: std.i64.MAX, code: "true" })).status == 422
+            assert http.call(.Post, "/api/torrents/settings", H, std.json.encode(TorrentSettings { enabled: true, url: "http://127.0.0.1:1", minutes: std.i64.MAX })).status == 422
+        }
+    }
+}

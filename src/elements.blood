@@ -137,6 +137,9 @@ fn filled_in(given: Node, r: Run) -> Node fails { StepError } {
 /// Does one step and says which output to leave by. 0 ends the flow.
 pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Monitor } fails { StepError } {
     let n = filled_in(given, r)?
+    // Only these change the original for this flow, scripts and Radarr included. During any other step it is somebody else.
+    let ours = (n.kind.starts_with("file.") || n.kind.starts_with("arr.") || list_has("tool.script,tool.shared_script,tool.command,web.request", n.kind)) && r.known is .Some(x) && measure(r.original) == x
+    defer { if ours { r.known = .Some(measure(r.original)) } }
     match n.kind {
         "input.file" => 1,
         "input.video" => {
@@ -210,6 +213,7 @@ pub fn perform(given: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Proce
         },
         "file.replace" => {
             r.may_change(r.original)?
+            r.same_original()?
             let (at, kept) = replace_kept(r.working, r.original, r.trash, r.working.starts_with("${r.temp}/"))?
             r.working = at
             if !kept.is_empty() { r.kept = kept }
@@ -277,6 +281,7 @@ fn size_of(p: str) -> u64 needs { std.sys.Fs } fails { StepError } {
 /// Copies the working file to `to`. A file that is already there goes to the trash first.
 fn put_in_place(to: str, r: Run) needs { std.sys.Fs, Monitor } fails { StepError } {
     if to == r.working { fail step_error("$to is the file itself") }
+    if to == r.original { r.same_original()? }
     copy_checked(r.working, to, if exists(to) { to } else { "" }, r.trash)?
 }
 

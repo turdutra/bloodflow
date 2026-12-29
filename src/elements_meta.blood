@@ -106,7 +106,7 @@ pub fn meta_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
             let .Some(full) = get_json("${base(n)}/movie/${hits[0].id}", n.opt("token", ""), mut r)? else { return .Some(2) }
             let m = try { std.json.decode<TmdbMovie>(full)? } catch { _ => fail unreadable() }
             r.vars.insert("movie.Title", m.title.clone())
-            r.vars.insert("movie.Year", if m.release_date.len() >= 4 { m.release_date[0..4].clone() } else { "${g.year}" })
+            r.vars.insert("movie.Year", if year_of(m.release_date) > 0 { "${year_of(m.release_date)}" } else { "${g.year}" })
             r.vars.insert("movie.Overview", m.overview.clone())
             r.vars.insert("movie.OriginalLanguage", m.original_language.clone())
             r.vars.insert("movie.TmdbId", "${m.id}")

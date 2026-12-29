@@ -63,6 +63,8 @@ pub struct Run {
     kept: str,
     /// The kind of the step that failed last.
     failed_at: str,
+    /// Size and time of the original as this run knows it (see `Run.same_original`).
+    known: Option<(i64, i64)>,
 }
 
 /// Several steps ask about the same file; ffprobe runs again only when it is another one or has changed.
@@ -111,8 +113,14 @@ pub fn Run.new(file: str, library_root: str, temp: str, trash: str) -> Run {
         reads: [],
         later: 0,
         seen: .None, given: [], defaults: Map.new<str, str>(), used: false, finished: false, kept: "",
-        failed_at: "",
+        failed_at: "", known: .None,
     }
+}
+
+/// Refuses to touch another file that has come under the original's name since the run began, such as a better release:
+/// the result was made from the one before it.
+pub fn Run.same_original(r: Run) needs { std.sys.Fs } fails { StepError } {
+    if r.known is .Some(x) { if exists(r.original) && measure(r.original) != x { fail step_error("${r.original} was replaced or changed while it was worked on, so it is left as it is now") } }
 }
 
 /// Names with a meaning of their own in steps.

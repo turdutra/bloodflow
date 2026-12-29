@@ -69,6 +69,54 @@ test "interrupted work goes back in the queue" {
     }
 }
 
+/// Puts another file in the place of `path` when a flow logs `now`, as a program that fetches better releases does.
+layer SwapMonitor(path: str): Monitor needs { std.sys.Fs } {
+    fn log(line: str) {
+        if line != "now" { return }
+        std.sys.write_text("$path.new", "a better release") ?? ()
+        std.sys.Fs.rename("$path.new", path) ?? ()
+    }
+    fn progress(percent: f64) { let _ = percent }
+    fn cancelled() -> bool { false }
+    fn enter(kind: str) -> bool { !kind.is_empty() }
+    fn leave(kind: str) { let _ = kind.len() }
+}
+
+test "a better release that comes while the old one is converted stays, and has its own turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let film = t.join("lib/a.txt")?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let make = node("b", "tool.script", [("code", "echo made > $$BF_TEMP/x.txt; echo file:$$BF_TEMP/x.txt")])
+        let swap = node("c", "tool.log", [("text", "now")])
+        // Also when the flow leaves the file alone, or changes it itself before that.
+        for (flow, end, turns) in [
+            (chain([node("a", "input.file", []), make.clone(), swap.clone(), node("d", "file.replace", [])]), "queued", 1u64),
+            (chain([node("a", "input.file", []), make.clone(), swap.clone(), node("d", "file.delete_original", [])]), "queued", 1u64),
+            (chain([node("a", "input.file", []), make.clone(), swap.clone(), node("d", "file.move", [("to", t.join("lib")?), ("name", "a.txt")])]), "queued", 1u64),
+            (chain([node("a", "input.file", []), swap.clone()]), "done", 1u64),
+            (chain([node("a", "input.file", []), node("b", "tool.script", [("own_copy", "no"), ("code", "echo more >> $$BF_FILE")])]), "done", 0u64),
+            (chain([node("a", "input.file", []), make.clone(), node("c", "file.replace", []), Node { id: "e", ..make.clone() }, node("d", "file.replace", [])]), "done", 0u64),
+        ] {
+            put(t, ["lib/a.txt"])?
+            let l = set_up(t.join("lib")?, flow)?
+            let _ = sql"DELETE FROM files".exec()?
+            assert scan(l, f)? == 1
+            let .Some(file) = claim()? else { fail std.NotFound {} }
+            let r = Run.new(film, t.join("lib")?, t.join("run")?, t.join("trash")?)
+            let out = provide { SwapMonitor(film), NoFlows } { run_file(mut r, .Some(std.json.encode(flow))) }
+            assert out.status == end && (turns == 0 || std.sys.Fs.read_text(film)? == "a better release")
+            assert end != "queued" || out.reason == REPLACED && out.later > 0
+            record(file.id, out)?
+            // Waiting already, it is not counted as new. The scan notes what it is now, and that it may begin.
+            let _ = scan(l, f)?
+            assert files("queued")?.len() == turns && claim()?.is_some() == (turns > 0)
+        }
+    }
+}
+
 /// Two flows kept in memory for the tests below.
 layer TwoFlows: Flows {
     fn find(name: str) -> Option<Flow> {

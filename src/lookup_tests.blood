@@ -146,3 +146,12 @@ test "downloads of music and books are read, looked up, and wait when nothing is
         assert run_search(SearchAsk { how: "book", title: "Twice", year: 0 }, torrent_settings()?, f).contains("B Two")
     }
 }
+
+test "a date in letters is no year, and stops nothing" {
+    // Four bytes end in the middle of a letter here.
+    for x in ["平成20年", "２０２０", "abcé", "19", ""] { assert year_of(x) == 0 }
+    let tags = Map.new<str, str>()
+    tags.insert("date", "昭和55年")
+    tags.insert("year", "1980-05-01")
+    assert name_item("music", "/m", "/m/Album/01.flac", tags).year == 1980
+}

@@ -109,6 +109,7 @@ pub fn file_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys
         },
         "file.delete_original" => {
             r.may_change(r.original)?
+            r.same_original()?
             Monitor.log("original kept at ${keep_in_trash(r.original, r.trash)?}")
             try { std.sys.Fs.remove(r.original)? } catch { e => fail io_step(e, "could not remove the original") }
             1

@@ -113,12 +113,23 @@ fn entry_files(root: str, name: str) -> Vec<TorrentFile> needs { std.sys.Fs } fa
     out
 }
 
+/// Whether a folder is the one with this number or lies in it, also through a link or a second mount.
+fn lies_in(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let at = real_folder(path)
+    while !folder.is_empty() && at.len() > 1 {
+        if folder_id(at) == folder { return true }
+        at = parent_dir(at)
+    }
+    false
+}
+
 /// Why this library must not be tidied at all, or nothing.
 pub fn tidy_trouble(root: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if root.is_empty() { return "choose the library folder in the torrent settings" }
     if !exists(root) { return "the library folder $root does not exist" }
-    let real = std.path.normalize(root)
-    for f in torrent_folders()? { if f == real || f.starts_with("$real/") { return "qBittorrent saves torrents in $f. Renaming files there would break them, so this library cannot be tidied" } }
+    if !in_reach(root) { return "the library folder $root is empty. If its disk is away, look again when it is back" }
+    let (real, mine) = (std.path.normalize(root), folder_id(root))
+    for f in torrent_folders()? { if inside(f, real) || lies_in(f, mine) { return "qBittorrent saves torrents in $f. Renaming files there would break them, so this library cannot be tidied" } }
     ""
 }
 
@@ -168,6 +179,7 @@ fn told_title(s: TorrentSettings, kind: str, root: str, files: Vec<TorrentFile>)
 
 /// Looks through one library and stores a preview for each entry.
 pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+    settle_tidy()?
     let s = torrent_settings()?
     let base = library_for(kind, s)
     if shelf(kind, s) is .Some(x) { if list_has(WORKS, x.how) {
@@ -454,6 +466,29 @@ pub fn apply_tidy(hash: str, plan: Plan, root: str) -> u64 needs { sql.Db, std.s
     done
 }
 
+/// Entries whose renaming was stopped half way, by a crash or a write that failed: their files go back, so that they can be
+/// renamed as a whole. Until then a file may have both names, and an entry without its old folder would never be looked at.
+/// If only the note was missing that all was done, that is made up for.
+pub fn settle_tidy() needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    for x in sql"SELECT hash AS a, folder AS b FROM torrents WHERE origin = 'lib' AND status <> 'linked' AND hash IN (SELECT hash FROM tidy_moves)".query_as<Pair>()? {
+        let moves = moves_of(x.a)?
+        if moves.len() == planned_moves(x.a)? && moves.all({ m => !exists(m.source) && file_id(m.target) is .Some(b) && b.inode == m.inode }) {
+            for m in moves { move_record(m.source, m.target)? }
+            set_status(x.a, "linked", renamed_note(moves.len()), false)?
+            continue
+        }
+        if undo_tidy(x.a, x.b)?.is_empty() { set_status(x.a, "ready", "", false)? } else { set_status(x.a, "linked", "renaming was interrupted; undo puts the names back", false)? }
+    }
+}
+
+fn planned_moves(hash: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = torrent(hash)? else { return 0 }
+    let p = try { std.json.decode<Plan>(t.plan)? } catch { _ => return 0 }
+    p.links.filter({ l => l.from != l.to }).len()
+}
+
+fn renamed_note(files: u64) -> str { if files == 1 { "1 file was renamed" } else { "$files files were renamed" } }
+
 /// Puts old names back, newest first. Returns what had to stay and why.
 pub fn undo_tidy(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
     let kept: Vec<str> = []
@@ -472,7 +507,8 @@ pub fn undo_tidy(hash: str, root: str) -> Vec<str> needs { sql.Db, std.sys.Fs, s
         else if exists(m.source) { "${m.source} is taken again, so ${m.target} stays" }
         else if new is .Some(b) { rename_new(m.target, m.source, b) } else { "${m.target} is gone" }
         if why.is_empty() {
-            move_record(m.target, m.source)?
+            // Another file may have the new name by now, and keeps what is noted about it.
+            if !exists(m.target) { move_record(m.target, m.source)? }
             let _ = sql"DELETE FROM tidy_moves WHERE id = ${m.id}".exec()?
             drop_empty(m.target, root)
         } else { kept.push(why) }

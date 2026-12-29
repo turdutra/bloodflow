@@ -50,6 +50,11 @@ test "a backup brings everything back, switched off, and twice changes nothing" 
         assert check_backup(b) == ""
         assert !check_backup(Backup { app: "x", ..b.clone() }).is_empty()
         assert !check_backup(Backup { flows: [], ..b.clone() }).is_empty()
+        // Numbers that would stop the server at every start.
+        let x = b.libraries[0].clone()
+        assert !check_backup(Backup { libraries: [BackupLibrary { library: Library { settle_s: std.i64.MAX, ..x.library.clone() }, ..x.clone() }], ..b.clone() }).is_empty()
+        assert !check_backup(Backup { tasks: [TaskRow { minutes: std.i64.MAX, ..b.tasks[0].clone() }], ..b.clone() }).is_empty()
+        assert !check_backup(Backup { torrents: .Some(TorrentSettings { minutes: std.i64.MAX }), ..b.clone() }).is_empty()
         assert !check_backup(Backup { flows: [NamedFlow { name: "f", doc: "{\"nodes\":[],\"edges\":[]}" }], ..b.clone() }).is_empty()
         provide { sql.sqlite.Memory } {
             let _ = sql.migrate(migrations())?

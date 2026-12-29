@@ -150,3 +150,78 @@ test "without TMDb the entries that need nothing from it are still found, and a 
         }
     }
 }
+
+test "renaming that was stopped half way is put back, and can be done again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let (id, kind) = tidy_library(t, "films", ["a 2001 $T/x.mkv", "b 2002 $T/x.mkv", "b 2002 $T/x.srt", "c 2003 $T/x.mkv"])?
+        let _ = check_library(kind, f)?
+        // Everything has its new name, and only the note is missing. The old folder is gone, so no look would come by it.
+        let a = lib_row("a 2001 $T")?
+        assert apply_tidy(a.hash, std.json.decode<Plan>(a.plan)?, a.folder)? == 1
+        // Between the new name and the old one a file has both.
+        let b = lib_row("b 2002 $T")?
+        let (old, new) = (t.join("films/b 2002 $T/x.mkv")?, t.join("films/b (2002) $T/b (2002) $T.mkv")?)
+        std.sys.Fs.make_dir_all(parent_dir(new))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(old), std.path.OsPath.from_str(new))?
+        let _ = sql"INSERT INTO tidy_moves(hash, source, target, dev, inode, made) VALUES(${b.hash}, $old, $new, 0, ${mark_of(old).inode}, 1)".exec()?
+        // One that is finished stays as it is.
+        assert link_torrent(lib_row("c 2003 $T")?.hash, torrent_settings()?)?
+        settle_tidy()?
+        assert !exists(t.join("films/a 2001 $T/x.mkv")?) && exists(t.join("films/a (2001) $T/a (2001) $T.mkv")?) && exists(old) && !exists(parent_dir(new)) && exists(t.join("films/c (2003) $T")?)
+        assert said_of(id)? == "b 2002 $T: ready\na 2001 $T: linked, 1 file was renamed\nc 2003 $T: linked, 1 file was renamed"
+        assert tidy_all(id, TidyAsk { all: true })? == 1 && tidy_all(id, TidyAsk { undo: true, all: true })? == 3
+        assert exists(t.join("films/a 2001 $T/x.mkv")?) && exists(t.join("films/b 2002 $T/x.srt")?)
+    }
+}
+
+test "undoing leaves another file under the new name alone, and what is noted about it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let flow = save_flow(FlowRow { name: "f", doc: "{}" })?
+        put(t, ["films/a 2001 $T/x.mkv"])?
+        let id = save_library(Library { name: "films", path: t.join("films")?, flow_id: flow, settle_s: 0, kind: "films", extensions: "mkv" })?
+        let _ = check_library(own_shelves(as_saved(id)?)[0].id, f)?
+        assert tidy_all(id, TidyAsk { all: true })? == 1
+        // Someone puts the old name back by hand, and another release comes under the new one.
+        let (old, new) = (t.join("films/a 2001 $T/x.mkv")?, t.join("films/a (2001) $T/a (2001) $T.mkv")?)
+        rename_to(new, old)?
+        write_file(new, "another release")?
+        assert scan(as_saved(id)?, f)? == 2
+        let _ = sql"UPDATE files SET status = 'done'".exec()?
+        assert tidy_all(id, TidyAsk { undo: true, all: true })? == 1
+        assert queue_now()? == "a (2001) $T.mkv=done, x.mkv=done" && scan(as_saved(id)?, f)? == 0
+    }
+}
+
+test "downloads are not tidied by another way to their folder, and a disk that is away forgets nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        put(t, ["dl/films/a 2001 $T/x.mkv"])?
+        std.sys.Fs.symlink(t.join("dl/films")?, t.join("linked")?)?
+        store(TorrentRow { hash: "h", name: "h", labels: "", kind: "", status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: 1, folder: t.join("dl/films")? })?
+        assert tidy_trouble(t.join("linked")?)?.contains("qBittorrent saves torrents") && tidy_trouble(t.join("dl")?)?.contains("qBittorrent saves torrents")
+
+        let (id, kind) = tidy_library(t, "films", ["a 2001 $T/x.mkv"])?
+        let _ = check_library(kind, f)?
+        assert tidy_all(id, TidyAsk { all: true })? == 1 && tidy_all(id, TidyAsk { undo: true, all: true })? == 1
+        let _ = sql"UPDATE torrents SET checked = checked - 10".exec()?
+        std.sys.Fs.rename(t.join("films")?, t.join("away")?)?
+        std.sys.Fs.make_dir_all(t.join("films")?)?
+        let why = try { "${check_library(kind, f)?}" } catch { StepError { message } => message.clone(), _ => ? }
+        assert why.contains("is empty")
+        std.sys.Fs.remove(t.join("films")?)?
+        std.sys.Fs.rename(t.join("away")?, t.join("films")?)?
+        let _ = check_library(kind, f)?
+        assert tidy_page(id, "", "", Tidying {})?.held == 1 && tidy_all(id, TidyAsk { all: true })? == 0
+    }
+}

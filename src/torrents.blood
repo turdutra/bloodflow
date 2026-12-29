@@ -474,7 +474,8 @@ fn identify_unless(g: Guess, tv: bool, s: TorrentSettings, folder: str, mut down
     if keep.tmdb.is_empty() { (keep, NOT_SURE) } else { (keep, "") }
 }
 
-fn year_of(date: str) -> u64 { if date.len() >= 4 { std.num.parse_u64(date[0..4].clone()) ?? 0 } else { 0 } }
+/// Dates come from tags and services, and may be any text: `平成20年` has no fourth byte to cut at.
+fn year_of(date: str) -> u64 { if date.len() >= 4 && date.is_char_boundary(4) { std.num.parse_u64(date[0..4].clone()) ?? 0 } else { 0 } }
 
 /// Only an exact title counts, and only when the year agrees or nothing else shares the title.
 pub fn sure_match(g: Guess, found: Vec<(Match, str)>) -> Option<Match> {
@@ -786,7 +787,7 @@ pub fn link_torrent(hash: str, s: TorrentSettings) -> bool needs { sql.Db, std.s
         // Another entry may have brought a poster of its own there since the preview.
         let now = if t.origin == "lib" { without_doubles(p, t.folder) } else { p.clone() }
         let n = if t.origin == "lib" { apply_tidy(hash, now, t.folder)? } else { link_plan(hash, p, t.folder, root)? }
-        if t.origin == "lib" { (true, "${if n == 1 { "1 file was renamed" } else { "$n files were renamed" }}${stayed(now)}") } else { (true, if n == 1 { "1 file is in the library" } else { "$n files are in the library" }) }
+        if t.origin == "lib" { (true, "${renamed_note(n)}${stayed(now)}") } else { (true, if n == 1 { "1 file is in the library" } else { "$n files are in the library" }) }
     } catch {
         StepError { message } => (false, message.clone()),
         _ => ?,

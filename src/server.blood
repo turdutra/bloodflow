@@ -177,6 +177,9 @@ pub fn work_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
     }
 }
 
+/// A film that was replaced by another release while it was converted waits under this reason.
+const REPLACED: str = "another file came in its place while it was worked on. That one stays, and has its turn in a few minutes"
+
 /// A run that found nothing to work on.
 const FILE_GONE: str = "the file is gone"
 
@@ -208,7 +211,10 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
         let parsed: Option<Flow> = try { .Some(std.json.decode<Flow>(text)?) } catch { _ => .None }
         if !exists(path) { .Failed { reason: FILE_GONE } }
         else if (try { std.sys.Fs.make_dir_all(r.temp)?; true } catch { _ => false }) == false { .Failed { reason: "could not make the temp folder" } }
-        else if parsed is .Some(flow) { run_flow(flow, mut r) }
+        else if parsed is .Some(flow) {
+            if !is_folder(path) { r.known = .Some(measure(path)) }
+            run_flow(flow, mut r)
+        }
         else { .Failed { reason: "the flow could not be read" } }
     } else { .Failed { reason: "there is no flow to run" } }
     let (status, reason) = match end {
@@ -221,11 +227,19 @@ pub fn run_file(mut r: Run, doc: Option<str>) -> RunResult needs { std.sys.Fs, s
     // The work folder is gone in a moment, so nothing in it can be.
     let at = if exists(path) || r.working.starts_with("${r.temp}/") { path } else { r.working.clone() }
     let (seen, mtime) = stat_pair(at)
+    // Another file has its name now. Noted as it was before, the new one counts as changed, and gets its turn.
+    let replaced = at == path && seen > 0 && r.known is .Some(x) && x != (seen, mtime)
+    if replaced && r.known is .Some(x) {
+        seen = x.0
+        mtime = x.1
+    }
     let inode = mark_of(at).inode
     // A result that went nowhere, for example because it was not smaller, is thrown away with the work folder.
     let dropped = r.working.starts_with("${r.temp}/") && !r.used && exists(path)
     let (size, _) = stat_pair(if dropped { path } else { r.working.clone() })
     for x in [r.temp.clone(), "${r.temp}-private"] { std.sys.Fs.remove_tree(x) ?? () }
+    // That is nobody's failure, and three of them must not stop a library that gets better releases.
+    if replaced && status == "failed" { return RunResult { status: "queued", reason: REPLACED, at, size, seen, mtime, inode, props: kept_props(r), later: 5 } }
     // Asked to come back: neither done nor failed, and nothing to report yet.
     if status == "done" && r.later > 0 { return RunResult { status: "queued", reason: "waiting to try again", at, size, seen, mtime, inode, props: kept_props(r), later: r.later } }
     let kept = if status == "done" && !r.kept.is_empty() && exists(r.kept) { std.json.encode(KeptOriginal { from: path.clone(), at: r.kept.clone() }) } else { "" }
