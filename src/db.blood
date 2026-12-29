@@ -385,9 +385,15 @@ pub fn torrent_targets() -> Set<str> needs { sql.Db } fails { sql.Error } {
 
 /// Queues a file the first time it is seen, and again when it has changed since it was handled. With
 /// `leave`, a file seen for the first time is only noted.
-pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false, inode: i64 = 0) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn offer(l: Library, path: str, size: i64, mtime: i64, leave: bool = false, inode: i64 = 0) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } { offer_known(l, path, size, mtime, leave, inode, seen_file(path)?)? }
+
+/// What the queue knows of a name.
+fn seen_file(path: str) -> Option<Seen> needs { sql.Db } fails { sql.Error } { sql"SELECT id, status, size_seen, mtime_seen, once, back, inode, reason FROM files WHERE path = $path".query_opt<Seen>()? }
+
+/// The same, with what the queue knows of this name at this moment.
+fn offer_known(l: Library, path: str, size: i64, mtime: i64, leave: bool, inode: i64, before: Option<Seen>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
-    if sql"SELECT id, status, size_seen, mtime_seen, once, back, inode, reason FROM files WHERE path = $path".query_opt<Seen>()? is .Some(s) {
+    if before is .Some(s) {
         // One that was gone when its turn came, and is back, or has another name now, has not had its turn.
         let same = s.size_seen == size && s.mtime_seen == mtime && !(s.status == "failed" && s.reason == FILE_GONE)
         if s.status == "processing" { return false }

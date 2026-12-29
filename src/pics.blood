@@ -51,9 +51,26 @@ pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
     }
 }
 
-/// What has no picture yet, the oldest last. One file speaks for each film, series or album.
-fn without_picture(most: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    [r.id for r in sql"SELECT m.id AS id FROM (SELECT min(o.id) AS first FROM items o GROUP BY o.library_id, o.grp) g JOIN items m ON m.id = g.first WHERE m.pic = 0 ORDER BY m.id DESC LIMIT $most".query_as<RowId>()?]
+@derive(sql.Row) struct Bare { id: i64, library_id: i64, grp: str }
+
+/// What has no picture yet, the oldest last. One file speaks for each film, series or album, and the others never get
+/// one. This is asked again and again, so it goes through those without a picture in parts: the database would hold every
+/// group of every library in memory to answer it in one go, which took 100 MB with 50,000 photos.
+fn without_picture(most: u64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    let known = Set.new<str>()
+    let last: i64 = std.i64.MAX
+    loop {
+        let rows = sql"SELECT id, library_id, grp FROM items INDEXED BY items_without_picture WHERE pic = 0 AND id < $last ORDER BY id DESC LIMIT 5000".query_as<Bare>()?
+        if rows.is_empty() { return out }
+        for x in rows {
+            last = x.id
+            if !known.insert("${x.library_id} ${x.grp}") { continue }
+            let first = sql"SELECT id, pic FROM items WHERE library_id = ${x.library_id} AND grp = ${x.grp} ORDER BY id LIMIT 1".query_opt<PicState>()?
+            if first is .Some(y) { if y.pic == 0 { out.push(y.id) } }
+            if out.len() >= most { return out }
+        }
+    }
 }
 
 /// Makes one picture and notes it: its time, or -1 when there is nothing to show, and -2 when that may change.

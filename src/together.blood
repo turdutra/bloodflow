@@ -60,7 +60,7 @@ fn parts_of_show(l: Library, grp: str, all: Vec<Item>) -> Vec<PartOf> needs { sq
 /// The file whose folder says how a show looks: not one of a part that was put there.
 fn speaks_for(l: Library, x: Item) -> Item needs { sql.Db } fails { sql.Error } {
     if l.kind != "series" || joined_into(l.id, x.grp)?.is_empty() { return x.clone() }
-    for y in items_in(l.id, [x.grp.clone()])? { if own_name(l, y.path, Map.new<str, str>())?.grp == x.grp { return y.clone() } }
+    for y in items_in(l.id, x.grp)? { if own_name(l, y.path, Map.new<str, str>())?.grp == x.grp { return y.clone() } }
     x.clone()
 }
 
@@ -80,7 +80,7 @@ fn put_in(id: i64, into: i64) -> str needs { sql.Db } fails { sql.Error } {
     if x.grp == y.grp { return "these are one show already" }
     let to = Joined { into: y.grp.clone(), title: y.title.clone(), year: y.year, tmdb: y.tmdb.clone() }
     // Its own title is noted, so that taking back a correction there counts here too.
-    for z in items_in(l.id, [y.grp.clone()])? {
+    for z in items_in(l.id, y.grp)? {
         let n = own_name(l, z.path, Map.new<str, str>())?
         if n.grp != y.grp { continue }
         to = Joined { title: n.title.clone(), year: n.year, tmdb: n.tmdb.clone(), ..to.clone() }
@@ -111,7 +111,7 @@ fn split_off(id: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
     let key = join_key(l.id, from)
     let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
     let told = title_fix(l.id, from)?
-    for y in items_in(l.id, [x.grp.clone()])? {
+    for y in items_in(l.id, x.grp)? {
         let n = own_name(l, y.path, Map.new<str, str>())?
         if n.grp != from { continue }
         let m = told ?? Match { title: n.title.clone(), year: n.year.to_u64(), tmdb: n.tmdb.clone() }

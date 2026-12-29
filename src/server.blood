@@ -46,7 +46,7 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
         let dir = dirs.pop() ?? ""
         let items = if l.folders { folders_in(dir) } else { files_and_folders(dir, mut dirs) }
         for path in items {
-            if is_owned(owned, path, no_slash(l.path)) || (l.folders && owned.items_view().to_vec().any({ s => inside(s, path) })) { continue }
+            if is_owned(owned, path, no_slash(l.path)) || (l.folders && owned.items_view().any({ s => inside(s, path) })) { continue }
             // The app's own folders may sit inside a library.
             if [f.data.clone(), f.temp.clone(), f.trash.clone()].any({ x => inside(path, x) }) { continue }
             // A list without a flow only shows its files.
@@ -57,7 +57,7 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
             if x.size == 0 || now_s() - x.mtime < l.settle_s { continue }
             // A torrent nobody has seen yet may still seed it.
             if unsure && !l.folders && x.mark.names > 1 { continue }
-            x.linked = if l.folders { linked.items_view().to_vec().any({ s => inside(s, path) }) } else { linked.contains(path) }
+            x.linked = if l.folders { linked.items_view().any({ s => inside(s, path) }) } else { linked.contains(path) }
             found.push(x)
             if found.len() >= 200 {
                 queued += offer_all(l, found)?
@@ -107,14 +107,18 @@ fn offer_each(given: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs
     let first = l.only_new && l.first_look
     let torrents = if first { torrent_targets()? } else { Set.new<str>() }
     for x in all {
-        let known = sql"SELECT 1 FROM files WHERE path = ${x.path}".scalar_opt<i64>()?.is_some()
+        let row = seen_file(x.path)?
+        let known = row.is_some()
         // Still seeding: a flow would only make a second copy.
         if x.linked && still_seeds(l, x, first)? { continue }
         // A file that merely got another name or folder keeps its place, instead of passing for new.
-        if !known && follow_file(l, x)? { continue }
+        if !known {
+            if follow_file(l, x)? { continue }
+            row = seen_file(x.path)?
+        }
         // A name that was given since the scan began, or that nobody knew.
         if !x.linked && (!known || x.mark.names > 1 && !l.folders) && still_seeds(l, x, first)? { continue }
-        if offer(l, x.path, x.size, x.mtime, first && !torrents.contains(x.path), x.mark.inode)? { n += 1 }
+        if offer_known(l, x.path, x.size, x.mtime, first && !torrents.contains(x.path), x.mark.inode, row)? { n += 1 }
     }
     n
 }

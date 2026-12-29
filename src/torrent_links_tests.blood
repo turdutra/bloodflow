@@ -237,3 +237,23 @@ test "a doubtful torrent is searched for, corrected, linked, and the show is rem
         assert again.title == "Show Name"
     }
 }
+
+test "only an empty folder is dropped, whatever has its name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        for x in ["empty", "full/deep", "target"] { std.sys.Fs.make_dir_all(t.join(x)?)? }
+        std.sys.write_text(t.join("full/a")?, "a")?
+        std.sys.write_text(t.join("file")?, "a")?
+        for x in [("target", "link"), ("file", "file link"), ("nowhere", "dead link")] { std.sys.Fs.symlink(t.join(x.0)?, t.join(x.1)?)? }
+        for x in ["full", "file", "link", "file link", "dead link", "gone"] {
+            assert !drop_folder(t.join(x)?)
+            assert exists(t.join(x)?) == (x != "gone")
+        }
+        assert drop_folder(t.join("empty")?) && !exists(t.join("empty")?)
+        // Upwards, but never the library itself.
+        std.sys.Fs.make_dir_all(t.join("lib/a/b")?)?
+        drop_empty(t.join("lib/a/b/film.mkv")?, t.join("lib")?)
+        assert !exists(t.join("lib/a")?) && exists(t.join("lib")?)
+    }
+}

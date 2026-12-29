@@ -118,7 +118,7 @@ pub fn tidy_trouble(root: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.E
     if root.is_empty() { return "choose the library folder in the torrent settings" }
     if !exists(root) { return "the library folder $root does not exist" }
     let real = std.path.normalize(root)
-    for f in torrent_guard()?.folders { if f == real || f.starts_with("$real/") { return "qBittorrent saves torrents in $f. Renaming files there would break them, so this library cannot be tidied" } }
+    for f in torrent_folders()? { if f == real || f.starts_with("$real/") { return "qBittorrent saves torrents in $f. Renaming files there would break them, so this library cannot be tidied" } }
     ""
 }
 
@@ -213,7 +213,7 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
         if Jobs.stopping() { return seen }
         seen += 1
         if seen % 10 == 1 { Jobs.tidying(Tidying { what: "look", kind: kind.clone(), seen, of: works.len() }) }
-        let all = items_in(l.id, [g.a.clone()])?
+        let all = items_in(l.id, g.a)?
         if all.is_empty() { continue }
         let lead = all[0].clone()
         for x in all { if lead.artist.is_empty() && !x.artist.is_empty() { lead = x.clone() } }
@@ -415,17 +415,10 @@ fn rename_new(from: str, to: str, id: FileId) -> str needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => "could not drop the old name $from" }
 }
 
-/// Drops folders that became empty, never the library itself. rmdir refuses anything else.
-fn drop_empty(dir_of: str, root: str) needs { std.sys.Process } {
+/// Drops folders that became empty, never the library itself.
+fn drop_empty(dir_of: str, root: str) needs { std.sys.Fs } {
     let dir = parent_dir(dir_of)
-    while dir.starts_with("$root/") {
-        let gone = try {
-            let _ = capture("rmdir", ["--", dir.clone()], 120)?
-            true
-        } catch { StepError { .. } => false }
-        if !gone { return }
-        dir = parent_dir(dir)
-    }
+    while dir.starts_with("$root/") && drop_folder(dir) { dir = parent_dir(dir) }
 }
 
 /// Renames one entry. If any file cannot be renamed, the ones already done are put back.

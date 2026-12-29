@@ -6,6 +6,8 @@ namespace bloodflow
 pub struct Load { cpu: i64, ram: i64, used: i64, total: i64 }
 
 const LOAD_EVERY_S: i64 = 5
+/// Looking at a large library or its page takes tens of MB for a moment. Without being asked, the C library keeps them.
+const GIVE_BACK_EVERY_S: i64 = 30
 /// Ten minutes.
 pub const LOADS_KEPT: u64 = 120
 
@@ -41,6 +43,7 @@ fn text_of(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std
 pub fn load_loop() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Jobs } {
     let (busy, all) = cpu_ticks(text_of("/proc/stat"))
     let next = now_s() + 1
+    let given_back = now_s()
     while !Jobs.stopping() {
         if now_s() >= next {
             let (b, a) = cpu_ticks(text_of("/proc/stat"))
@@ -49,6 +52,10 @@ pub fn load_loop() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Jobs } {
             busy = b
             all = a
             next = now_s() + LOAD_EVERY_S
+        }
+        if now_s() - given_back >= GIVE_BACK_EVERY_S {
+            let _ = std.mem.trim_heap()
+            given_back = now_s()
         }
         std.tasks.sleep(std.time.millis(300)) ?? ()
     }

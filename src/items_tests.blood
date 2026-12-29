@@ -79,7 +79,7 @@ test "a library that was removed while it was looked through can be added again"
         delete_library(one)?
         // The look that was going on stops, and what it had just opened is noted all the same.
         assert look_through(old, f)? == 0
-        assert look_at(old, "$lib/a.mkv", [])?
+        assert look_at(old, found_at("$lib/a.mkv"), [])?
         let two = save_library(Library { name: "films", path: lib.clone(), flow_id: 0, settle_s: 0, only_new: true })?
         assert two != one
         assert look_through(as_saved(two)?, f)? == 2 && found(ItemFilter { library: two })? == "a b"
@@ -177,5 +177,45 @@ test "a chosen flow that fails, or takes the server down, changes nothing for th
         let _ = ask_items(ItemAsk { flow: bad, ids: [film_of(film)?.id] })?
         make_film(film, "640x360", ["eng"], [])?
         assert scan(as_saved(id)?, f)? == 0 && spot(film)? == "queued $bad queued"
+    }
+}
+
+test "with several notes of one name, the first torrent counts everywhere" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let l = set_up("/nowhere", chain([node("a", "input.file", [])]))?
+        for x in [("a", 1i64), ("A", 2), ("b", 3)] { let _ = sql"INSERT INTO items(id, path, library_id, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, grp) VALUES(${x.1}, ${x.0}, ${l.id}, 1, 1, '', 0, 0, 0, '', 0, '', '', '', '', ${x.0}, 'g')".exec()? }
+        for x in [("t1", "linked", "", "one"), ("t2", "linked", "transcode", "waiting for its flow"), ("t3", "removed", "", "gone")] { let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, stage) VALUES(${x.0}, ${x.0}, '', 'k', ${x.1}, ${x.3}, '', 0, '', '', 0, ${x.2})".exec()? }
+        // The notes of the two names that differ only in their capitals lie between each other.
+        for x in [("t1", "a"), ("t2", "A"), ("t2", "a"), ("t1", "A"), ("t3", "b"), ("t1", "b")] { let _ = sql"INSERT INTO torrent_links(hash, source, target, dev, inode, made) VALUES(${x.0}, 's', ${x.1}, 0, 1, 0)".exec()? }
+        let all = items_in(l.id, "g")?
+        assert all.len() == 3
+        for x in [(1i64, "t1", SEEDS), (2, "t2", WAITS), (3, "", DONE)] {
+            let same = [all.find({ y => y.id == x.0 }) ?? all[0].clone(), item(x.0)? ?? all[0].clone()]
+            for y in same { assert y.id == x.0 && y.hash == x.1 && y.stage == x.2 }
+            let _ = sql"UPDATE items SET grp = 'g' || id WHERE id = ${x.0}".exec()?
+        }
+        let page = library_page(ItemFilter { library: l.id }, false)?
+        assert page.total == 3 && page.stages[SEEDS.to_u64()] == 1 && page.stages[WAITS.to_u64()] == 1 && page.stages[DONE.to_u64()] == 1
+        for x in [("t1", SEEDS), ("t2", WAITS)] { assert library_page(ItemFilter { library: l.id, stage: x.1 }, false)?.cards.len() == 1 }
+    }
+}
+
+test "photos noted together are all there, and one file of each group gets a picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        std.sys.Fs.make_dir_all(t.join("lib/more")?)?
+        for i in 0u64..60 { std.sys.write_text(t.join(if i < 55 { "lib/$i.jpg" } else { "lib/more/$i.jpg" })?, "photo $i")? }
+        let id = save_library(Library { name: "photos", path: t.join("lib")?, flow_id: 0, settle_s: 0, extensions: "jpg", kind: "photos" })?
+        assert look_through(as_saved(id)?, f)? == 60 && look_through(as_saved(id)?, f)? == 0
+        assert sql"SELECT count(*) FROM items WHERE library_id = $id AND inode > 0 AND size > 0".scalar<i64>()? == 60
+        assert without_picture(500)?.len() == 60 && without_picture(7)?.len() == 7
+        // Three groups of twenty: the first has its picture, in the second only a later file has one, the third has none.
+        let first = sql"SELECT min(id) FROM items".scalar<i64>()?
+        let _ = sql"UPDATE items SET grp = 'g' || ((id - $first) / 20)".exec()?
+        let _ = sql"UPDATE items SET pic = 5 WHERE id = $first OR id = $first + 25".exec()?
+        assert without_picture(500)? == [first + 40, first + 20]
     }
 }

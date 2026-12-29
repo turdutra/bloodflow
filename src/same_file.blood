@@ -60,10 +60,16 @@ fn in_downloads(path: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Erro
     false
 }
 
+/// Whether a name was there before. All hard links to one file have its number, size and time. So when one of them goes,
+/// another one that was there beside it is not that one renamed.
+fn was_there(path: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM items WHERE path = $path".scalar_opt<i64>()?.is_some() || sql"SELECT 1 FROM torrent_links WHERE target = $path LIMIT 1".scalar_opt<i64>()?.is_some()
+}
+
 /// The name under which this file was known, if that name is gone.
 fn known_before(l: Library, x: Found) -> Option<Before> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let b = had_name(l, x)?
-    if b.is_some() && is_download(x.path)? { .None } else { b }
+    if b.is_some() && (was_there(x.path)? || is_download(x.path)?) { .None } else { b }
 }
 
 fn had_name(l: Library, x: Found) -> Option<Before> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -101,15 +107,16 @@ fn new_names(path: str) -> Vec<NewName> needs { sql.Db, std.sys.Fs } fails { sql
     let m = mark_of(path)
     if m.inode == 0 || m.names < 2 { return [] }
     let all = [k.clone() for k in sql"SELECT ${sql.unsafe_raw(LINK_COLS)} FROM torrent_links WHERE inode = ${m.inode} ORDER BY own DESC, id".query_as<LinkAt>()? if same_data(k.source, path)]
-    if all.is_empty() || is_download(path)? { return [] }
-    let seen = sql"SELECT 1 FROM items WHERE path = $path".scalar_opt<i64>()?.is_some()
-    let out: Vec<NewName> = []
+    // One for each torrent that has no note of this name. Usually there is none left, and the rest need not be asked.
     let done = Set.new<str>()
-    for k in all {
-        if !done.insert(k.hash.clone()) || all.any({ x => x.hash == k.hash && x.target == path }) { continue }
+    let open = [k.clone() for k in all if done.insert(k.hash.clone()) && !all.any({ x => x.hash == k.hash && x.target == path })]
+    if open.is_empty() || is_download(path)? { return [] }
+    let seen = was_there(path)?
+    let out: Vec<NewName> = []
+    for k in open {
         let gone: Option<LinkAt> = if seen { .None } else { all.find({ x => x.hash == k.hash && !exists(x.target) }) }
         if gone is .Some(x) { out.push(NewName.Renamed { link: x.clone() }) }
-        else if sql"SELECT 1 FROM torrents WHERE hash = ${k.hash} AND stage = 'transcode'".scalar_opt<i64>()?.is_none() { out.push(NewName.Foreign { link: k.clone() }) }
+        else if !may_convert(k.hash)? { out.push(NewName.Foreign { link: k.clone() }) }
     }
     out
 }
@@ -194,6 +201,16 @@ fn move_record(from: str, to: str, queue: bool = true) needs { sql.Db } fails { 
     let _ = sql"UPDATE files SET path = $to, gone = 0 WHERE id = $id".exec()?
 }
 
+/// Every note of this name or of this data. In two questions, because one with OR reads all links there are.
+fn links_like(path: str, inode: i64) -> Vec<LinkAt> needs { sql.Db } fails { sql.Error } {
+    let out = sql"SELECT ${sql.unsafe_raw(LINK_COLS)} FROM torrent_links WHERE target = $path".query_as<LinkAt>()?
+    if inode != 0 { for k in sql"SELECT ${sql.unsafe_raw(LINK_COLS)} FROM torrent_links WHERE inode = $inode".query_as<LinkAt>()? { if k.target != path { out.push(k.clone()) } } }
+    out
+}
+
+/// Whether a torrent has seeded enough, so that its library files may go through a flow.
+fn may_convert(hash: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT 1 FROM torrents WHERE hash = $hash AND stage = 'transcode'".scalar_opt<i64>()?.is_some() }
+
 /// Whether this data still seeds, under whatever name. A torrent's note of a name counts as long as its data is there, or
 /// what BloodFlow itself made of it: another release that took the name is a new file. What was `there` before its library
 /// is noted all the same, unless BloodFlow has put it there.
@@ -201,9 +218,9 @@ fn still_seeds(l: Library, x: Found, there: bool) -> bool needs { sql.Db, std.sy
     let ours: Option<bool> = .None
     for p in files_of_item(l, x) {
         let m = mark_of(p)
-        for k in sql"SELECT ${sql.unsafe_raw(LINK_COLS)} FROM torrent_links WHERE (target = $p OR inode = ${m.inode} AND inode <> 0) AND hash NOT IN (SELECT hash FROM torrents WHERE stage = 'transcode')".query_as<LinkAt>()? {
+        for k in links_like(p, m.inode)? {
             let here = k.target == p
-            if there && !(k.own && here) { continue }
+            if there && !(k.own && here) || may_convert(k.hash)? { continue }
             if here && k.inode == m.inode || same_data(k.source, p) { return true }
             if !here { continue }
             if ours.is_none() { ours = .Some(sql"SELECT 1 FROM files WHERE path = ${x.path} AND size_seen = ${x.size} AND mtime_seen = ${x.mtime}".scalar_opt<i64>()?.is_some()) }

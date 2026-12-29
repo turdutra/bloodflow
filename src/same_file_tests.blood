@@ -140,6 +140,7 @@ test "a file renamed while it waits or is worked on is handled once" {
         assert scan(as_saved(id)?, f)? == 0 && queue_now()? == "b.mkv=queued"
         let .Some(job) = claim()? else { fail std.NotFound {} }
         rename_to("$lib/b.mkv", "$lib/c.mkv")?
+        let _ = look_through(as_saved(id)?, f)?
         assert scan(as_saved(id)?, f)? == 0 && queue_now()? == "b.mkv=processing"
         // The worker finds nothing under the old name. Its place goes on under the new one, and no failure stays behind.
         process(job, f)?
@@ -263,7 +264,8 @@ test "a download is never taken for its library file, and never removed" {
         for x in [("all", t.path()), ("downloads", t.join("dl")?), ("another way", t.join("again")?)] {
             let all = save_library(Library { name: x.0.clone(), path: x.1.clone(), flow_id: as_saved(id)?.flow_id, settle_s: 0, kind: "films", extensions: "mkv" })?
             let _ = look_through(as_saved(all)?, f)?
-            let _ = scan(as_saved(all)?, f)?
+            // Nor is it converted while it seeds, although nobody has a note of these names.
+            assert scan(as_saved(all)?, f)? == 0
             assert target_of("h")? == film && exists(source) && exists(t.join("dl/cross.mkv")?)
             delete_library(all)?
         }
@@ -309,6 +311,15 @@ test "a name someone else gave to a download is never taken for BloodFlow's, and
                 let _ = look_through(l, f)?
             }
             assert target_of("h")? == ours && target_of("h", false)? == theirs
+            // Also when it has seeded enough, and theirs goes through the flow as a file of its own.
+            let _ = sql"UPDATE torrents SET stage = 'transcode'".exec()?
+            for l in libraries()? {
+                let _ = scan(l, f)?
+                let _ = look_through(l, f)?
+            }
+            assert target_of("h")? == ours && target_of("h", false)? == theirs && queue_now()? == "Radarr.mkv=queued"
+            let _ = sql"UPDATE torrents SET stage = ''".exec()?
+            let _ = sql"DELETE FROM files".exec()?
             assert undo_torrent("h", torrent_settings()?)? && exists(theirs) && exists(t.join("dl/film.mkv")?)
             assert scan(as_saved(other)?, f)? == 0 && queue_now()? == ""
         }
@@ -398,5 +409,23 @@ test "a file that was gone when its turn came waits again when it is back" {
         while Jobs.take_look() {}
         let _ = scan(as_saved(id)?, f)?
         assert !Jobs.take_look()
+    }
+}
+
+test "a name that was there before names were noted is not taken for a new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        let id = linked_film(t)?
+        let theirs = t.join("lib/Radarr.mkv")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(t.join("dl/film.mkv")?), std.path.OsPath.from_str(theirs))?
+        let _ = look_through(as_saved(id)?, f)?
+        // As an older version left it: the library shows the file, and no torrent has a note of it.
+        let _ = sql"DELETE FROM torrent_links WHERE own = 0".exec()?
+        std.sys.Fs.remove_tree(t.join("lib/Film")?)?
+        assert scan(as_saved(id)?, f)? == 0 && target_of("h")? == t.join("lib/Film/Film.mkv")? && target_of("h", false)? == theirs
+        assert undo_links("h", t.join("lib")?)?.is_empty() && exists(theirs)
     }
 }

@@ -873,11 +873,15 @@ pub fn run_search(ask: SearchAsk, s: TorrentSettings, f: Folders) -> str needs {
     std.json.encode(out)
 }
 
+/// The folders torrents were saved to.
+fn torrent_folders() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [std.path.normalize(t.target) for t in sql"SELECT DISTINCT folder AS target FROM torrents WHERE origin = 'qb' AND folder <> ''".query_as<TargetRow>()?]
+}
+
 /// What flows must not touch: the folders torrents were saved to, except the libraries themselves.
 pub fn torrent_guard() -> Guard needs { sql.Db } fails { sql.Error } {
     let s = torrent_settings()?
-    let folders: Vec<str> = []
-    for t in sql"SELECT DISTINCT folder AS target FROM torrents WHERE origin = 'qb' AND folder <> ''".query_as<TargetRow>()? { folders.push(std.path.normalize(t.target)) }
+    let folders = torrent_folders()?
     let except = [no_slash(x.folder) for x in shelves_of(s) if !x.folder.is_empty()]
     let owned: Vec<str> = []
     for l in except { owned_below(l)?.for_each({ x => owned.push(x.clone()) }) }

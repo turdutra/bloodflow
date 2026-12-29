@@ -77,6 +77,13 @@ fn flush(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
+/// Takes a folder away if nothing is in it, and says whether it did. Never by looking first: a file may arrive in between.
+/// With the slash at the end, Linux refuses anything that is not a folder, a link to one included.
+fn drop_folder(dir: str) -> bool needs { std.sys.Fs } { try {
+    std.sys.Fs.remove("$dir/")?
+    true
+} catch { _ => false } }
+
 /// A name in `dir` nothing uses yet.
 fn free_name(dir: str, name: str) -> str needs { std.sys.Fs } {
     let first = std.path.join(dir, name)
