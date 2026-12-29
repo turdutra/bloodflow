@@ -1,0 +1,70 @@
+namespace bloodflow
+
+/// A database that gives the same error to every question.
+layer Lost(why: sql.Error): sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail why }
+    fn exec_script(s: str) fails { sql.Error } { fail why }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { fail why }
+    fn commit(tx_id: u64) fails { sql.Error } { fail why }
+    fn rollback(tx_id: u64) fails { sql.Error } { fail why }
+}
+
+/// A database that is lost for `bad` questions in a row, then answers one with no rows, and so on.
+layer Back(bad: u64): sql.Db {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let n = asked.fetch_add(1, .Relaxed)
+        if n % (bad + 1) < bad { fail sql.Error.Transaction }
+        let none: Vec<sql.Record> = []
+        .Rows(sql.Rows { columns: [], items: none })
+    }
+    fn exec_script(s: str) fails { sql.Error } {}
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { 1 }
+    fn commit(tx_id: u64) fails { sql.Error } {}
+    fn rollback(tx_id: u64) fails { sql.Error } {}
+}
+
+test "a database that is lost is told from one that is busy" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        assert database_answers()
+    }
+    for x in [sql.Error.Transaction, sql.Error.Connection, sql.Error.Internal] { provide { Lost(x) } { assert !database_answers() } }
+    for x in [sql.Error.Busy, sql.Error.Timeout] { provide { Lost(x) } { assert database_answers() } }
+}
+
+/// Starts nothing. Ending the program would end the tests, so it is only noted.
+layer NoProcess: std.sys.Process needs { Jobs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: "" } }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { Jobs.torrent_note("ended with $code") }
+}
+
+test "a program that lost its database stops its work, and ends when that hangs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs } {
+        provide { Lost(.Transaction), NoProcess } { watch_loop(1) }
+        assert Jobs.broken() && Jobs.stopping()
+        assert Jobs.torrent_status() == "ended with 1"
+    }
+}
+
+test "a database that comes back in time ends nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveJobs } {
+        provide { Back(LOOKS - 1), NoProcess } {
+            scope {
+                let w = fork { watch_loop(1) }
+                std.tasks.sleep(std.time.millis(300)) ?? ()
+                Jobs.stop()
+                std.tasks.Task.join_ok(move w)
+            }
+        }
+        assert !Jobs.broken()
+        assert Jobs.torrent_status() == ""
+    }
+}

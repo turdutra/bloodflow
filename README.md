@@ -96,6 +96,7 @@ Lost your password? Set `BF_PASSWORD`, restart, log in with any name, give your 
 - **Use HTTPS**, through a reverse proxy, if others share your network. Passwords are readable otherwise.
 - **Keep `/data` private.** Keys for other services are stored there unencrypted.
 - **Backups:** BloodFlow copies its database once a day to `backups` in its data folder and keeps seven. To go back to one, stop BloodFlow, remove `bloodflow.db-wal`, and put the copy in place of `bloodflow.db`. Settings can also save everything you set up to one file, to move to another server.
+- **When the disk of `/data` is full**, BloodFlow can lose the connection to its database. It then ends by itself after half a minute, and Docker starts it again until there is room, because the compose file says `restart: unless-stopped`. Keep that line if you write your own. Conversions that were running begin again; one that finished in that half minute is converted a second time.
 - **On ZFS**, replacing a file right after an encode can pause for some seconds. It is waiting for the pool.
 - **The image has no Node.js**, so scripts can use `sh`, `bash` and `python3`.
 

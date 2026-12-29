@@ -852,6 +852,7 @@ pub layer WebApp(folders: Folders, password: str): http.App needs { sql.Db, Jobs
         let hook = req.route_id() == HOOK_ROUTE && req.method() is .Post && std.text.from_utf8_lossy(req.path()).starts_with("/hook/")
         try { guarded(req, folders, password, hook)? } catch {
             BadInput { message } => http.Response.text(422, message.clone()),
+            sql.Error.Transaction => http.Response.text(500, move "BloodFlow cannot reach its database. The disk of its data folder may be full. It ends by itself after half a minute, and Docker starts it again."),
             e => http.Response.text(500, "Database error: ${std.text.show(e)}"),
         }
     }

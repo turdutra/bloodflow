@@ -71,6 +71,7 @@ pub fn main() -> u8 {
                         let b = fork { back_loop(f) }
                         let l = fork { login_loop() }
                         let u = fork { load_loop() }
+                        let d = fork { watch_loop(1000) }
                         let w = fork { run_workers(f, workers) }
                         defer {
                             Jobs.stop()
@@ -85,8 +86,11 @@ pub fn main() -> u8 {
                             std.tasks.Task.join_ok(move q)
                             std.tasks.Task.join_ok(move k)
                             std.tasks.Task.join_ok(move s)
+                            // All work has stopped. Only the watcher is left, which waits in case something hangs.
+                            if Jobs.broken() { std.sys.Process.exit(1) }
+                            std.tasks.Task.join_ok(move d)
                         }
-                        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                        http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(1000) }, { _ => if Jobs.broken() { .Stop } else { .Continue } })?
                     }
                 }
             }
@@ -94,7 +98,7 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { kind, path } => stop_with("${std.text.show(std.sys.io(kind, path))} (is ${f.data} writable, and port $port free?)"),
             http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => stop_with("two web routes clash"),
-            e => stop_with("database: ${std.text.show(e)}"),
+            e => stop_with("database: ${std.text.show(e)} (is there room on the disk of ${f.data}?)"),
         }
     }
 }

@@ -1,0 +1,41 @@
+/// Ends the program when it has lost its database, so that Docker starts it anew.
+namespace bloodflow
+
+/// How many beats lie between two looks. A beat is a second.
+const LOOK_EVERY: u64 = 5
+/// So many looks in a row have to fail: about half a minute. A disk that is full for a moment often recovers sooner.
+const LOOKS: u64 = 6
+/// How long work that is under way may take to stop, as long as compose.yaml gives it when the container stops.
+const LAST_BEATS: u64 = 30
+
+/// False when the database cannot be read any more. One that is only busy, as while it is copied, counts as well.
+pub fn database_answers() -> bool needs { sql.Db } {
+    try {
+        let _ = get_setting("paused")?
+        true
+    } catch {
+        sql.Error.Busy | sql.Error.Timeout => true,
+        _ => false,
+    }
+}
+
+/// A write that fails, on a full disk for example, can cost the program its connection. The database package then never
+/// opens it again, also when there is room: every page shows an error and nothing is converted. Only a new start helps.
+/// Looks are counted, not timed, so that a clock that is set forward ends nothing.
+pub fn watch_loop(beat_ms: i64) needs { sql.Db, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+    let beats: u64 = 0
+    let failed: u64 = 0
+    while !Jobs.stopping() {
+        std.tasks.sleep(std.time.millis(beat_ms)) ?? ()
+        beats += 1
+        if beats % LOOK_EVERY != 0 { continue }
+        failed = if database_answers() { 0 } else { failed + 1 }
+        if failed < LOOKS { continue }
+        std.sys.Stdio.eprintln("stopped: the database could not be reached for half a minute. Is the disk of the data folder full? BloodFlow has to be started again, which Docker does by itself with `restart: unless-stopped`")
+        Jobs.give_up()
+        // Something may hang. As a rule the program has ended long before this.
+        for _ in 0..LAST_BEATS { std.tasks.sleep(std.time.millis(beat_ms)) ?? () }
+        std.sys.Process.exit(1)
+        return
+    }
+}

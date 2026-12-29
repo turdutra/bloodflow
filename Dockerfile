@@ -34,6 +34,6 @@ USER 568:568
 ENV BF_DATA=/data BF_HOST=0.0.0.0 BF_PORT=19200
 EXPOSE 19200
 VOLUME /data
-# Any answer counts, a login request included.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD curl -s -o /dev/null "http://127.0.0.1:${BF_PORT}/"
+# A login request (401) counts as healthy, an error of the server (500) or no answer (000) does not.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD case "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${BF_PORT}/")" in 5*|000) exit 1;; esac
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bloodflow"]
