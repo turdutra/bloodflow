@@ -263,10 +263,13 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str
     if !wait.is_empty() { return wait }
     // A second name beside the one BloodFlow gave is no reason: it keeps the data whatever becomes of the torrent.
     if links.any({ l => !l.own && !links.any({ o => o.own && o.source == l.source }) }) { return "stays: its files were in the library before BloodFlow, which only removes torrents it linked itself" }
+    let after = after_of(t.kind, s)
+    // Nothing is removed, so nothing has to be made sure of. What follows asks qBittorrent about other torrents and reads
+    // every file, which for hundreds of them took longer than a minute at every check.
+    if after == "keep" { return "done, and seeds on: its library keeps torrents in qBittorrent" }
 
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(whole) { whole.plan } else { "" })?) } catch { _ => .None }
     let .Some(p) = plan else { return "stays: its plan could not be read" }
-    let after = after_of(t.kind, s)
     let lost = would_lose(p)
     if !lost.is_empty() && after != "all" { return "stays: ${lost.len()} files are not in the library, such as ${file_name(lost[0])}" }
     // Every planned file has to be there under a link that was made here.
@@ -278,9 +281,9 @@ pub fn advance(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str
     }
 
     // The library's name and the download are the same data, so seeding on takes no room.
-    if after != "keep" && (if shelf(t.kind, s) is .Some(x) { x.keep_same } else { false }) && !list_has(t.labels, "bf-now") && !was_converted(links) { return "stays: nothing in it had to be converted, so it seeds on" }
+    if (if shelf(t.kind, s) is .Some(x) { x.keep_same } else { false }) && !list_has(t.labels, "bf-now") && !was_converted(links) { return "stays: nothing in it had to be converted, so it seeds on" }
 
-    let left = if after == "keep" { 0 } else { seeds_on(links, s)? }
+    let left = seeds_on(links, s)?
     if left > 0 { return if left > DAY_S { "done, and seeds for ${(left + DAY_S - 1) / DAY_S} more days" } else { "done, and seeds for less than a day more" } }
     take_out(t, links, s, f, false, mut lists)?
 }

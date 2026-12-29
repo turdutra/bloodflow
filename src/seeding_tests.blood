@@ -88,8 +88,10 @@ test "seed, transcode, check, and only then remove" {
         let made = std.path.join(s.movies, "Film One (2020) [tmdbid-11]/Film One (2020) [tmdbid-11].mp4")
         assert exists(made)
 
-        // Switched off: it only says what it would do.
-        assert step_on("a1", s, f)?.contains("keeps torrents")
+        // A library that keeps its torrents asks nothing, however often it is checked.
+        let asked = std.sys.Fs.read_text(t.join("log")?)?
+        for _ in 0..2 { assert step_on("a1", s, f)? == "done, and seeds on: its library keeps torrents in qBittorrent" }
+        assert std.sys.Fs.read_text(t.join("log")?)? == asked && outlook(row("a1")?, s, libraries()?, flows()?) == "" && exists(film)
         s.remove = true
         s.keep_days = 0
 
