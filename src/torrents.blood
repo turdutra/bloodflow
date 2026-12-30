@@ -233,24 +233,11 @@ fn store(t: TorrentRow) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO torrents(hash, name, labels, kind, status, message, title, year, tmdb, plan, checked, folder, files, fixed, origin, tracker, ratio, seeded, content, gone, lost) VALUES(${t.hash}, ${t.name}, ${t.labels}, ${t.kind}, ${t.status}, ${t.message}, ${t.title}, ${t.year}, ${t.tmdb}, ${t.plan}, ${t.checked}, ${t.folder}, ${t.files}, ${t.fixed}, ${t.origin}, ${t.tracker}, ${t.ratio}, ${t.seeded}, ${t.content}, ${t.gone}, ${t.lost}) ON CONFLICT(hash) DO UPDATE SET name = excluded.name, labels = excluded.labels, kind = excluded.kind, status = excluded.status, message = excluded.message, title = excluded.title, year = excluded.year, tmdb = excluded.tmdb, plan = excluded.plan, checked = excluded.checked, folder = excluded.folder, files = excluded.files, fixed = excluded.fixed, tracker = excluded.tracker, ratio = excluded.ratio, seeded = excluded.seeded, content = excluded.content, gone = excluded.gone, lost = excluded.lost".exec()?
 }
 
-/// Which destination a torrent has, and why it has none when that has to be explained. One that takes a tag of it comes
-/// before the one that takes its category. When its tags belong to several libraries, its category may settle that;
-/// otherwise it goes nowhere, because a guess would link it into the wrong one. Skip wins, and may be a tag.
-pub fn kind_of(category: str, tags: str, s: TorrentSettings) -> (str, str) {
-    if labelled(category, tags, s.skip_labels) { return ("skip", "") }
-    let mine = [t.trim() for t in tags.split(",") if !t.trim().is_empty()]
-    let tagged = [x.clone() for x in shelves_of(s) if mine.any({ t => list_has(x.tags, t) })]
-    let usual = kind_by_category(category, s)
-    if tagged.is_empty() || tagged.any({ x => x.id == usual }) { return (usual, "") }
-    let first = tagged[0].clone()
-    if tagged.all({ x => x.id == first.id || first.library != 0 && x.library == first.library }) { return (first.id.clone(), "") }
-    let names: Vec<str> = []
-    for x in tagged { if !names.contains(x.name) { names.push(x.name.clone()) } }
-    ("", "its tags belong to several libraries: ${std.text.join(names, ", ")}. In qBittorrent, remove the tags that do not fit")
-}
-
-/// The one that takes the category, or else the one that takes the category above it, as in `movies/4k`.
-fn kind_by_category(category: str, s: TorrentSettings) -> str {
+/// Which destination a torrent has: the one that takes its category, or else the one that takes the category above it,
+/// as in `movies/4k`. A tag never chooses the library, only the subfolder (see `place_for`) and the values (see
+/// `given_for`) there. Skip wins, and may be a tag.
+pub fn kind_of(category: str, tags: str, s: TorrentSettings) -> str {
+    if labelled(category, tags, s.skip_labels) { return "skip" }
     let all = shelves_of(s)
     let at = category.clone()
     while !at.is_empty() {
@@ -522,7 +509,13 @@ pub fn torrent_fix(hash: str) -> Option<TorrentFix> needs { sql.Db } fails { sql
 
 fn files_of(t: TorrentRow) -> Vec<TorrentFile> { try { std.json.decode<Vec<TorrentFile>>(t.files)? } catch { _ => [] } }
 
-fn plan_for(origin: str, x: Shelf, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>, version: str = "") -> Plan {
+/// `labels` choose the subfolder of a torrent. What a library has already stays in the one it is in.
+fn plan_for(origin: str, x: Shelf, labels: str, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>, version: str = "") -> Plan {
+    let p = plan_names(origin, x, download, files, m, told, fixes, version)
+    if origin == "lib" { p } else { in_place(p, place_for(x, labels)) }
+}
+
+fn plan_names(origin: str, x: Shelf, download: str, files: Vec<TorrentFile>, m: Match, told: Option<Map<str, str>>, fixes: Vec<FileFix>, version: str = "") -> Plan {
     if x.how == "name" { return plan_named(x, download, files, told, fixes) }
     // What a person typed counts, and otherwise what was found out.
     if list_has(WORKS, x.how) { return plan_named(x, download, files, .Some(if told is .Some(v) && !v.is_empty() { v.clone() } else { words_of_work(x.how, m) }), fixes) }
@@ -537,7 +530,7 @@ pub fn preview_fix(hash: str, x: TorrentFix) -> Option<Plan> needs { sql.Db } fa
     let s = torrent_settings()?
     let m = Match { title: x.title.trim(), year: x.year, tmdb: x.tmdb.clone() }
     let .Some(place) = shelf(if t.origin == "lib" { t.kind.clone() } else { x.kind.clone() }, s) else { return .Some(Plan { links: [], left: [], doubt: "that destination is gone" }) }
-    .Some(plan_for(t.origin, place, t.name, files_of(t), m, .Some(x.values.clone()), x.files, x.version))
+    .Some(plan_for(t.origin, place, t.labels, t.name, files_of(t), m, .Some(x.values.clone()), x.files, x.version))
 }
 
 /// Saves a correction and judges the torrent again. A linked torrent has to be undone first.
@@ -585,7 +578,7 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     }
     row.fixed = fix.is_some()
     let place = shelf(row.kind, s)
-    let plan = if place is .Some(p) { plan_for(row.origin, p, row.name, files, m, told, marks, version) } else { Plan { links: [], left: [], doubt: "its destination is no longer in the settings; choose another one" } }
+    let plan = if place is .Some(p) { plan_for(row.origin, p, row.labels, row.name, files, m, told, marks, version) } else { Plan { links: [], left: [], doubt: "its destination is no longer in the settings; choose another one" } }
     if place is .Some(p) && list_has(WORKS, p.how) {
         let w = work_of_words(p.how, plan.values)
         m = Match { title: if w.artist.is_empty() { w.title.clone() } else { "${w.artist} - ${w.title}" }, tmdb: m.tmdb.clone(), ..w.clone() }
@@ -599,11 +592,14 @@ fn judge(mut row: TorrentRow, files: Vec<TorrentFile>, s: TorrentSettings, fix: 
     row.status = if row.message.is_empty() { "ready" } else { "review" }
     if row.origin == "lib" { return judge_tidy(mut row, plan) }
     let root = library_for(row.kind, s)
-    if place.is_none() { return }
+    let .Some(chosen) = place else { return }
+    // A subfolder may be a dataset of its own, where no hard link can go.
+    let goal = std.path.join(root, place_for(chosen, row.labels))
+    while goal.len() > root.len() && !exists(goal) { goal = parent_dir(goal) }
     let trouble = if root.is_empty() { "choose a folder for this destination in the settings" }
         else if !exists(row.folder) { "this server cannot see ${row.folder}: check the two folder settings that translate qBittorrent's paths" }
         else if !exists(root) { "the folder $root does not exist" }
-        else { link_trouble(row.folder, root) }
+        else { link_trouble(row.folder, goal) }
     if trouble.is_empty() { for l in plan.links { if trouble.is_empty() && !exists(std.path.join(row.folder, l.from)) { trouble = "'${l.from}' is not in ${row.folder}" } } }
     if !trouble.is_empty() {
         row.status = "problem"
@@ -649,7 +645,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
     let held = Map.new<str, Holding>()
     for t in all {
         if Jobs.stopping() { return seen }
-        let (kind, unclear) = kind_of(t.category, t.tags, s)
+        let kind = kind_of(t.category, t.tags, s)
         let labels = std.text.join([x.clone() for x in [t.category.clone(), t.tags.clone()] if !x.is_empty()], ", ")
         let row = TorrentRow { hash: t.hash.clone(), name: t.name.clone(), labels, kind: kind.clone(), status: "skipped", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: local_path(t.save_path, s), tracker: qb_tracker(s, t, folder), ratio: t.ratio, seeded: t.seeding_time, content: if t.content_path.is_empty() || no_slash(t.content_path) == no_slash(t.save_path) { "" } else { std.path.normalize(local_path(t.content_path, s)) } }
         seen += 1
@@ -667,7 +663,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
             continue
         }
         if kind == "" || kind == "skip" {
-            row.message = if kind == "skip" { "labelled to be skipped" } else if !unclear.is_empty() { unclear.clone() } else if t.category.is_empty() && t.tags.is_empty() { "it has no category or tag" } else { "no library takes its category or a tag of it" }
+            row.message = if kind == "skip" { "labelled to be skipped" } else if t.category.is_empty() { "it has no category" } else { "no library takes its category" }
             store(row)?
             continue
         }

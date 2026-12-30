@@ -150,13 +150,17 @@ fn only_sorts(root: str, name: str, tv: bool) -> bool needs { std.sys.Fs } {
     folders > 0
 }
 
-/// Every folder whose entries are films or series: the library's own, and those that only sort them.
-fn tidy_roots(root: str, tv: bool) -> Vec<str> needs { std.sys.Fs } {
+/// Every folder whose entries are films or series: the library's own, the subfolders for tags, and those that only sort.
+fn tidy_roots(root: str, tv: bool, places: Vec<str> = []) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = [root.clone()]
     let at: u64 = 0
     while at < out.len() && out.len() < 1000 {
         let dir = out[at].clone()
-        for e in (std.sys.Fs.list(dir) ?? []) { if e.kind is .Dir && !e.name.starts_with(".") && only_sorts(dir, e.name, tv) { out.push(std.path.join(dir, e.name)) } }
+        for e in (std.sys.Fs.list(dir) ?? []) {
+            if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+            let path = std.path.join(dir, e.name)
+            if places.any({ p => inside(std.path.join(root, p), path) }) || only_sorts(dir, e.name, tv) { out.push(path) }
+        }
         at += 1
     }
     out
@@ -197,7 +201,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     defer std.sys.Fs.remove_tree(folder) ?? ()
     let now = now_s()
     let _ = try { std.sys.Fs.list(base)? } catch { e => fail io_step(e, "could not read $base") }
-    let roots = tidy_roots(base, how == "series")
+    let roots = tidy_roots(base, how == "series", if shelf(kind, s) is .Some(x) { places_of([x.clone()]) } else { [] })
     for root in roots { look.of += (std.sys.Fs.list(root) ?? []).len() }
     for root in roots { check_entries(kind, how, root, base, roots, s, now, folder, mut look)? }
     if Jobs.stopping() { return look.seen }
@@ -221,15 +225,25 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
         owner.insert(dir.clone(), if (owner.get_cloned(dir) ?? x.b.clone()) == x.b { x.b.clone() } else { "" })
     }
     let works = sql"SELECT DISTINCT grp AS a, '' AS b FROM items WHERE library_id = ${l.id}".query_as<Pair>()?
+    // What lies in the subfolder for a tag stays there, also when another copy of it is somewhere else.
+    let places = places_in(l)
+    let todo: Vec<(str, str)> = []
     for g in works {
+        let homes: Vec<str> = []
+        if places.is_empty() { homes.push(base.clone()) } else { for x in items_in(l.id, g.a)? { if !homes.contains(home_of(base, places, x.path)) { homes.push(home_of(base, places, x.path)) } } }
+        for home in homes { todo.push((g.a.clone(), home.clone())) }
+    }
+    for (grp, home) in todo {
         if Jobs.stopping() { return seen }
         seen += 1
-        if seen % 10 == 1 { Jobs.tidying(Tidying { what: "look", kind: kind.clone(), seen, of: works.len() }) }
-        let all = items_in(l.id, g.a)?
+        if seen % 10 == 1 { Jobs.tidying(Tidying { what: "look", kind: kind.clone(), seen, of: todo.len() }) }
+        let all = items_in(l.id, grp)?
+        if !places.is_empty() { all.retain({ x => home_of(base, places, x.path) == home }) }
         if all.is_empty() { continue }
+        let before = if home == base { "" } else { "${home[base.len() + 1..home.len()].clone()}/" }
         let lead = all[0].clone()
         for x in all { if lead.artist.is_empty() && !x.artist.is_empty() { lead = x.clone() } }
-        let row = TorrentRow { hash: "lib-$kind-${hex_name(g.a)}", name: "${if lead.artist.is_empty() { "" } else { "${lead.artist} - " }}${lead.title}", labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: base.clone(), origin: "lib" }
+        let row = TorrentRow { hash: "lib-$kind-${hex_name("$before$grp")}", name: "${if lead.artist.is_empty() { "" } else { "${lead.artist} - " }}${lead.title}", labels: "", kind: kind.clone(), status: "review", message: "", title: "", year: 0, tmdb: "", plan: "", checked: now, folder: home.clone(), origin: "lib" }
         if !moves_of(row.hash)?.is_empty() {
             let _ = sql"UPDATE torrents SET status = 'linked', checked = $now WHERE rowid = ${torrent_at(row.hash)?}".exec()?
             continue
@@ -239,13 +253,13 @@ fn check_works(kind: str, l: Library, base: str, s: TorrentSettings, f: Folders)
         let dirs: Vec<str> = []
         for x in all {
             let track = if x.episode == 0 { "" } else if x.season > 0 { "${x.season}-${two(x.episode.to_u64())}" } else { two(x.episode.to_u64()) }
-            files.push(TorrentFile { name: x.path[base.len() + 1..x.path.len()].clone(), size: x.size.to_u64(), track, song: x.name.clone() })
+            files.push(TorrentFile { name: x.path[home.len() + 1..x.path.len()].clone(), size: x.size.to_u64(), track, song: x.name.clone() })
             let dir = parent_dir(x.path)
-            if dir != base && !dirs.contains(dir) && (owner.get_cloned(dir) ?? "") == g.a { dirs.push(dir) }
+            if dir != home && !dirs.contains(dir) && (owner.get_cloned(dir) ?? "") == grp { dirs.push(dir) }
         }
         for dir in dirs { for e in (std.sys.Fs.list(dir) ?? []) {
             let path = std.path.join(dir, e.name)
-            if e.kind is .File && !e.name.starts_with(".") && !all.any({ x => x.path == path }) { files.push(TorrentFile { name: path[base.len() + 1..path.len()].clone(), size: 1 }) }
+            if e.kind is .File && !e.name.starts_with(".") && !all.any({ x => x.path == path }) { files.push(TorrentFile { name: path[home.len() + 1..path.len()].clone(), size: 1 }) }
         } }
         row.files = std.json.encode(files)
         let m = Match { title: lead.title.clone(), year: lead.year.to_u64(), tmdb: lead.tmdb.clone(), artist: lead.artist.clone(), series: lead.series.clone(), number: lead.number.clone(), narrator: lead.narrator.clone() }

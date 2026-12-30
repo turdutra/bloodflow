@@ -225,3 +225,38 @@ test "downloads are not tidied by another way to their folder, and a disk that i
         assert tidy_page(id, "", "", Tidying {})?.held == 1 && tidy_all(id, TidyAsk { all: true })? == 0
     }
 }
+
+/// Gives a library subfolders for tags.
+fn with_places(id: i64, paths: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let l = as_saved(id)?
+    put_shelves(id, [Shelf { labels: "x", places: [TagPlace { tags: p.clone(), path: p.clone() } for p in paths], ..own_shelves(l)[0].clone() }])?
+}
+
+test "tidying leaves films, episodes and books in the subfolder of their tag" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        // `Best of 2020` looks like a film, and `new` holds one that lies loose.
+        let (films, a) = tidy_library(t, "films", ["Best of 2020/a 2001 $T/x.mkv", "kids/new/Loose.mkv", "b 2002 $T/x.mkv"])?
+        with_places(films, ["Best of 2020", "kids/new"])?
+        assert check_library(a, f)? == 3
+        let names = std.text.join([x.name.clone() for x in previews("lib")?], "|")
+        assert names.contains("a 2001") && names.contains("Loose.mkv") && !names.contains("Best of") && !names.contains("kids")
+        assert tidy_all(films, TidyAsk { all: true })? == 2
+        assert exists(t.join("films/Best of 2020/a (2001) $T/a (2001) $T.mkv")?) && exists(t.join("films/b (2002) $T/b (2002) $T.mkv")?) && exists(t.join("films/kids/new/Loose.mkv")?)
+
+        // The same book in both places is two entries, and neither moves to the other.
+        let (books, b) = tidy_library(t, "books", ["manga/Some Author - Some Book (1999).epub", "Some Author - Some Book (1999).epub"])?
+        with_places(books, ["manga"])?
+        let _ = check_library(b, f)?
+        assert tidy_all(books, TidyAsk { all: true })? == 2
+        assert exists(t.join("books/manga/Some Author/Some Book (1999)/Some Book.epub")?) && exists(t.join("books/Some Author/Some Book (1999)/Some Book.epub")?)
+        assert tidy_all(books, TidyAsk { undo: true, all: true })? == 2
+        assert exists(t.join("books/manga/Some Author - Some Book (1999).epub")?) && exists(t.join("books/Some Author - Some Book (1999).epub")?)
+        // The name of a subfolder is nobody's.
+        let l = as_saved(books)?
+        assert own_name(l, t.join("books/manga/Dune.epub")?, Map.new<str, str>())?.artist == own_name(l, t.join("books/Dune.epub")?, Map.new<str, str>())?.artist
+    }
+}

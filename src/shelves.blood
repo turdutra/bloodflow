@@ -1,6 +1,10 @@
 /// Destinations for finished downloads, as many as someone wants: which torrents, which folder, which names.
 namespace bloodflow
 
+/// A subfolder for the torrents that have one of these tags, separated by commas.
+@derive(std.Json)
+pub struct TagPlace { tags: str = "", path: str = "" }
+
 @derive(std.Json)
 pub struct Shelf {
     /// Stays the same when the name changes. Torrents remember it as their kind.
@@ -8,9 +12,9 @@ pub struct Shelf {
     name: str,
     /// The categories of qBittorrent it takes, separated by commas.
     labels: str = "",
-    /// Tags of qBittorrent it takes as well, whatever the category, separated by commas.
-    tags: str = "",
     folder: str = "",
+    /// Subfolders by tag. The first one that fits counts, and without any a torrent goes to the folder itself.
+    places: Vec<TagPlace> = [],
     /// The library it delivers to, whose folder counts then; 0 for a folder of its own (see `with_libraries`).
     library: i64 = 0,
     /// Where the title comes from: film and series ask TMDb; music, audiobook and book read the files and then ask
@@ -44,7 +48,35 @@ pub struct Shelf {
 pub struct ShelfView { id: str, name: str, how: str, fields: Vec<str> }
 
 /// Whether it asks for any torrents at all.
-fn takes_any(x: Shelf) -> bool { !x.labels.replace(",", "").trim().is_empty() || !x.tags.replace(",", "").trim().is_empty() }
+fn takes_any(x: Shelf) -> bool { !x.labels.replace(",", "").trim().is_empty() }
+
+/// The subfolder for a torrent with these labels, or nothing.
+fn place_for(x: Shelf, labels: str) -> str {
+    for p in x.places { if label_matches(labels, p.tags) { return no_slash(p.path) } }
+    ""
+}
+
+/// The same plan, below a subfolder.
+fn in_place(p: Plan, place: str) -> Plan {
+    if place.is_empty() { return p.clone() }
+    Plan { links: [Link { to: "$place/${l.to}", ..l.clone() } for l in p.links], ..p.clone() }
+}
+
+fn places_of(all: Vec<Shelf>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all { for p in x.places { if !no_slash(p.path).is_empty() && !out.contains(no_slash(p.path)) { out.push(no_slash(p.path)) } } }
+    out
+}
+
+/// The folder whose entries a file belongs to: the library's own, or the deepest subfolder for a tag that it lies in.
+fn home_of(root: str, places: Vec<str>, path: str) -> str {
+    let best = root.clone()
+    for p in places {
+        let dir = std.path.join(root, p)
+        if dir.len() > best.len() && path.starts_with("$dir/") { best = dir }
+    }
+    best
+}
 
 /// Words that stand for the download itself.
 const OWN_WORDS: str = "torrent,path,file,name"
@@ -264,8 +296,14 @@ pub fn check_shelves(all: Vec<Shelf>) -> str {
         if n.is_empty() { return "give every destination a name" }
         if !names.insert(lower(n)) { return "two destinations are called $n" }
         if !word_ok(x.id) || x.id == "skip" || !ids.insert(x.id.clone()) { return "$n could not be saved: remove it and add it again" }
-        if !takes_any(x) { return "$n: say which categories or tags belong there" }
-        for w in x.tags.split(",") { if lower(w.trim()).starts_with("bf-") { return "$n: tags that begin with bf- are BloodFlow's own, so ${w.trim()} cannot choose a library" } }
+        if !takes_any(x) { return "$n: say which categories belong there" }
+        for p in x.places {
+            let path = no_slash(p.path)
+            if p.tags.replace(",", "").trim().is_empty() { return if path.is_empty() { "$n: say which tag goes to which subfolder, or remove the empty row" } else { "$n: say which tag goes to the subfolder $path" } }
+            for w in p.tags.split(",") { if lower(w.trim()).starts_with("bf-") { return "$n: tags that begin with bf- are BloodFlow's own, so ${w.trim()} cannot choose a subfolder" } }
+            if path.is_empty() { return "$n: say which subfolder the tag ${p.tags.trim()} goes to" }
+            if !sound_path(path) { return "$n: '$path' is not a usable subfolder. Write it as seen from the folder of the library, such as manga or kids/films" }
+        }
         if x.folder.trim().is_empty() { return "$n: choose where to deliver to" }
         if !list_has("film,series,name,$WORKS", x.how) { return "$n: choose where the title comes from" }
         if x.naming.trim().is_empty() { return "$n: say how files are named" }

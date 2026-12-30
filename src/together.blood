@@ -21,7 +21,7 @@ fn joined(library: i64, grp: str) -> Option<Joined> needs { sql.Db } fails { sql
 
 /// What a file is by its own name, whatever anybody said about it.
 fn own_name(l: Library, path: str, tags: Map<str, str>) -> ItemName needs { sql.Db } fails { sql.Error } {
-    let n = if l.folders { ItemName { title: file_name(path), grp: path.clone() } } else { name_item(l.kind, no_slash(l.path), path, tags) }
+    let n = if l.folders { ItemName { title: file_name(path), grp: path.clone() } } else { name_item(l.kind, home_of(no_slash(l.path), places_in(l), path), path, tags) }
     // Photos and clips that came together stay together.
     if n.grp == path && !l.folders { if album_of(path)? is .Some(a) { n = ItemName { title: a.name.clone(), grp: "torrent|${a.hash}", ..n.clone() } } }
     n

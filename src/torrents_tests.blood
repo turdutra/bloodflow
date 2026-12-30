@@ -231,21 +231,14 @@ test "finished torrents are previewed, and nothing is changed" {
 
 test "labels, paths and mounts" {
     let s = TorrentSettings { map_from: "/downloads", map_to: "/mnt/pool/media/downloads/", movies: "/m", shows: "/s" }
-    assert kind_of("movies/4k", "", s).0 == "movie"
-    // A tag chooses nothing unless a library asks for it.
-    assert kind_of("", "a, TV", s).0 == "" && kind_of("movies", "tv", s).0 == "movie"
+    assert kind_of("movies/4k", "", s) == "movie"
+    // A tag never chooses the library.
+    assert kind_of("", "a, TV", s) == "" && kind_of("movies", "tv", s) == "movie"
     let nested = TorrentSettings { listed: true, shelves: [Shelf { id: "a", name: "A", labels: "movies" }, Shelf { id: "b", name: "B", labels: "movies/4k" }] }
-    assert kind_of("movies/4k", "", nested).0 == "b" && kind_of("Movies/4K/new", "", nested).0 == "b" && kind_of("movies/old", "", nested).0 == "a" && kind_of("moviesque", "", nested).0 == ""
-    assert kind_of("movies", "skip", s).0 == "skip"
-    assert kind_of("", "", s).0 == ""
-    assert kind_of("books", "", s).0 == ""
-    // One that is asked for comes before the category. Between two libraries the category decides, or nobody does.
-    let books = TorrentSettings { listed: true, skip_labels: "never", shelves: [Shelf { id: "n", name: "Novels", labels: "books", library: 1 }, Shelf { id: "m", name: "Manga", tags: "manga, Comics", library: 2 }, Shelf { id: "a", name: "Audio", labels: "audio", tags: "spoken", library: 3 }, Shelf { id: "a2", name: "Audio", tags: "radio", library: 3 }] }
-    assert kind_of("books", "", books).0 == "n" && kind_of("books", "x, MANGA", books).0 == "m" && kind_of("", "comics", books).0 == "m" && kind_of("books", "mangas", books).0 == "n"
-    let (none, why) = kind_of("books", "manga, spoken", books)
-    assert none == "" && why.contains("several libraries: Manga, Audio")
-    assert kind_of("audio/new", "manga, spoken", books).0 == "a" && kind_of("books", "manga, never", books).0 == "skip"
-    assert kind_of("books", "radio, spoken", books) == ("a", "") && kind_of("books", "manga, comics", books) == ("m", "")
+    assert kind_of("movies/4k", "", nested) == "b" && kind_of("Movies/4K/new", "", nested) == "b" && kind_of("movies/old", "", nested) == "a" && kind_of("moviesque", "", nested) == ""
+    assert kind_of("movies", "skip", s) == "skip"
+    assert kind_of("", "", s) == ""
+    assert kind_of("books", "", s) == ""
     assert local_path("/downloads/x", s) == "/mnt/pool/media/downloads/x"
     assert local_path("/downloads2/x", s) == "/downloads2/x"
     let info = "20 1 0:5 / / rw - zfs a rw\n30 20 0:6 / /media rw - zfs b rw\n31 20 0:6 /tv /media/my\\040tv rw - zfs b rw\n"

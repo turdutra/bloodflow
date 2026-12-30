@@ -2,6 +2,7 @@
 namespace bloodflow
 
 fn plain_shelf(naming: str, read: str = "", files: str = "") -> Shelf { Shelf { id: "d1", name: "Audiobooks", labels: "audiobooks", folder: "/lib/audio", how: "name", naming: naming.clone(), read: read.clone(), files: files.clone() } }
+fn said_of_place(tags: str, path: str) -> str { check_shelves([Shelf { places: [TagPlace { tags: tags.clone(), path: path.clone() }], ..plain_shelf("{title}") }]) }
 fn read_as(pattern: str, name: str, word: str) -> str { if read_download(plain_shelf("x", pattern), name) is .Some(v) { v.get_cloned(word) ?? "" } else { "no match" } }
 fn try_one(naming: str, read: str, name: str) -> str { try_shelf(ShelfTry { shelf: plain_shelf(naming, read), name: name.clone() }) }
 
@@ -63,7 +64,10 @@ test "what someone typed is checked before it is kept" {
     assert check_shelves([plain_shelf("{title}", "{a}{b}")]).contains("nothing between")
     assert check_shelves([plain_shelf("{title}", "{path} - {b}")]).contains("already stands")
     assert check_shelves([Shelf { labels: " , ", ..plain_shelf("{title}") }]).contains("which categories")
-    assert check_shelves([Shelf { labels: "", tags: "manga", ..plain_shelf("{title}") }]) == "" && check_shelves([Shelf { tags: "manga, BF-keep", ..plain_shelf("{title}") }]).contains("BF-keep cannot choose")
+    assert said_of_place("manga, comics", "manga") == "" && said_of_place("kids", "kids/films/") == ""
+    assert said_of_place(" , ", "manga").contains("which tag goes to the subfolder manga") && said_of_place("", "").contains("remove the empty row") && said_of_place("manga", " ").contains("which subfolder the tag manga")
+    assert said_of_place("manga, BF-keep", "x").contains("BF-keep cannot choose")
+    for bad in ["../out", "/lib/audio/manga", "a//b", ".hidden", "a/../../b"] { assert said_of_place("manga", bad).contains("not a usable subfolder") }
     assert check_shelves([plain_shelf("{title}"), Shelf { id: "d2", ..plain_shelf("{title}") }]).contains("two destinations")
     let film = Shelf { how: "film", ..plain_shelf("{title} ({year}) {tmdb-{tmdb}}/{title}") }
     assert check_shelves([film.clone()]) == "" && check_shelves([Shelf { naming: "{name}", ..film.clone() }]).contains("needs {title}")
@@ -82,7 +86,7 @@ test "settings from before keep their two folders, and their torrents" {
     let seen = view_settings(old).settings
     assert seen.listed && seen.movies == "" && check_shelves(seen.shelves) == ""
     assert shelves_of(std.json.decode<TorrentSettings>(std.json.encode(seen))?).len() == 2
-    assert kind_of("films", "", seen).0 == "movie" && shelves_of(TorrentSettings {}).is_empty()
+    assert kind_of("films", "", seen) == "movie" && shelves_of(TorrentSettings {}).is_empty()
     // An emptied list stays empty.
     assert shelves_of(TorrentSettings { listed: true, ..old }).is_empty()
 }
@@ -131,4 +135,22 @@ test "an audiobook and a book go to their own folders, and their torrent can go 
         s.shelves = [x.clone() for x in s.shelves if x.id != "d2"]
         assert undo_torrent("b2", s)? && !exists(t.join("lib/books/Loose Book.epub")?) && exists(t.join("lib/books")?)
     }
+}
+
+test "a tag chooses the subfolder, and the first one that fits counts" {
+    let x = Shelf { places: [TagPlace { tags: "manga, Comics", path: "manga" }, TagPlace { tags: "kids", path: "for kids/new/" }], ..plain_shelf("{title}") }
+    assert place_for(x, "books, MANGA") == "manga" && place_for(x, "books, comics, kids") == "manga" && place_for(x, "books, kids") == "for kids/new"
+    assert place_for(x, "books, mangas") == "" && place_for(x, "") == "" && place_for(plain_shelf("{title}"), "manga") == ""
+    let all = places_of([x.clone(), x.clone()])
+    assert all.len() == 2 && home_of("/lib", all, "/lib/manga/A/b.cbz") == "/lib/manga" && home_of("/lib", all, "/lib/for kids/new/b.cbz") == "/lib/for kids/new"
+    assert home_of("/lib", all, "/lib/for kids/b.cbz") == "/lib" && home_of("/lib", all, "/lib/mangas/b.cbz") == "/lib" && home_of("/lib", all, "/lib/manga") == "/lib"
+    // Braces in the name of a folder are no word to fill in.
+    assert in_place(Plan { links: [Link { from: "a", to: "T/a" }], left: [], doubt: "" }, "{x}").links[0].to == "{x}/T/a"
+}
+
+test "a library that was saved when tags chose libraries keeps everything else" {
+    let l = Library { id: 3, name: "Books", kind: "other", path: "/lib/books", flow_id: 0, torrents: "[{\"id\":\"d1\",\"name\":\"\",\"labels\":\"books\",\"tags\":\"manga\",\"how\":\"name\",\"naming\":\"{torrent}/{path}\",\"after\":\"remove\",\"follow\":true}]" }
+    let all = own_shelves(l)
+    assert all.len() == 1 && all[0].labels == "books" && all[0].after == "remove" && all[0].follow && all[0].places.is_empty()
+    assert places_in(l).is_empty() && check_torrents_of(l, []) == "" && place_for(all[0], "books, manga") == ""
 }

@@ -76,6 +76,9 @@ pub fn own_shelves(l: Library) -> Vec<Shelf> {
     [Shelf { name: l.name.clone(), folder: no_slash(l.path), library: l.id, ..x.clone() } for x in all]
 }
 
+/// The subfolders a library has for tags. Asked for every file, so one without any is not read.
+fn places_in(l: Library) -> Vec<str> { if l.torrents.contains("\"places\":[{") { places_of(own_shelves(l)) } else { [] } }
+
 /// What is wrong with the torrents a library asks for, if anything.
 pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
     let mine = own_shelves(l)
@@ -87,13 +90,14 @@ pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
         if !ids.insert(x.id.clone()) { return "${l.name} could not be saved: remove one of its torrent settings and add it again" }
         let limits = check_rules(x.rules)
         if !limits.is_empty() { return limits }
+        // The subfolder would be one item, whatever is in it.
+        if l.folders && !x.places.is_empty() { return "${l.name}: where each folder is one item, tags cannot have subfolders" }
         if !x.after.is_empty() && !list_has("keep,remove,all", x.after) { return "choose what happens to a torrent after seeding" }
         for o in others {
             if o.id == l.id { continue }
             for y in own_shelves(o) {
                 if y.id == x.id { return "${l.name} could not be saved: remove its torrent settings and add them again" }
                 for w in x.labels.split(",") { if !w.trim().is_empty() && list_has(y.labels, w.trim()) { return "the library ${o.name} already takes the category ${w.trim()}, and a category can only go to one library" } }
-                for w in x.tags.split(",") { if !w.trim().is_empty() && list_has(y.tags, w.trim()) { return "the library ${o.name} already takes the tag ${w.trim()}, and a tag can only go to one library" } }
             }
         }
     }

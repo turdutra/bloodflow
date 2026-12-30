@@ -45,7 +45,7 @@ fn begin_shelves(l: Library) -> Vec<Shelf> needs { sql.Db, std.sys.Clock } fails
         let y = x.clone()
         let kind = x.id.clone()
         if old.find({ o => o.id == kind }) is .Some(was) {
-            let again = (lower(was.labels) != lower(x.labels) || lower(was.tags) != lower(x.tags)) && !x.fetch || x.leave && !was.leave
+            let again = lower(was.labels) != lower(x.labels) && !x.fetch || x.leave && !was.leave
             y.fetch = false
             y.since = if again { now } else { was.since }
             if again { change_setting("noted:$kind", "")? }
@@ -126,11 +126,11 @@ pub fn check_place(path: str, category: str) -> PlaceCheck needs { sql.Db, std.s
 struct Owned { path: str, year: i64, tmdb: str, season: u64, first: u64, last: u64 }
 
 /// A library's files by title and by data. Made once per check, and only when a torrent has to be compared.
-struct Holding { root: str, how: str, titles: Map<str, Vec<Owned>>, data: Map<str, str> }
+struct Holding { root: str, places: Vec<str>, how: str, titles: Map<str, Vec<Owned>>, data: Map<str, str> }
 
 fn holding_of(x: Shelf, owned: Set<str>) -> Holding needs { std.sys.Fs } {
     let root = no_slash(x.folder)
-    let h = Holding { root: root.clone(), how: x.how.clone(), titles: Map.new<str, Vec<Owned>>(), data: Map.new<str, str>() }
+    let h = Holding { root: root.clone(), places: places_of([x.clone()]), how: x.how.clone(), titles: Map.new<str, Vec<Owned>>(), data: Map.new<str, str>() }
     let dirs: Vec<str> = [root.clone()]
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? ""
@@ -138,7 +138,7 @@ fn holding_of(x: Shelf, owned: Set<str>) -> Holding needs { std.sys.Fs } {
             if is_owned(owned, path, root) { continue }
             let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
             if st.nlink > 1 { h.data.insert("${st.dev}:${st.inode}", path.clone()) }
-            if seen_as(x.how, root, path) is .Some(o) {
+            if seen_as(x.how, home_of(root, h.places, path), path) is .Some(o) {
                 let all = h.titles.get_cloned(o.0) ?? []
                 all.push(o.1.clone())
                 h.titles.insert(o.0.clone(), all)
@@ -163,7 +163,8 @@ fn seen_as(how: str, root: str, path: str) -> Option<(str, Owned)> {
 
 /// The file a library has of this already, and whether that is certain.
 fn has_already(h: Holding, target: str) -> Option<(str, bool)> {
-    let .Some(x) = seen_as(h.how, h.root, std.path.join(h.root, target)) else { return .None }
+    let path = std.path.join(h.root, target)
+    let .Some(x) = seen_as(h.how, home_of(h.root, h.places, path), path) else { return .None }
     let (title, want) = (x.0.clone(), x.1.clone())
     let maybe: Option<(str, bool)> = .None
     for o in (h.titles.get_cloned(title) ?? []) {
