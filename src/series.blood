@@ -1,0 +1,514 @@
+/// Books of one series, and volumes of one comic: what says so, and the one picture they share in a library. Only the page
+/// shows them together. No file gets another name or folder.
+namespace bloodflow
+
+const COMICS: str = "cbz,cbr,cb7"
+/// Folders that say what sort of thing is inside, and not whose it is.
+const SORTS: str = "manga,mangas,manhwa,manhua,webtoons,comic,comics,graphicnovels,book,books,ebook,ebooks,novels,lightnovels,audiobooks,library,downloads,unknown"
+/// Words at the end of a series' name that some leave out.
+const SERIES_WORDS: str = "series,saga,trilogy,cycle,chronicles,novels,books,sequence"
+/// What a number in brackets may be about instead of a place in a series.
+const NO_SERIES: str = "edition,ed,epub,pdf,mobi,azw3,retail,part,disc,cd,version,rev,page,pages,kbps,isbn,of"
+
+/// Where a name tells a number: what stands before it, `Volume`, `Chapter`, `Book` or nothing, the number, and the rest.
+@derive(Eq, Show)
+pub struct VolumeMark { before: str, what: str, number: str, after: str }
+
+/// What someone said about one book. An empty name means that it is in none, and an empty number leaves the one it has.
+@derive(std.Json)
+pub struct Told { name: str, number: str = "" }
+
+/// Leaves out what stands in brackets: years, groups and formats.
+fn without_remarks(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let deep: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '(' || c == '[' || c == '{' { deep += 1 }
+        if deep == 0 { out.push_byte(c) }
+        if (c == ')' || c == ']' || c == '}') && deep > 0 { deep -= 1 }
+    }
+    let s = out.to_str() ?? ""
+    while s.contains("  ") { s = s.replace("  ", " ") }
+    // One that was never closed says nothing.
+    if s.trim().is_empty() { t.trim() } else { s.trim() }
+}
+
+/// What is inside the brackets of a name.
+fn remarks(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '(' || c == '[' { from = i + 1 }
+        if (c == ')' || c == ']') && from > 0 && i > from {
+            out.push(t[from..i].clone())
+            from = 0
+        }
+    }
+    out
+}
+
+/// The name with a volume that stands in brackets by itself, as in `Berserk (Vol. 3)`, taken out of them.
+fn volume_opened(t: str, comic: bool) -> str {
+    for r in remarks(t) {
+        let .Some(m) = read_mark(r, comic, false) else { continue }
+        if !list_has("Volume,Chapter", m.what) || !plain_title(m.before).is_empty() || !plain_title(m.after).is_empty() { continue }
+        return t.replace("($r)", " $r ").replace("[$r]", " $r ")
+    }
+    t.clone()
+}
+
+/// Without the signs that only part it from its number.
+fn bare_ends(t: str) -> str {
+    let (a, b): (u64, u64) = (0, t.len())
+    while a < b && parts_only(t.byte(a)) { a += 1 }
+    while b > a && parts_only(t.byte(b - 1)) { b -= 1 }
+    t[a..b].clone()
+}
+
+fn parts_only(c: u8) -> bool { c == ' ' || c == ',' || c == ':' || c == ';' || c == '-' || c == '_' || c == '~' || c == '#' }
+
+fn digits_end(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && digit(t.byte(i)) { i += 1 }
+    i
+}
+
+/// `01`, `1.5` and `1-3` from `at`, and where it ends. Nothing when a letter follows, as in `3rd`.
+fn number_at(t: str, at: u64) -> Option<(str, u64)> {
+    let end = digits_end(t, at)
+    if end == at || end - at > 4 { return .None }
+    let out = no_zeros(t[at..end])
+    if end + 1 < t.len() && t.byte(end) == '.' && digit(t.byte(end + 1)) {
+        let more = digits_end(t, end + 1)
+        out = "$out.${t[end + 1..more]}"
+        end = more
+    }
+    if end + 1 < t.len() && t.byte(end) == '-' {
+        let from = if t.byte(end + 1) == 'v' || t.byte(end + 1) == 'c' { end + 2 } else { end + 1 }
+        let more = digits_end(t, from)
+        if more > from && more - from <= 4 {
+            out = "$out-${no_zeros(t[from..more])}"
+            end = more
+        }
+    }
+    if end < t.len() && letter_or_digit(t.byte(end)) { .None } else { .Some((out, end)) }
+}
+
+fn no_zeros(t: str) -> str {
+    let i: u64 = 0
+    while i + 1 < t.len() && t.byte(i) == '0' { i += 1 }
+    t[i..t.len()].clone()
+}
+
+/// Finds `v01`, `Vol. 1`, `Chapter 12`, `#3` and `Book 2` in a name. Single letters count for comics, where they are usual.
+/// With `bare`, a number at the end or before a dash counts too, unless it looks like a year.
+pub fn read_mark(name: str, comic: bool, bare: bool) -> Option<VolumeMark> {
+    let low = lower(name)
+    let (from, to, rank): (u64, u64, u64) = (low.len(), 0, 0)
+    let (what, number) = ("", "")
+    let i: u64 = 0
+    while i < low.len() {
+        if i > 0 && letter_or_digit(low.byte(i - 1)) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < low.len() && low.byte(end) >= 'a' && low.byte(end) <= 'z' { end += 1 }
+        let word = if low.byte(i) == '#' { "#" } else { low[i..end].clone() }
+        let (kind, weight, close): (str, u64, bool) = match word {
+            "vol" | "volume" | "volumes" | "vols" | "tome" | "tomo" | "band" | "bd" => ("Volume", 3, false),
+            "v" => ("Volume", 3, true),
+            "t" => if comic { ("Volume", 3, true) } else { ("", 0, false) },
+            "c" => if comic { ("Chapter", 4, true) } else { ("", 0, false) },
+            "ch" | "chap" | "chapter" => if comic { ("Chapter", 4, false) } else { ("", 0, false) },
+            "#" => ("", 2, false),
+            "book" => ("Book", 1, false),
+            _ => ("", 0, false),
+        }
+        let at = if word == "#" { i + 1 } else { end }
+        if weight > 0 {
+            if !close { while at < low.len() && (low.byte(at) == ' ' || low.byte(at) == '.' || low.byte(at) == '#' || low.byte(at) == '_') { at += 1 } }
+            if number_at(low, at) is .Some(n) {
+                // `Notes v2` is a version, and `Overlord v02` a volume. So is `T01`, and `T800` is not.
+                let fine = !close || word == "c" || (word == "t" && n.1 - at <= 2) || (word == "v" && (comic || n.1 - at >= 2))
+                if fine {
+                    if i < from { from = i }
+                    to = n.1
+                    if weight > rank {
+                        rank = weight
+                        what = kind.clone()
+                        number = n.0.clone()
+                    }
+                    i = n.1
+                    continue
+                }
+            }
+        }
+        i = if end > i { end } else { i + 1 }
+    }
+    if rank > 0 { return .Some(VolumeMark { before: name[0..from].clone(), what, number, after: name[to..name.len()].clone() }) }
+    if !bare { return .None }
+    let out: Option<VolumeMark> = .None
+    i = 0
+    while i < low.len() {
+        if !digit(low.byte(i)) || (i > 0 && (letter_or_digit(low.byte(i - 1)) || low.byte(i - 1) == '.')) {
+            i += 1
+            continue
+        }
+        let .Some((n, end)) = number_at(low, i) else {
+            i += 1
+            continue
+        }
+        let year = end - i == 4 && (low[i..end].clone().starts_with("19") || low[i..end].clone().starts_with("20"))
+        let last = end == low.len()
+        if !year && (last || (out.is_none() && low[end..low.len()].clone().starts_with(" - "))) { out = .Some(VolumeMark { before: name[0..i].clone(), what: "", number: n.clone(), after: name[end..name.len()].clone() }) }
+        i = end
+    }
+    out
+}
+
+/// Where a number belongs among the others. Chapters that are in no volume yet come after the volumes.
+pub fn volume_place(number: str) -> f64 {
+    let late = number.starts_with("Chapter ")
+    let t = if late { number[8..number.len()].clone() } else { number.trim() }
+    let end: u64 = 0
+    while end < t.len() && (digit(t.byte(end)) || t.byte(end) == '.') { end += 1 }
+    if end == 0 { return 1e9 }
+    let n = std.num.parse_f64(t[0..end]) ?? 1e9
+    if late { n + 1e6 } else { n }
+}
+
+/// The name a folder gives to the comic in it. `Volume 3` and `Manga` give none.
+fn folder_name(dir: str) -> str {
+    let clean = bare_ends(without_remarks(spaced(dir)))
+    let name = if read_mark(clean, true, false) is .Some(m) { bare_ends(m.before) } else { clean }
+    if plain_title(name).is_empty() || list_has(SORTS, plain_title(name)) { "" } else { name }
+}
+
+/// What a comic's file is called, and where it is, tell which volume of what it is.
+fn as_volume(n: ItemName, dirs: Vec<str>, name: str, tags: Map<str, str>) -> ItemName {
+    let clean = bare_ends(without_remarks(spaced(name)))
+    if read_mark(clean, true, false).is_none() { clean = bare_ends(without_remarks(volume_opened(spaced(name), true))) }
+    let folders = [x.clone() for x in [folder_name(d) for d in dirs] if !x.is_empty()]
+    let mark = read_mark(clean, true, true)
+    let told = (tags.get_cloned("series") ?? "").trim()
+    let series = if mark is .Some(m) { bare_ends(m.before) } else { told.clone() }
+    let alone = mark.is_some() && plain_title(series).is_empty()
+    if alone { series = if !told.is_empty() { told.clone() } else { if folders.is_empty() { "" } else { folders[folders.len() - 1].clone() } } }
+    if plain_title(series).is_empty() { return n.clone() }
+    let (title, by) = (clean.clone(), "")
+    // `Kentaro Miura - Berserk v01` in a folder Berserk is by someone. Without such a folder it may all be the title.
+    let pieces = series.split(" - ")
+    if mark.is_some() && pieces.len() > 1 && !alone {
+        let last = pieces[pieces.len() - 1].clone()
+        if folders.any({ x => plain_title(x) == plain_title(last) }) || (!told.is_empty() && plain_title(told) == plain_title(last)) {
+            by = pieces[0].trim()
+            title = clean[series.len() - last.len()..clean.len()].clone()
+            series = last.trim()
+        }
+    }
+    if alone { title = "$series $clean" }
+    let artist = plain_person(tags.get_cloned("artist") ?? "")
+    if artist.is_empty() { artist = by }
+    if artist.is_empty() { for x in folders { if !plain_title(x).starts_with(plain_title(series)) { artist = x.clone() } } }
+    let number = if mark is .Some(m) { if m.what == "Chapter" { "Chapter ${m.number}" } else { m.number.clone() } } else { n.number.clone() }
+    ItemName {
+        title: if mark.is_some() { title.clone() } else { n.title.clone() }, artist: artist.clone(), series: if told.is_empty() { series } else { told }, number,
+        // Two comics may each have a file named `01`. Otherwise this stays what it was, as corrections are kept under it.
+        grp: if alone { "${plain_title(title)}|${plain_title(artist)}" } else { n.grp.clone() }, ..n.clone()
+    }
+}
+
+/// A number at the end of a few words, such as `Mistborn 01`.
+fn numbered(t: str) -> Option<VolumeMark> {
+    let m = read_mark(t, false, false) ?? read_mark(t, false, true) ?? VolumeMark { before: "", what: "", number: "", after: "" }
+    let before = words(m.before)
+    if before.is_empty() || plain_title(m.before).is_empty() || !bare_ends(m.after).is_empty() || m.number.len() > 5 || list_has(NO_SERIES, before[before.len() - 1]) { return .None }
+    .Some(VolumeMark { before: bare_ends(m.before), ..m.clone() })
+}
+
+/// The series of a book that has none in its tags, from its title and the name of its file or folder.
+fn in_series(n: ItemName, dirs: Vec<str>, name: str) -> ItemName {
+    if !n.series.trim().is_empty() { return n.clone() }
+    let title = bare_ends(without_remarks(n.title))
+    if read_mark(title, false, false).is_none() { title = bare_ends(without_remarks(volume_opened(n.title, false))) }
+    if read_mark(title, false, false) is .Some(m) {
+        let (s, rest) = (bare_ends(m.before), m.after.trim())
+        if m.what == "Book" {
+            // `Leviathan Wakes: The Expanse, Book 1` and `Leviathan Wakes: Book 1 of The Expanse`.
+            if lower(rest).starts_with("of ") { s = bare_ends(rest[3..rest.len()]) } else if s.contains(": ") { s = s[(s.find(": ") ?? 0) + 2..s.len()].clone() }
+        }
+        if !plain_title(s).is_empty() { return ItemName { series: s, number: m.number.clone(), ..n.clone() } }
+    }
+    let whole = spaced(name)
+    for t in [n.title.clone(), whole.clone()] { for r in remarks(t) { if numbered(r) is .Some(m) { return ItemName { series: m.before.clone(), number: m.number.clone(), ..n.clone() } } } }
+    let pieces = [x.trim() for x in without_remarks(whole).split(" - ")]
+    for i in 0..pieces.len() - 1 {
+        let .Some(m) = numbered(pieces[i]) else { continue }
+        // `Catch 22 - Joseph Heller` is no series, and `Dune 01 - Dune` is one.
+        if i == 0 && !pieces[i].contains(" 0") { continue }
+        return ItemName { series: m.before.clone(), number: m.number.clone(), artist: if i == 0 && plain_title(n.artist) == plain_title(pieces[0]) { "" } else { n.artist.clone() }, ..n.clone() }
+    }
+    // `Author/Series/01 - Title`.
+    if pieces.len() > 1 && dirs.len() > 1 && number_at(pieces[0], 0) is .Some(x) && x.1 == pieces[0].len() {
+        let own = folder_name(dirs[dirs.len() - 1])
+        if !own.is_empty() && plain_title(own) != plain_title(title) { return ItemName { series: own, number: x.0.clone(), artist: if n.artist == pieces[0] { folder_name(dirs[dirs.len() - 2]) } else { n.artist.clone() }, ..n.clone() } }
+    }
+    n.clone()
+}
+
+/// What a series counts as, however it is written.
+pub fn series_key(name: str) -> str {
+    let w = words(name)
+    while w.len() > 1 && list_has(SERIES_WORDS, w[w.len() - 1]) { let _ = w.pop() ?? "" }
+    plain_title(std.text.join(w, " "))
+}
+
+/// A book's title among the others of its series, which need not say the name of it again.
+pub fn within(title: str, series: str) -> str {
+    let clean = bare_ends(without_remarks(title))
+    let .Some(m) = read_mark(clean, true, false) else { return title.clone() }
+    if !list_has("Volume,Chapter", m.what) || series_key(bare_ends(m.before)) != series_key(series) { return title.clone() }
+    let rest = bare_ends(m.after)
+    "${m.what} ${m.number}${if rest.is_empty() { "" } else { ": $rest" }}"
+}
+
+/// Of several series a service names, the book's own: `Discworld` and not `Discworld: Death`, and not a long list that it
+/// is also on.
+fn own_series(all: Vec<(str, str)>) -> (str, str) {
+    let best = ("", "")
+    let least: f64 = 1e10
+    for x in all {
+        if x.0.trim().is_empty() || all.any({ y => x.0.starts_with("${y.0}: ") }) { continue }
+        if volume_place(x.1) < least {
+            least = volume_place(x.1)
+            best = (x.0.trim(), x.1.trim())
+        }
+    }
+    best
+}
+
+// ---- which books share a picture ----
+
+@derive(sql.Row) struct Volume { grp: str, series: str, number: str, title: str, artist: str, ext: str }
+struct Shelved { artists: Vec<str>, books: Vec<Volume> }
+
+fn told_key(library: i64, grp: str) -> str { "series:$library:$grp" }
+
+/// What someone said about the series of a book.
+fn told_series(library: i64, grp: str) -> Option<Told> needs { sql.Db } fails { sql.Error } {
+    let text = get_fix(told_key(library, grp))?
+    if text.is_empty() { return .None }
+    try { .Some(std.json.decode<Told>(text)?) } catch { _ => .None }
+}
+
+/// Notes for each book of a library which picture it is behind: that of its series, when there is more than one book of it.
+pub fn gather_series(l: Library) needs { sql.Db } fails { sql.Error } {
+    if l.kind != "books" || l.folders { return }
+    let named = Map.new<str, Vec<Volume>>()
+    // The other columns are those of the row that has the longest name for it.
+    for v in sql"SELECT grp, max(series) AS series, number, title, artist, ext FROM items WHERE library_id = ${l.id} AND series <> '' GROUP BY grp".query_as<Volume>()? {
+        let key = series_key(v.series)
+        if key.is_empty() { continue }
+        let all = named.get_cloned(key) ?? []
+        all.push(v.clone())
+        named.insert(key, all)
+    }
+    let want = Map.new<str, str>()
+    for key in named.keys() {
+        for x in parted(key, named.get_cloned(key) ?? []) { if x.1.len() > 1 { for v in x.1 { want.insert(v.grp.clone(), "set:${x.0}") } } }
+    }
+    let wrong: Vec<(str, str)> = []
+    for x in sql"SELECT grp AS a, pile AS b FROM items WHERE library_id = ${l.id} GROUP BY grp, pile".query_as<Pair>()? {
+        let to = want.get_cloned(x.a) ?? ""
+        if x.b != to { wrong.push((x.a.clone(), to)) }
+    }
+    if wrong.is_empty() { return }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { for x in wrong { let _ = sql"UPDATE items SET pile = ${x.1} WHERE library_id = ${l.id} AND grp = ${x.0}".exec()? } }
+    })?
+}
+
+/// Whether only its title says what series a book is in.
+fn only_titled(v: Volume) -> bool { !list_has(COMICS, v.ext) && !plain_title(v.artist).is_empty() && in_series(ItemName { title: v.title.clone(), grp: "" }, [], "").series == v.series }
+
+fn shares_author(all: Vec<str>, artist: str) -> bool { all.any({ a => same_people(a, artist) }) }
+
+/// Books under one name that are not of one series: a comic and the novel it was made from, or two textbooks with one title.
+fn parted(key: str, all: Vec<Volume>) -> Vec<(str, Vec<Volume>)> {
+    let (drawn, written) = ([v.clone() for v in all if list_has(COMICS, v.ext)], [v.clone() for v in all if !list_has(COMICS, v.ext)])
+    let twice = drawn.any({ a => !a.number.is_empty() && written.any({ b => a.number == b.number }) })
+    let out: Vec<(str, Vec<Volume>)> = if twice { [("$key|comics", drawn)] } else { [] }
+    let rest = if twice { written } else { all.clone() }
+    // A name that was only read from the title needs the same author. One that is a series by its tags may have many.
+    let first = Shelved { artists: [v.artist.clone() for v in rest if !only_titled(v)], books: [v.clone() for v in rest if !only_titled(v)] }
+    let sets: Vec<Shelved> = if first.books.is_empty() { [] } else { [first] }
+    for v in rest {
+        if !only_titled(v) { continue }
+        let to = sets.len()
+        for i in 0..sets.len() { if to == sets.len() && shares_author(sets[i].artists, v.artist) { to = i } }
+        if to == sets.len() { sets.push(Shelved { artists: [], books: [] }) }
+        sets[to].artists.push(v.artist.clone())
+        sets[to].books.push(v.clone())
+    }
+    for i in 0..sets.len() { out.push((if i == 0 { key.clone() } else { "$key|${plain_title(sets[i].artists[0])}" }, sets[i].books.clone())) }
+    out
+}
+
+/// Says for some books what series they are in. Answers the picture they are behind then, if any.
+pub fn set_series(library: i64, ids: Vec<i64>, t: Told) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(l) = libraries()?.find({ x => x.id == library }) else { return "" }
+    let (name, number) = (t.name.trim(), t.number.trim())
+    sql.tx_write({ mut t2 =>
+        provide { sql.InTx(t2.id()) } {
+            for id in ids {
+                let .Some(grp) = sql"SELECT grp FROM items WHERE id = $id AND library_id = $library".scalar_opt<str>()? else { continue }
+                put_fix(told_key(library, grp), std.json.encode(Told { name: name.clone(), number: number.clone() }))?
+                let _ = sql"UPDATE items SET series = $name, number = CASE WHEN $number = '' THEN number ELSE $number END WHERE library_id = $library AND grp = $grp".exec()?
+            }
+        }
+    })?
+    gather_series(l)?
+    pile_of(ids)?
+}
+
+/// A book that was given another folder is still the same one, although its folder may have said whose it is, or what. What
+/// was said about it goes along, unless another book is known by its new name.
+fn carry_book(library: i64, was: Looked, n: ItemName) needs { sql.Db } fails { sql.Error } {
+    if was.grp.starts_with("/") || n.grp.starts_with("/") || sql"SELECT 1 FROM items WHERE library_id = $library AND grp = ${n.grp} LIMIT 1".scalar_opt<i64>()?.is_some() { return }
+    for kind in ["item", "apart", "series"] {
+        let (old, new) = (get_fix("$kind:$library:${was.grp}")?, "$kind:$library:${n.grp}")
+        if !old.is_empty() && get_fix(new)?.is_empty() { put_fix(new, old)? }
+    }
+    if n.series.is_empty() && !was.series.is_empty() && told_series(library, n.grp)?.is_none() { put_fix(told_key(library, n.grp), std.json.encode(Told { name: was.series.clone(), number: was.number.clone() }))? }
+}
+
+/// Takes back what was said, so that the files are asked again.
+pub fn forget_series(library: i64, ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let .Some(l) = libraries()?.find({ x => x.id == library }) else { return }
+    for id in ids {
+        let .Some(grp) = sql"SELECT grp FROM items WHERE id = $id AND library_id = $library".scalar_opt<str>()? else { continue }
+        drop_fix_named(told_key(library, grp))?
+        let _ = sql"UPDATE items SET series = '', number = '', sought = 0, mtime = $LOOK_AGAIN WHERE library_id = $library AND grp = $grp".exec()?
+    }
+    gather_series(l)?
+}
+
+/// The key of the series that the first of these is shown in, as the page's addresses have it.
+fn pile_of(ids: Vec<i64>) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = ids.get_cloned(0) else { return "" }
+    let key = sql"SELECT pile FROM items WHERE id = $id".scalar_opt<str>()? ?? ""
+    if key.is_empty() { "" } else { key[4..key.len()].clone() }
+}
+
+/// The series of a library by name, to choose from.
+pub fn series_names(library: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let (out, known): (Vec<str>, Set<str>) = ([], Set.new<str>())
+    for x in sql"SELECT series AS text FROM items WHERE library_id = $library AND series <> '' GROUP BY series ORDER BY count(DISTINCT grp) DESC, series".query_as<Text>()? { if known.insert(series_key(x.text)) { out.push(x.text.clone()) } }
+    out.sort()
+    out
+}
+
+// ---- how a series looks ----
+
+/// The files behind a picture, by book and in their order.
+fn by_book(all: Vec<Item>) -> Vec<Vec<Item>> {
+    let (out, at): (Vec<Vec<Item>>, Map<str, u64>) = ([], Map.new<str, u64>())
+    for x in all {
+        if at.get_cloned(x.grp) is .Some(i) { out[i].push(x.clone()) } else {
+            at.insert(x.grp.clone(), out.len())
+            out.push([x.clone()])
+        }
+    }
+    out.sort_by({ a, b =>
+        let (x, y) = (volume_place(number_in(a)), volume_place(number_in(b)))
+        if x < y { .Less } else if x > y { .Greater } else { lower(a[0].title).cmp(lower(b[0].title)) }
+    })
+    out
+}
+
+fn number_in(all: Vec<Item>) -> str {
+    for x in all { if !x.number.is_empty() { return x.number.clone() } }
+    ""
+}
+
+/// The one of these that most have. With `half`, at least half of them.
+fn most_common(all: Vec<str>, half: bool) -> str {
+    let (best, n): (str, u64) = ("", 0)
+    let named = [x.clone() for x in all if !x.trim().is_empty()]
+    for x in named {
+        let k = named.filter({ y => y == x }).len()
+        if k > n || (k == n && x < best) {
+            best = x.clone()
+            n = k
+        }
+    }
+    if half && n * 2 < named.len() { "" } else { best }
+}
+
+/// One picture for a whole series: the cover of its first book, and what all of them come to.
+fn series_card(all: Vec<Item>, key: str, want: str) -> Card {
+    let books = by_book(all)
+    let c = card_of(all, want)
+    if books.len() < 2 { return c }
+    let first = card_of(books[0], want)
+    let people = [b[0].artist.clone() for b in books]
+    let by = most_common(people, true)
+    let marks = [read_mark(bare_ends(without_remarks(b[0].title)), true, false) ?? VolumeMark { before: "", what: "", number: "", after: "" } for b in books]
+    let drawn = books.all({ b => list_has(COMICS, b[0].ext) })
+    let unit = if marks.all({ m => m.what == "Chapter" }) { "chapter" } else if marks.any({ m => m.what == "Volume" }) { "volume" } else if drawn { "issue" } else { "book" }
+    Card {
+        id: first.id, pic: first.pic, sort: first.sort.clone(), ext: first.ext.clone(), face: first.face.clone(), title: most_common([x.series.clone() for x in all], false), year: 0,
+        artist: if by.is_empty() && people.any({ x => !x.is_empty() }) { "Several authors" } else { by }, narrator: "", series: "", number: "", season: 0, episode: 0,
+        pile: key[4..key.len()].clone(), books: books.len(), unit, ..c.clone()
+    }
+}
+
+/// The series of which every book is among these, with all their files.
+fn whole_series(ids: Vec<i64>) -> Vec<Vec<Item>> needs { sql.Db } fails { sql.Error } {
+    let (out, known, mine): (Vec<Vec<Item>>, Set<str>, Set<str>) = ([], Set.new<str>(), Set.new<str>())
+    let first: Vec<Item> = []
+    for id in ids { if item(id)? is .Some(x) {
+        let _ = mine.insert("${x.library_id} ${x.grp}")
+        let pile = pile_of([id])?
+        if !pile.is_empty() && known.insert("${x.library_id} $pile") { first.push(x.clone()) }
+    } }
+    for x in first {
+        let all = items_of_set(x.library_id, "set:${pile_of([x.id])?}")?
+        if all.len() > 1 && all.all({ y => mine.contains("${y.library_id} ${y.grp}") }) { out.push(all) }
+    }
+    out
+}
+
+// ---- asking about it ----
+
+/// Asks once about each book that does not say its series itself: Open Library, and then Audible, which knows more of them.
+/// Returns whether there was one to ask about. Comics are not asked about, as neither service knows their files.
+pub fn seek_series(f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    let comics = sql.list([x.clone() for x in COMICS.split(",")])
+    for l in libraries()? {
+        if l.kind != "books" || l.folders || !l.online { continue }
+        let .Some(id) = sql"SELECT id FROM items WHERE library_id = ${l.id} AND sought = 0 AND series = '' AND title <> '' AND artist <> '' AND ext NOT IN $comics ORDER BY grp, id LIMIT 1".scalar_opt<i64>()? else { continue }
+        let .Some(x) = item(id)? else { continue }
+        // Its other half may say so already, and a person may have said that there is none.
+        let known = items_in(l.id, x.grp)?.any({ y => !y.series.is_empty() }) || told_series(l.id, x.grp)?.is_some()
+        let (name, number) = if known { ("", "") } else { find_series(x.title, x.artist, torrent_settings()?, std.path.join(f.temp, "series"))? }
+        let _ = sql"UPDATE items SET sought = ${now_s()}, series = CASE WHEN series = '' THEN $name ELSE series END, number = CASE WHEN series = '' AND $name <> '' THEN $number ELSE number END WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
+        if !name.is_empty() { gather_series(l)? }
+        return true
+    }
+    false
+}
+
+fn find_series(title: str, artist: str, s: TorrentSettings, folder: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    let want = Match { title: title.clone(), year: 0, tmdb: "", artist: artist.clone() }
+    let books = find_books(title, artist, s, folder)?
+    for found in [books.clone(), find_spoken(title, artist, books, s, folder)?] {
+        if sure_work(want, [x.clone() for x in found if !x.series.is_empty()]) is .Some(m) { return (m.series.clone(), m.number.clone()) }
+    }
+    ("", "")
+}

@@ -67,7 +67,7 @@ pub fn scan(given: Library, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.s
     }
     queued += offer_all(l, found)?
     // Some have another name now, which says what they are.
-    if sql"SELECT 1 FROM items WHERE library_id = ${l.id} AND mtime = $LOOK_AGAIN LIMIT 1".scalar_opt<i64>()?.is_some() { Jobs.ask_look() }
+    if sql"SELECT 1 FROM items WHERE library_id = ${l.id} AND mtime < 0 LIMIT 1".scalar_opt<i64>()?.is_some() { Jobs.ask_look() }
     // An unreadable folder has shown nothing yet.
     if l.waiting && !Jobs.stopping() { nothing_waits(l)? }
     if l.first_look && !Jobs.stopping() && (try { std.sys.Fs.list(l.path)?; true } catch { _ => false }) { looked(l)? }

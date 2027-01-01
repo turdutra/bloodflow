@@ -183,6 +183,8 @@ fn move_undo(from: str, to: str) needs { sql.Db } fails { sql.Error } {
 
 /// The time of an item that has to be looked into once more. No file has it.
 const LOOK_AGAIN: i64 = -1
+/// The same, for one that has another name now.
+const MOVED: i64 = -2
 
 /// Everything that is noted under a name goes on under another. With `queue` its place in the queue does as well, or the
 /// next scan would send it through its flow again.
@@ -192,7 +194,7 @@ fn move_record(from: str, to: str, queue: bool = true) needs { sql.Db } fails { 
     // It is looked into once more, because its name says what it is. Its picture and its last run stay.
     if sql"SELECT id FROM items WHERE path = $from".scalar_opt<i64>()? is .Some(id) {
         let _ = sql"DELETE FROM items WHERE path = $to".exec()?
-        let _ = sql"UPDATE items SET path = $to, mtime = $LOOK_AGAIN WHERE id = $id".exec()?
+        let _ = sql"UPDATE items SET path = $to, mtime = $MOVED WHERE id = $id".exec()?
     }
     if !queue { return }
     // By id, because a change by path reads the whole table.

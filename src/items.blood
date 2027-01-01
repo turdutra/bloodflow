@@ -39,7 +39,9 @@ const ITEM_COLS: str = "m.id, m.path, m.library_id, m.ext, m.size, m.mtime, m.li
 /// Empty and 0 mean any; `stage` of -1 is every stage. `want` is the subtitle language a person cares about, and
 /// `lacking` leaves only what lacks it. `sort` is name, new or size.
 @derive(std.Json)
-pub struct ItemFilter { library: i64 = 0, stage: i64 = -1, sub: i64 = 0, find: str = "", want: str = "", lacking: bool = false, audio: str = "", lines: i64 = 0, sort: str = "name", from: i64 = 0 }
+pub struct ItemFilter { library: i64 = 0, stage: i64 = -1, sub: i64 = 0, find: str = "", want: str = "", lacking: bool = false, audio: str = "", lines: i64 = 0, sort: str = "name", from: i64 = 0,
+    /// Only the books of this series, and with `flat` each book for itself.
+    set: str = "", flat: bool = false }
 
 /// One picture on the page: a film with its versions, a series with its episodes, an album, a photo.
 @derive(std.Json)
@@ -48,7 +50,9 @@ pub struct Card { id: i64, title: str, year: i64, artist: str, sort: str, ext: s
     file_id: i64, reason: str, told: str, once: i64, season: i64, episode: i64, name: str,
     lacks: bool, unread: bool,
     /// What its picture is of, and the kinds of its e-books, such as `epub,pdf`.
-    face: str = "", texts: str = "" }
+    face: str = "", texts: str = "",
+    /// For a series: its key, how many books it has and what they are called. For a book in one: its title among them.
+    pile: str = "", books: u64 = 0, unit: str = "", within: str = "" }
 
 @derive(std.Json)
 pub struct LibraryPage { cards: Vec<Card>, found: u64, total: u64, stages: Vec<u64>, subs: Vec<u64>, lacking: u64, audio: Vec<str>, lines: Vec<i64>, looking: bool, asked: i64,
@@ -57,7 +61,9 @@ pub struct LibraryPage { cards: Vec<Card>, found: u64, total: u64, stages: Vec<u
     /// Torrents for this library that are not in it yet.
     torrents: Vec<TorrentRow>,
     /// How many torrents it leaves alone, and what stops it.
-    old: i64 = 0, trouble: Trouble = Trouble {} }
+    old: i64 = 0, trouble: Trouble = Trouble {},
+    /// How many things are behind the pictures, which for a series are its books. `of` is the series that is looked at.
+    things: u64 = 0, of: Option<Card> = .None }
 
 /// Pictures one part of the page shows. More come as someone scrolls.
 const PAGE_CARDS: i64 = 120
@@ -86,7 +92,7 @@ pub fn lines_of(w: i64, h: i64) -> i64 {
     if side >= 1800 { 2160 } else if side >= 1260 { 1440 } else if side >= 900 { 1080 } else if side >= 650 { 720 } else if side > 0 { 576 } else { 0 }
 }
 
-@derive(sql.Row) struct Looked { size: i64, mtime: i64, sides: str }
+@derive(sql.Row) struct Looked { size: i64, mtime: i64, sides: str, grp: str, series: str, number: str }
 
 /// Notes what one file holds, unless nothing changed since. `sides` are the subtitle files beside it.
 fn look_at(l: Library, now: Found, sides: Vec<str>, again: bool = false) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
@@ -102,7 +108,7 @@ fn note_for(l: Library, now: Found, sides: Vec<str>, again: bool = false) -> Opt
     let (size, mtime) = (if l.folders { std.num.max(now.size, 1) } else { now.size }, now.mtime)
     if size == 0 { return .None }
     let beside = std.text.join(sides, "/")
-    let before = sql"SELECT size, mtime, sides FROM items WHERE path = $path".query_opt<Looked>()?
+    let before = sql"SELECT size, mtime, sides, grp, series, number FROM items WHERE path = $path".query_opt<Looked>()?
     if !again && before is .Some(x) { if x.size == size && x.mtime == mtime && x.sides == beside { return .None } }
     // Under a name nobody knows, it may be a file that is known.
     if before.is_none() && has_followers(l, now)? {
@@ -146,8 +152,14 @@ fn note_for(l: Library, now: Found, sides: Vec<str>, again: bool = false) -> Opt
         let b = epub_tags(path)
         for x in [("title", b.title.clone()), ("artist", b.author.clone()), ("date", b.year.clone()), ("series", b.series.clone()), ("number", b.number.clone())] { if !x.1.trim().is_empty() { tags.insert(x.0.clone(), x.1.clone()) } }
     }
+    if extension(path) == "cbz" && !l.folders {
+        let b = comic_tags(path)
+        for x in [("artist", b.author.clone()), ("date", b.year.clone()), ("series", b.series.clone()), ("number", b.number.clone())] { if !x.1.trim().is_empty() { tags.insert(x.0.clone(), x.1.clone()) } }
+    }
     let n = placed(l, own_name(l, path, tags)?)?
+    if before is .Some(x) { if x.mtime == MOVED && l.kind == "books" && x.grp != n.grp { carry_book(l.id, x, n)? } }
     if title_fix(l.id, n.grp)? is .Some(m) { n = ItemName { title: m.title.clone(), year: m.year.to_i64(), tmdb: m.tmdb.clone(), artist: if m.artist.is_empty() { n.artist.clone() } else { m.artist.clone() }, series: if m.series.is_empty() { n.series.clone() } else { m.series.clone() }, number: if m.number.is_empty() { n.number.clone() } else { m.number.clone() }, narrator: if m.narrator.is_empty() { n.narrator.clone() } else { m.narrator.clone() }, ..n.clone() } }
+    if l.kind == "books" { if told_series(l.id, n.grp)? is .Some(t) { n = ItemName { series: t.name.clone(), number: if t.number.is_empty() { n.number.clone() } else { t.number.clone() }, ..n.clone() } } }
     .Some(sql"INSERT INTO items(path, library_id, ext, size, mtime, sides, lines, width, height, codec, seconds, audio, subs, pictures, problem, title, year, artist, season, episode, tmdb, grp, name, narrator, series, number, inode) VALUES($path, ${l.id}, ${extension(path)}, $size, $mtime, $beside, ${lines_of(w, h)}, $w, $h, $codec, $seconds, ${std.text.join(audio, ",")}, ${std.text.join(subs, ",")}, ${std.text.join(pictures, ",")}, $problem, ${n.title}, ${n.year}, ${n.artist}, ${n.season}, ${n.episode}, ${n.tmdb}, ${n.grp}, ${n.name}, ${n.narrator}, ${n.series}, ${n.number}, ${now.mark.inode}) ON CONFLICT(path) DO UPDATE SET library_id = excluded.library_id, inode = excluded.inode, ext = excluded.ext, size = excluded.size, mtime = excluded.mtime, sides = excluded.sides, lines = excluded.lines, width = excluded.width, height = excluded.height, codec = excluded.codec, seconds = excluded.seconds, audio = excluded.audio, subs = excluded.subs, pictures = excluded.pictures, problem = excluded.problem, title = excluded.title, year = CASE WHEN excluded.year = 0 AND items.grp = excluded.grp THEN items.year ELSE excluded.year END, artist = CASE WHEN excluded.artist = '' AND items.grp = excluded.grp THEN items.artist ELSE excluded.artist END, narrator = CASE WHEN excluded.narrator = '' AND items.grp = excluded.grp THEN items.narrator ELSE excluded.narrator END, series = CASE WHEN excluded.series = '' AND items.grp = excluded.grp THEN items.series ELSE excluded.series END, number = CASE WHEN excluded.number = '' AND items.grp = excluded.grp THEN items.number ELSE excluded.number END, name = excluded.name, season = excluded.season, episode = excluded.episode, tmdb = CASE WHEN excluded.tmdb = '' AND items.grp = excluded.grp THEN items.tmdb ELSE excluded.tmdb END, pic = CASE WHEN items.grp = excluded.grp AND (items.pic > 0 OR items.size = excluded.size) THEN items.pic ELSE 0 END, grp = excluded.grp")
 }
 
@@ -183,7 +195,7 @@ pub fn correct_title(id: i64, m: Match) -> bool needs { sql.Db, std.sys.Fs, std.
     let key = "item:${x.library_id}:${x.grp}"
     if m.title.trim().is_empty() {
         let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
-        let _ = sql"UPDATE items SET mtime = 0, pic = 0, tmdb = '', cover = '', year = 0, artist = '', narrator = '', series = '', number = '' WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
+        let _ = sql"UPDATE items SET mtime = 0, pic = 0, tmdb = '', cover = '', year = 0, artist = '', narrator = '', series = '', number = '', sought = 0 WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
         return true
     }
     put_fix(key, std.json.encode(Match { title: m.title.trim(), ..m.clone() }))?
@@ -210,7 +222,13 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
     let n: u64 = 0
     let outside = Map.new<str, u64>()
     let dirs: Vec<str> = [no_slash(l.path)]
+    let gathered = now_s()
     while !dirs.is_empty() && !Jobs.stopping() {
+        // The first look takes long, and series should not wait for its end.
+        if now_s() - gathered >= 20 {
+            gather_series(l)?
+            gathered = now_s()
+        }
         let dir = dirs.pop() ?? ""
         // Removed meanwhile: whoever adds it again need not wait for the rest.
         if sql"SELECT 1 FROM libraries WHERE id = ${l.id}".scalar_opt<i64>()?.is_none() { return n }
@@ -245,6 +263,7 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
     if Jobs.stopping() { return n }
     forget_items(l)?
     let _ = pair_books(l)?
+    gather_series(l)?
     mark_items(l.id)?
     let left = outside.keys()
     left.sort()
@@ -341,37 +360,75 @@ fn stage_of(rank: i64) -> i64 { match rank { 0 => NEEDS, 1 => RUNS, 2 => WAITS, 
 /// The rank whose stage this is.
 fn rank_of(stage: i64) -> i64 { match stage { 0 => 0, 1 => 3, 2 => 2, 3 => 1, _ => 4 } }
 
-fn order_of(sort: str) -> str { match sort { "new" => "max(mtime) DESC, grp", "size" => "sum(size) DESC, grp", _ => "min(title) COLLATE NOCASE, min(year), grp" } }
+fn order_of(sort: str) -> str { match sort { "new" => "max(mtime) DESC, grp", "size" => "sum(size) DESC, grp", "number" => "min(place), min(title) COLLATE NOCASE, grp", _ => "min(title) COLLATE NOCASE, min(year), grp" } }
+
+/// What is behind one picture: a series for books that are in one, and otherwise a group. A search for one book's title
+/// finds that book, and one for the series or its author the series.
+fn shelf_key(x: ItemFilter, name: bool = false) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let single = sql.unsafe_raw(if name { "m.title" } else { "m.grp" })
+    // Most libraries have no series, and are sorted by an index then.
+    if !x.set.is_empty() || shelf_plain(x)? { return single }
+    let other = sql.unsafe_raw(if name { "m.series" } else { "m.pile" })
+    sql"CASE WHEN m.pile = '' OR (${x.find} <> '' AND instr(lower(m.title), lower(${x.find})) > 0 AND instr(lower(m.series), lower(${x.find})) = 0) THEN $single ELSE $other END"
+}
+
+/// Whether every picture is one thing.
+fn shelf_plain(x: ItemFilter) -> bool needs { sql.Db } fails { sql.Error } { x.flat || sql"SELECT 1 FROM items WHERE library_id = ${x.library} AND pile <> '' LIMIT 1".scalar_opt<i64>()?.is_none() }
+
+/// The same order as `volume_place`.
+const ITEM_PLACE: str = "CASE WHEN m.number LIKE 'Chapter %' THEN 1000000 + CAST(substr(m.number, 9) AS REAL) WHEN m.number GLOB '[0-9]*' THEN CAST(m.number AS REAL) ELSE 1000000000 END"
 
 /// The groups that fit, in the order asked for: a part of them, or all when `most` is -1. The database does the sorting
 /// out: carrying every row of a large library here took longer than finding them.
 fn groups(x: ItemFilter, most: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let order = sql.unsafe_raw(order_of(x.sort))
+    let order = sql.unsafe_raw(order_of(if !x.set.is_empty() && x.sort != "new" && x.sort != "size" { "number" } else { x.sort }))
+    let (key, name, pile, place) = (shelf_key(x)?, shelf_key(x, true)?, "set:${x.set}", sql.unsafe_raw(if x.set.is_empty() { "0" } else { ITEM_PLACE }))
     let skip = std.num.max(x.from, 0)
     // Without a stage nothing has to be looked up elsewhere, which with 50,000 files is the slow part.
     if x.stage < 0 && x.sub == 0 {
-        return [r.text.clone() for r in sql"SELECT grp AS text FROM (SELECT m.grp AS grp, m.title AS title, m.year AS year, m.mtime AS mtime, m.size AS size, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM items m WHERE m.library_id = ${x.library} AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp HAVING NOT ${x.lacking} OR max(lacks) > 0 ORDER BY $order LIMIT $most OFFSET $skip".query_as<Text>()?]
+        return [r.text.clone() for r in sql"SELECT grp AS text FROM (SELECT $key AS grp, $name AS title, $place AS place, m.year AS year, m.mtime AS mtime, m.size AS size, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM items m WHERE m.library_id = ${x.library} AND (${x.set} = '' OR m.pile = $pile) AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.series || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp HAVING NOT ${x.lacking} OR max(lacks) > 0 ORDER BY $order LIMIT $most OFFSET $skip".query_as<Text>()?]
     }
     let (from, rank, sub) = (sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_RANK), sql.unsafe_raw(ITEM_SUB))
-    [r.text.clone() for r in sql"SELECT grp AS text FROM (SELECT m.grp AS grp, m.title AS title, m.year AS year, m.mtime AS mtime, m.size AS size, $rank AS rank, $sub AS sub, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM $from WHERE m.library_id = ${x.library} AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp HAVING (${x.stage} < 0 OR min(rank) = ${rank_of(x.stage)}) AND (${x.sub} = 0 OR min(sub) = ${x.sub}) AND (NOT ${x.lacking} OR max(lacks) > 0) ORDER BY $order LIMIT $most OFFSET $skip".query_as<Text>()?]
+    [r.text.clone() for r in sql"SELECT grp AS text FROM (SELECT $key AS grp, $name AS title, $place AS place, m.year AS year, m.mtime AS mtime, m.size AS size, $rank AS rank, $sub AS sub, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM $from WHERE m.library_id = ${x.library} AND (${x.set} = '' OR m.pile = $pile) AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.series || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp HAVING (${x.stage} < 0 OR min(rank) = ${rank_of(x.stage)}) AND (${x.sub} = 0 OR min(sub) = ${x.sub}) AND (NOT ${x.lacking} OR max(lacks) > 0) ORDER BY $order LIMIT $most OFFSET $skip".query_as<Text>()?]
 }
 
 /// How many groups there are of each kind, whatever stage was chosen.
 fn tally(x: ItemFilter) -> Vec<Group> needs { sql.Db } fails { sql.Error } {
     let (from, rank, sub) = (sql.unsafe_raw(ITEM_FROM), sql.unsafe_raw(ITEM_RANK), sql.unsafe_raw(ITEM_SUB))
-    sql"SELECT rank, sub, lacks, count(*) AS n FROM (SELECT min(rank) AS rank, min(sub) AS sub, max(lacks) AS lacks FROM (SELECT m.grp AS grp, $rank AS rank, $sub AS sub, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM $from WHERE m.library_id = ${x.library} AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp) GROUP BY rank, sub, lacks".query_as<Group>()?
+    let (key, pile) = (shelf_key(x)?, "set:${x.set}")
+    sql"SELECT rank, sub, lacks, count(*) AS n FROM (SELECT min(rank) AS rank, min(sub) AS sub, max(lacks) AS lacks FROM (SELECT $key AS grp, $rank AS rank, $sub AS sub, (${x.want} <> '' AND m.lines > 0 AND instr(',' || m.subs || ',' || m.pictures || ',', ',' || ${x.want} || ',') = 0) AS lacks FROM $from WHERE m.library_id = ${x.library} AND (${x.set} = '' OR m.pile = $pile) AND (${x.lines} = 0 OR m.lines = ${x.lines}) AND (${x.audio} = '' OR instr(',' || m.audio || ',', ',' || ${x.audio} || ',') > 0) AND (${x.find} = '' OR instr(lower(m.title || ' ' || m.artist || ' ' || m.series || ' ' || m.path), lower(${x.find})) > 0)) GROUP BY grp) GROUP BY rank, sub, lacks".query_as<Group>()?
 }
 
 fn fits(g: Group, x: ItemFilter) -> bool { (x.stage < 0 || stage_of(g.rank) == x.stage) && (x.sub == 0 || g.sub == x.sub) && (!x.lacking || g.lacks > 0) }
 
 /// Everything in a group of a library, as it lies in seasons and albums. Only one group at a time: asked for a list of
 /// them, the database reads the whole library.
-fn items_in(library: i64, grp: str) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+fn items_in(library: i64, grp: str) -> Vec<Item> needs { sql.Db } fails { sql.Error } { items_where(library, sql"m.grp = $grp")? }
+
+/// Everything in a series, asked for at once: some have hundreds of chapters. Only with the first half does the database
+/// see that its index has them all.
+fn items_of_set(library: i64, pile: str) -> Vec<Item> needs { sql.Db } fails { sql.Error } { items_where(library, sql"m.pile <> '' AND m.pile = $pile")? }
+
+fn items_where(library: i64, which: sql.Query) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
     let (cols, from, stage, sub) = (sql.unsafe_raw(ITEM_COLS), sql.unsafe_raw(FEW_FROM), sql.unsafe_raw(ITEM_STAGE), sql.unsafe_raw(ITEM_SUB))
     let out: Vec<Item> = []
-    for x in sql"SELECT $cols, $stage AS stage, $sub AS sub FROM $from WHERE m.library_id = $library AND m.grp = $grp ORDER BY m.season, m.episode, m.path COLLATE NOCASE, m.id, k.id".query_as<Item>()? {
+    for x in sql"SELECT $cols, $stage AS stage, $sub AS sub FROM $from WHERE m.library_id = $library AND $which ORDER BY m.season, m.episode, m.path COLLATE NOCASE, m.id, k.id".query_as<Item>()? {
         if out.is_empty() || out[out.len() - 1].id != x.id { out.push(x.clone()) }
     }
+    out
+}
+
+/// The groups behind some pictures, by one of their files. `keys` are those that `groups` gives.
+fn ids_behind(library: i64, keys: Vec<str>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    let plain = [k.clone() for k in keys if !k.starts_with("set:")]
+    let at: u64 = 0
+    while at < plain.len() {
+        let part = [plain[i].clone() for i in at..std.num.min(plain.len(), at + 500)]
+        for r in sql"SELECT min(id) AS id FROM items WHERE library_id = $library AND grp IN ${sql.list(part)} GROUP BY grp".query_as<RowId>()? { out.push(r.id) }
+        at += 500
+    }
+    for k in keys { if k.starts_with("set:") { for r in sql"SELECT min(id) AS id FROM items WHERE library_id = $library AND pile = $k GROUP BY grp".query_as<RowId>()? { if !out.contains(r.id) { out.push(r.id) } } } }
     out
 }
 
@@ -423,8 +480,11 @@ fn card_of(all: Vec<Item>, want: str) -> Card {
 pub fn library_page(x: ItemFilter, looking: bool) -> LibraryPage needs { sql.Db } fails { sql.Error } {
     let cards: Vec<Card> = []
     for g in groups(x, PAGE_CARDS)? {
-        let mine = items_in(x.library, g)?
-        if !mine.is_empty() { cards.push(card_of(mine, x.want)) }
+        let mine = if g.starts_with("set:") { items_of_set(x.library, g)? } else { items_in(x.library, g)? }
+        if mine.is_empty() { continue }
+        let c = if g.starts_with("set:") { series_card(mine, g, x.want) } else { card_of(mine, x.want) }
+        if !x.set.is_empty() { c.within = within(c.title, c.series) }
+        cards.push(c)
     }
     let page = LibraryPage { cards, found: 0, total: 0, stages: [0, 0, 0, 0, 0], subs: [0, 0, 0, 0], lacking: 0, audio: [], lines: [], looking, asked: 0, ready: 0, outside: "", torrents: [] }
     // Further down the page only needs more pictures.
@@ -437,6 +497,11 @@ pub fn library_page(x: ItemFilter, looking: bool) -> LibraryPage needs { sql.Db 
         if g.lacks > 0 { page.lacking += n }
         if fits(g, x) { page.found += n }
     }
+    page.things = if page.found == 0 || x.set.is_empty() && shelf_plain(x)? { page.found } else { ids_behind(x.library, groups(ItemFilter { from: 0, ..x.clone() }, -1)?)?.len() }
+    if !x.set.is_empty() {
+        let all = items_of_set(x.library, "set:${x.set}")?
+        if all.any({ y => y.grp != all[0].grp }) { page.of = .Some(series_card(all, "set:${x.set}", x.want)) }
+    }
     for t in sql"SELECT DISTINCT audio, lines FROM items WHERE library_id = ${x.library}".query_as<AudioLines>()? {
         for c in t.audio.split(",") { if !c.is_empty() { add_code(mut page.audio, c) } }
         if t.lines > 0 && !page.lines.contains(t.lines) { page.lines.push(t.lines) }
@@ -445,6 +510,7 @@ pub fn library_page(x: ItemFilter, looking: bool) -> LibraryPage needs { sql.Db 
     page.lines.sort_by({ a, b => b.cmp(a) })
     page.asked = sql"SELECT count(*) FROM files WHERE once <> 0 AND library_id = ${x.library}".scalar<i64>()?
     page.ready = sql"SELECT count(*) FROM files WHERE status = 'queued' AND library_id = ${x.library}".scalar<i64>()?
+    if !x.set.is_empty() { return page }
     page.outside = get_setting("outside:${x.library}")?
     page.torrents = arriving(x.library, x.find)?
     page
@@ -466,7 +532,9 @@ pub fn arriving(library: i64, find: str = "") -> Vec<TorrentRow> needs { sql.Db 
 @derive(std.Json)
 pub struct ItemView { card: Card, items: Vec<Item>, torrents: Vec<TorrentRow>, stale: Vec<Stale>, fixed: bool,
     /// Parts that someone put into this show.
-    joined: Vec<PartOf> = [] }
+    joined: Vec<PartOf> = [],
+    /// The series it is shown in, and whether someone said what series it is in.
+    pile: str = "", told: bool = false }
 
 /// With `alone`, only this one of the files behind a picture.
 pub fn item_view(id: i64, alone: bool = false) -> Option<ItemView> needs { sql.Db } fails { sql.Error } {
@@ -484,7 +552,7 @@ pub fn item_view(id: i64, alone: bool = false) -> Option<ItemView> needs { sql.D
     }
     let torrents: Vec<TorrentRow> = []
     for h in hashes { if torrent(h)? is .Some(t) { torrents.push(TorrentRow { files: "[]", ..t.clone() }) } }
-    .Some(ItemView { card: card_of(all, if home is .Some(l) { l.want.clone() } else { "" }), items: all, torrents: with_outlook(torrents)?, stale, fixed: title_fix(x.library_id, x.grp)?.is_some(), joined: if alone { [] } else if home is .Some(l) { parts_of_show(l, x.grp, all)? } else { [] } })
+    .Some(ItemView { card: card_of(all, if home is .Some(l) { l.want.clone() } else { "" }), items: all, torrents: with_outlook(torrents)?, stale, fixed: title_fix(x.library_id, x.grp)?.is_some(), joined: if alone { [] } else if home is .Some(l) { parts_of_show(l, x.grp, all)? } else { [] }, pile: pile_of([id])?, told: told_series(x.library_id, x.grp)?.is_some() })
 }
 
 /// The values of a run, to compare them later. A dash stands for none, so that it differs from a run nobody noted.
@@ -494,26 +562,29 @@ fn in_words(t: str) -> str { if t == "-" { "the flow's own values" } else { t.re
 
 // ---- a flow of someone's choice ----
 
-/// `ids` are pictures, and mean every file behind them; with `single` they mean just that file. With `all`, everything
+/// `sets` are series of the library in `filter`. `ids` are pictures, and mean every file behind them; with `single` they mean just that file. With `all`, everything
 /// that fits the filter is meant instead. Flow 0 is the library's own, once more.
 @derive(std.Json)
-pub struct ItemAsk { flow: i64, ids: Vec<i64> = [], single: bool = false, all: bool = false, filter: ItemFilter = ItemFilter {} }
+pub struct ItemAsk { flow: i64, ids: Vec<i64> = [], sets: Vec<str> = [], single: bool = false, all: bool = false, filter: ItemFilter = ItemFilter {} }
+
+/// One number for each thing that is meant: by pictures, by series, or everything that fits.
+fn things_chosen(all: bool, ids: Vec<i64>, sets: Vec<str>, x: ItemFilter) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if all { return ids_behind(x.library, groups(ItemFilter { from: 0, ..x.clone() }, -1)?)? }
+    let (out, known): (Vec<i64>, Set<i64>) = ([], Set.new<i64>())
+    for i in ids { if known.insert(i) { out.push(i) } }
+    for i in ids_behind(x.library, ["set:$s" for s in sets])? { if known.insert(i) { out.push(i) } }
+    out
+}
 
 /// Puts files in the queue for one run of a flow. Their own place in it is kept in `back`: a file that still has
 /// to go through its library's flow does so afterwards. Returns how many are waiting now.
 pub fn ask_items(a: ItemAsk) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let ids: Vec<i64> = []
-    if a.all {
-        let good = groups(ItemFilter { from: 0, ..a.filter.clone() }, -1)?
-        let at: u64 = 0
-        while at < good.len() {
-            let part = [good[i].clone() for i in at..std.num.min(good.len(), at + 500)]
-            for r in sql"SELECT id FROM items WHERE library_id = ${a.filter.library} AND grp IN ${sql.list(part)}".query_as<RowId>()? { ids.push(r.id) }
-            at += 500
-        }
-    } else if a.single { ids = a.ids.clone() } else {
-        for i in a.ids { for r in sql"SELECT b.id AS id FROM items a JOIN items b ON b.library_id = a.library_id AND b.grp = a.grp WHERE a.id = $i".query_as<RowId>()? { if !ids.contains(r.id) { ids.push(r.id) } } }
+    if a.single { ids = a.ids.clone() } else {
+        for i in things_chosen(a.all, a.ids, a.sets, a.filter)? { for r in sql"SELECT b.id AS id FROM items a JOIN items b ON b.library_id = a.library_id AND b.grp = a.grp WHERE a.id = $i".query_as<RowId>()? { ids.push(r.id) } }
     }
+    // To try again what needs someone is about the files that failed, and not about the rest of a show or a series.
+    if a.flow == 0 && a.all && a.filter.stage == NEEDS { ids = [i for i in ids if sql"SELECT 1 FROM items m JOIN files f ON f.path = m.path WHERE m.id = $i AND f.status = 'failed'".scalar_opt<i64>()?.is_some()] }
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } { ask_each(a.flow, ids)? }
     })?

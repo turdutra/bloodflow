@@ -50,7 +50,10 @@ pub fn name_item(kind: str, root: str, path: str, tags: Map<str, str>) -> ItemNa
     }
     match sort_of(path) {
         "video" => if kind == "series" { name_episode(dirs, path) } else if kind == "films" { name_film(dirs, path, loose) } else { ItemName { title: spaced(stem(path)), grp: path.clone() } },
-        "sound" => name_sound(kind, dirs, path, tags),
+        "sound" => {
+            let n = name_sound(kind, dirs, path, tags)
+            if kind != "books" || dirs.is_empty() { n } else { in_series(n, [dirs[i].clone() for i in 0..dirs.len() - 1], above(dirs)) }
+        },
         "book" => name_book(dirs, path, tags),
         _ => ItemName { title: file_name(path), grp: path.clone() },
     }
@@ -104,7 +107,8 @@ fn name_book(dirs: Vec<str>, path: str, tags: Map<str, str>) -> ItemName {
     let year = year_in(tags)
     if year == 0 { year = if g.year > 0 { g.year } else { guess_work(own, "").year } }
     if plain_title(title).is_empty() { return ItemName { title: stem(path), grp: path.clone() } }
-    ItemName { title, year: year.to_i64(), artist: artist.clone(), series: tags.get_cloned("series") ?? "", number: tags.get_cloned("number") ?? "", grp: "${plain_title(title)}|${plain_title(artist)}" }
+    let n = ItemName { title, year: year.to_i64(), artist: artist.clone(), series: tags.get_cloned("series") ?? "", number: tags.get_cloned("number") ?? "", grp: "${plain_title(title)}|${plain_title(artist)}" }
+    if list_has(COMICS, extension(path)) { as_volume(n, dirs, stem(path), tags) } else { in_series(n, dirs, stem(path)) }
 }
 
 /// Songs of an album, or the parts of an audiobook: by their folder, and by their tags when they lie loose.

@@ -270,6 +270,14 @@ ALTER TABLE torrent_links ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE torrent_links ADD COLUMN gone_by INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE torrents ADD COLUMN halted INTEGER NOT NULL DEFAULT 0;
 "# },
+        // The picture of its series that a book is behind, and when a service was asked for that series. Names tell
+        // more now, and the folder of a comic is no longer taken for its author.
+        sql.Migration { version: 31, name: "books of one series", up: r#"
+ALTER TABLE items ADD COLUMN pile TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN sought INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX items_by_pile ON items(library_id, pile) WHERE pile <> '';
+UPDATE items SET mtime = 0, artist = CASE WHEN tmdb = '' AND ext IN ('cbz', 'cbr', 'cb7') THEN '' ELSE artist END WHERE series = '' AND library_id IN (SELECT id FROM libraries WHERE kind = 'books' AND folders = 0);
+"# },
     ]
 }
 

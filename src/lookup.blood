@@ -54,6 +54,13 @@ fn epub_tags(path: str) -> BookTags needs { std.sys.Fs, std.sys.Process } {
     provide { QuietMonitor } { try { std.json.decode<BookTags>(boxed_text("python3", "python3", ["-I", "-c", READ_EPUB, path.clone()], reading(path), 60)?)? } catch { _ => BookTags {} } }
 }
 
+/// Reads what a comic says about itself in its ComicInfo.xml. A `Volume` such as 2016 is a year there.
+const READ_COMIC: str = "import sys,json,zipfile\nimport xml.etree.ElementTree as E\nz=zipfile.ZipFile(sys.argv[1])\no={'title':'','author':'','year':'','series':'','number':''}\ni=next((x for x in z.infolist() if x.filename.split('/')[-1].lower()=='comicinfo.xml'),None)\nif i and i.file_size<2000000:\n  v={e.tag.split('}')[-1]:' '.join((e.text or '').split()) for e in E.fromstring(z.read(i))}\n  n=v.get('Volume','')\n  o.update(author=v.get('Writer',''),year=v.get('Year',''),series=v.get('Series',''),number=v.get('Number','') or (n if n.isdigit() and 0<int(n)<1900 else ''))\nprint(json.dumps({k:x[:500] for k,x in o.items()}))\n"
+
+fn comic_tags(path: str) -> BookTags needs { std.sys.Fs, std.sys.Process } {
+    provide { QuietMonitor } { try { std.json.decode<BookTags>(boxed_text("python3", "python3", ["-I", "-c", READ_COMIC, path.clone()], reading(path), 60)?)? } catch { _ => BookTags {} } }
+}
+
 /// The names in the order people say them: `Herbert, Frank` is Frank Herbert.
 fn plain_person(name: str) -> str {
     let parts = name.split(",")
@@ -156,7 +163,7 @@ fn read_work(how: str, folder: str, mut files: Vec<TorrentFile>) -> Match needs 
 
 @derive(std.Json) struct MbGroup { id: str, score: i64 = 0, title: str = "", @std.Json(rename: "first-release-date") date: Option<str> = .None, @std.Json(rename: "artist-credit") credit: Vec<MbArtist> = [] }
 @derive(std.Json) struct MbGroups { @std.Json(rename: "release-groups") groups: Vec<MbGroup> = [] }
-@derive(std.Json) struct OlBook { key: str = "", title: str = "", author_name: Vec<str> = [], first_publish_year: Option<u64> = .None, cover_i: Option<i64> = .None }
+@derive(std.Json) struct OlBook { key: str = "", title: str = "", author_name: Vec<str> = [], first_publish_year: Option<u64> = .None, cover_i: Option<i64> = .None, series_name: Vec<str> = [], series_position: Vec<str> = [] }
 @derive(std.Json) struct OlAnswer { docs: Vec<OlBook> = [] }
 @derive(std.Json) struct AuName { name: str = "" }
 @derive(std.Json) struct AuSeries { title: str = "", sequence: Option<str> = .None }
@@ -203,39 +210,38 @@ pub fn find_works(how: str, title: str, artist: str, s: TorrentSettings, folder:
         []
     } }
     if how == "book" { return books }
-    let spoken: Vec<Match> = []
-    try {
-        let by = if artist.trim().is_empty() { "" } else { "&author=${url_part(artist)}" }
-        for x in std.json.decode<AuAnswer>(ask_service("Audible", "${no_slash(s.spoken_url)}/catalog/products?title=${url_part(title)}$by&num_results=8&response_groups=contributors,media,series,product_attrs", folder)?)?.products {
-            if x.asin.is_empty() || x.title.is_empty() { continue }
-            let m = Match { title: x.title.clone(), year: 0, tmdb: x.asin.clone(), artist: names_in(x.authors, 3), narrator: names_in(x.narrators, 2) }
-            // A book can be in several, in any order. Its own series is the one where it comes early.
-            if x.series is .Some(all) {
-                let best: f64 = 1e9
-                for y in all {
-                    let n = std.num.parse_f64(y.sequence.clone() ?? "") ?? 1e8
-                    if n < best {
-                        best = n
-                        m.series = y.title.clone()
-                        m.number = y.sequence.clone() ?? ""
-                    }
-                }
-            }
-            if x.product_images is .Some(all) { for k in all.keys() { m.cover = all.get_cloned(k) ?? "" } }
-            // Audible knows when the recording came out. The year of a book is that of the book.
-            if sure_book(m, books) is .Some(b) { m.year = b.year }
-            spoken.push(m)
-        }
-    } catch { _ => {} }
+    let spoken = try { find_spoken(title, artist, books, s, folder)? } catch { _ => [] }
     if spoken.is_empty() { books } else { spoken }
 }
 
+/// What Audible has. It knows when a recording came out, and `books` when the book did.
+fn find_spoken(title: str, artist: str, books: Vec<Match>, s: TorrentSettings, folder: str) -> Vec<Match> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let spoken: Vec<Match> = []
+    let by = if artist.trim().is_empty() { "" } else { "&author=${url_part(artist)}" }
+    let text = ask_service("Audible", "${no_slash(s.spoken_url)}/catalog/products?title=${url_part(title)}$by&num_results=8&response_groups=contributors,media,series,product_attrs", folder)?
+    for x in (try { std.json.decode<AuAnswer>(text)?.products } catch { _ => fail step_error("Audible's answer could not be read") }) {
+        if x.asin.is_empty() || x.title.is_empty() { continue }
+        let m = Match { title: x.title.clone(), year: 0, tmdb: x.asin.clone(), artist: names_in(x.authors, 3), narrator: names_in(x.narrators, 2) }
+        if x.series is .Some(all) {
+            let (name, number) = own_series([(y.title.clone(), y.sequence.clone() ?? "") for y in all])
+            m.series = name
+            m.number = number
+        }
+        if x.product_images is .Some(all) { for k in all.keys() { m.cover = all.get_cloned(k) ?? "" } }
+        if sure_book(m, books) is .Some(b) { m.year = b.year }
+        spoken.push(m)
+    }
+    spoken
+}
+
+fn set_of(x: OlBook) -> (str, str) { own_series([(x.series_name[i].clone(), x.series_position.get_cloned(i) ?? "") for i in 0..x.series_name.len()]) }
+
 fn find_books(title: str, artist: str, s: TorrentSettings, folder: str) -> Vec<Match> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let by = if artist.trim().is_empty() { "" } else { "&author=${url_part(artist)}" }
-    let text = ask_service("Open Library", "${no_slash(s.books_url)}/search.json?title=${url_part(title)}$by&limit=8&fields=key,title,author_name,first_publish_year,cover_i", folder)?
+    let text = ask_service("Open Library", "${no_slash(s.books_url)}/search.json?title=${url_part(title)}$by&limit=8&fields=key,title,author_name,first_publish_year,cover_i,series_name,series_position", folder)?
     let all = try { std.json.decode<OlAnswer>(text)?.docs } catch { _ => fail step_error("Open Library's answer could not be read") }
     let covers = if no_slash(s.books_url) == "https://openlibrary.org" { "https://covers.openlibrary.org/b/id" } else { "${no_slash(s.books_url)}/cover" }
-    [Match { title: x.title.clone(), year: x.first_publish_year ?? 0, tmdb: file_name(x.key), artist: std.text.join([x.author_name[i].clone() for i in 0..std.num.min(x.author_name.len(), 3)], ", "), cover: if x.cover_i is .Some(c) { "$covers/$c-M.jpg" } else { "" } } for x in all]
+    [Match { series: set_of(x).0, number: set_of(x).1, title: x.title.clone(), year: x.first_publish_year ?? 0, tmdb: file_name(x.key), artist: std.text.join([x.author_name[i].clone() for i in 0..std.num.min(x.author_name.len(), 3)], ", "), cover: if x.cover_i is .Some(c) { "$covers/$c-M.jpg" } else { "" } } for x in all]
 }
 
 /// Whether two names mean the same person, or one list of people has someone of the other. `Herbert, Frank` counts.

@@ -186,6 +186,8 @@ fn sound_id(id: str) -> bool {
 }
 
 @derive(std.Json) struct Start { how: str }
+/// What someone says about the series of some books. With `back`, what was said before is forgotten.
+@derive(std.Json) struct SeriesAsk { name: str = "", number: str = "", back: bool = false, ids: Vec<i64> = [], sets: Vec<str> = [], all: bool = false, filter: ItemFilter = ItemFilter {} }
 @derive(std.Json) struct JoinAsk { into: i64 }
 @derive(std.Json) struct ApartAsk { from: str }
 @derive(std.Json) struct LeaveAsk { on: bool }
@@ -345,7 +347,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         80 => {
             let x = ItemFilter {
                 library: id_of(req)?, stage: std.num.parse_i64(asked(req, "stage")) ?? -1, sub: std.num.parse_i64(asked(req, "sub")) ?? 0, find: find_of(req), want: asked(req, "want"), lacking: asked(req, "lacking") == "true",
-                audio: asked(req, "audio"), lines: std.num.parse_i64(asked(req, "lines")) ?? 0, sort: asked(req, "sort"), from: std.num.parse_i64(asked(req, "from")) ?? 0,
+                audio: asked(req, "audio"), lines: std.num.parse_i64(asked(req, "lines")) ?? 0, sort: asked(req, "sort"), from: std.num.parse_i64(asked(req, "from")) ?? 0, set: asked(req, "set"), flat: asked(req, "flat") == "1",
             }
             let page = library_page(x, Jobs.is_looking())?
             http.Response.json(200, LibraryPage { torrents: if who.role >= OPERATOR { with_outlook(page.torrents)? } else { [] }, old: left_count(x.library)?, trouble: if libraries()?.find({ l => l.id == x.library }) is .Some(l) { trouble_of(l)? } else { Trouble {} }, ..page })
@@ -400,6 +402,22 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             let why = put_together(id_of(req)?, into)?
             if !why.is_empty() { fail BadInput { message: why } }
             done()
+        },
+        113 => http.Response.json(200, series_names(id_of(req)?)?),
+        114 => {
+            let a = try { std.json.decode<SeriesAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the series could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if a.name.len() > 300 || a.number.len() > 20 { fail bad("that is not the name of a series") }
+            let ids = things_chosen(a.all, a.ids, a.sets, a.filter)?
+            if ids.is_empty() { return http.Response.text(404, move "That is no longer in the library.") }
+            if a.back {
+                forget_series(a.filter.library, ids)?
+                Jobs.ask_look()
+                return http.Response.json(200, "")
+            }
+            http.Response.json(200, set_series(a.filter.library, ids, Told { name: a.name.clone(), number: if ids.len() == 1 { a.number.clone() } else { "" } })?)
         },
         102 => {
             let from = try { std.json.decode<ApartAsk>(body_text(req)?)?.from } catch { _ => fail bad("say which part to take out") }
@@ -860,6 +878,8 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/items/{id}/title", 87),
         (.Post, "/api/items/{id}/join", 101),
         (.Post, "/api/items/{id}/apart", 102),
+        (.Get, "/api/libraries/{id}/series", 113),
+        (.Post, "/api/items/series", 114),
         (.Get, "/api/items/{id}/change", 105),
         (.Post, "/api/items/{id}/change", 106),
         (.Get, "/api/items/{id}/changed", 107),

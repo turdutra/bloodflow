@@ -243,7 +243,7 @@ pub fn change_view(id: i64, alone: bool, f: Folders) -> Option<ChangeView> needs
 /// Pictures someone has chosen in a library: some, or all that fit the filter. Without `what` they only want to know what
 /// these come to. `things` is how many they were told of: with another number, something has come or gone since.
 @derive(std.Json)
-pub struct ManyAsk { what: str = "", things: u64 = 0, ids: Vec<i64> = [], all: bool = false, filter: ItemFilter = ItemFilter {}, torrent: bool = false, folder: str = "" }
+pub struct ManyAsk { what: str = "", things: u64 = 0, ids: Vec<i64> = [], sets: Vec<str> = [], all: bool = false, filter: ItemFilter = ItemFilter {}, torrent: bool = false, folder: str = "" }
 
 /// What the page shows before someone decides about many. It goes by what is noted, without a look at every file.
 /// `torrents` may go at once when asked to, and `waits` only after they have seeded enough.
@@ -254,16 +254,7 @@ pub struct ManyView { things: u64, files: i64, size: i64, torrents: u64, waits: 
 
 /// One number for each picture that is meant.
 pub fn chosen_ids(a: ManyAsk) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    if !a.all { return a.ids.clone() }
-    let good = groups(ItemFilter { from: 0, ..a.filter.clone() }, -1)?
-    let out: Vec<i64> = []
-    let at: u64 = 0
-    while at < good.len() {
-        let part = [good[i].clone() for i in at..std.num.min(good.len(), at + 500)]
-        for r in sql"SELECT min(id) AS id FROM items WHERE library_id = ${a.filter.library} AND grp IN ${sql.list(part)} GROUP BY grp".query_as<RowId>()? { out.push(r.id) }
-        at += 500
-    }
-    out
+    things_chosen(a.all, a.ids, a.sets, a.filter)?
 }
 
 pub fn many_view(ids: Vec<i64>, f: Folders) -> ManyView needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -298,8 +289,24 @@ pub fn many_view(ids: Vec<i64>, f: Folders) -> ManyView needs { sql.Db, std.sys.
 fn change_many(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
     let done: u64 = 0
     let stay: Vec<str> = []
+    // A series in a folder of its own goes with that folder, as a show does. Any other goes book by book.
+    let with_it = Set.new<i64>()
+    for all in (whole_series(a.ids) ?? []) {
+        if Jobs.stopping() { break }
+        Jobs.changed(a.id, ChangeState { state: "busy", text: all[0].series.clone() })
+        if change_folder(ChangeAsk { ids: [], files: 0, unseen: false, ..a.clone() }, all, f) is .Some(x) {
+            let books = Set.new<str>()
+            for y in all {
+                let _ = books.insert(y.grp.clone())
+                let _ = with_it.insert(y.id)
+            }
+            if x.state == "done" { done += books.len() } else { stay.push("${all[0].series}: ${x.text}") }
+            if !x.note.is_empty() { stay.push("${all[0].series}: ${x.note}") }
+        }
+    }
     for i in 0..a.ids.len() {
         if Jobs.stopping() { break }
+        if with_it.contains(a.ids[i]) { continue }
         Jobs.changed(a.id, ChangeState { state: "busy", text: "${i + 1} of ${a.ids.len()}" })
         let name = try { if item(a.ids[i])? is .Some(x) { x.title.clone() } else { "" } } catch { _ => "something" }
         // It went with something before it.
@@ -318,18 +325,34 @@ pub fn change(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.F
     if !a.ids.is_empty() { return change_many(a, f) }
     try {
         let .Some((l, all)) = meant(a.id, a.alone)? else { fail step_error("that is no longer in the library") }
-        let b = belongings(l, all, a.alone)?
-        let why = stuck(l, b)?
-        if !why.is_empty() { fail StepError { message: why } }
-        if a.files > 0 && a.files != b.files.len() { fail step_error("its files have changed just now. Look again, and decide then") }
-        if a.what == "delete" && !a.unseen && !l.folders { for p in b.files { if has_worth(p, if titled(l.kind) { "" } else { "name" }) && !all.any({ x => x.path == p }) { fail step_error("its folder has ${file_name(p)} as well, which this library does not show. Delete it on its own page") } } }
-        let (text, note) = if a.what == "delete" { take_away(a, l, all, b, f)? } else { (give_folder(a, l, all, b, f)?, "") }
-        Jobs.ask_look()
-        ChangeState { state: "done", text, note }
+        change_these(a, l, all, belongings(l, all, a.alone)?, f)?
     } catch {
         StepError { message } => ChangeState { state: "failed", text: message.clone() },
         e => ChangeState { state: "failed", text: "the database did not answer: ${std.text.show(e)}" },
     }
+}
+
+/// The same for things that have a folder to themselves, or nothing when they have none.
+fn change_folder(a: ChangeAsk, all: Vec<Item>, f: Folders) -> Option<ChangeState> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
+    try {
+        let .Some(l) = libraries()?.find({ y => y.id == all[0].library_id }) else { return .None }
+        let b = belongings(l, all, false)?
+        if !b.whole || a.what == "delete" && b.files.any({ p => has_worth(p, "") && !all.any({ x => x.path == p }) }) { return .None }
+        .Some(change_these(a, l, all, b, f)?)
+    } catch {
+        StepError { message } => .Some(ChangeState { state: "failed", text: message.clone() }),
+        e => .Some(ChangeState { state: "failed", text: "the database did not answer: ${std.text.show(e)}" }),
+    }
+}
+
+fn change_these(a: ChangeAsk, l: Library, all: Vec<Item>, b: Belongings, f: Folders) -> ChangeState needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+    let why = stuck(l, b)?
+    if !why.is_empty() { fail StepError { message: why } }
+    if a.files > 0 && a.files != b.files.len() { fail step_error("its files have changed just now. Look again, and decide then") }
+    if a.what == "delete" && !a.unseen && !l.folders { for p in b.files { if has_worth(p, if titled(l.kind) { "" } else { "name" }) && !all.any({ x => x.path == p }) { fail step_error("its folder has ${file_name(p)} as well, which this library does not show. Delete it on its own page") } } }
+    let (text, note) = if a.what == "delete" { take_away(a, l, all, b, f)? } else { (give_folder(a, l, all, b, f)?, "") }
+    Jobs.ask_look()
+    ChangeState { state: "done", text, note }
 }
 
 // ---- deleting ----
@@ -500,7 +523,7 @@ fn own_group(l: Library, grp: str, all: Vec<Item>) -> bool needs { sql.Db } fail
 
 fn rename_group(library: i64, old: str, new: str) needs { sql.Db } fails { sql.Error } {
     for z in joined_into(library, old)? { put_fix(join_key(library, z.0), std.json.encode(Joined { into: new.clone(), ..z.1.clone() }))? }
-    for kind in ["item", "join", "apart"] {
+    for kind in ["item", "join", "apart", "series"] {
         let (a, b) = ("$kind:$library:$old", "$kind:$library:$new")
         let text = get_fix(a)?
         if text.is_empty() { continue }

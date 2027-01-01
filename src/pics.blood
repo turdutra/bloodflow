@@ -27,7 +27,7 @@ pub fn pic_states(w: PicWish, f: Folders) -> Vec<PicState> needs { sql.Db, std.s
 pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
     std.sys.Fs.make_dir_all(std.path.join(f.data, "pics")) ?? ()
     let rest: Vec<i64> = []
-    let empty_at: i64 = 0
+    let (empty_at, seek_at): (i64, i64) = (0, 0)
     let again_at = now_s() + BUSY_S
     while !Jobs.stopping() {
         if Jobs.take_pic() is .Some(x) {
@@ -47,7 +47,17 @@ pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
             if rest.is_empty() { empty_at = now_s() }
         }
         let id = rest.pop() ?? 0
-        if id != 0 { make_pic(id, false, f) } else { pause_s(1) }
+        if id != 0 {
+            make_pic(id, false, f)
+            continue
+        }
+        pause_s(1)
+        // When there is nothing else to do, the services are asked what belongs to which series, one book at a time.
+        if now_s() < seek_at { continue }
+        seek_at = try { if seek_series(f)? { now_s() + 2 } else { now_s() + 15 } } catch { StepError { .. } => now_s() + BUSY_S, e => {
+            std.sys.Stdio.eprintln("could not look for series: ${std.text.show(e)}")
+            now_s() + BUSY_S
+        } }
     }
 }
 
@@ -265,12 +275,17 @@ const FIRST_PAGE: str = "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1])\nn=s
 fn look_up_work(l: Library, x: Item, has_cover: bool, s: TorrentSettings, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StepError, sql.Error } {
     if !l.online || !list_has(WORKS, how_for(l.kind)) || !x.tmdb.is_empty() { return x.cover.clone() }
     let how = work_how(how_for(l.kind), [y.path.clone() for y in items_in(l.id, x.grp)?])
+    // No service knows a single volume or chapter of a comic.
+    if has_cover && list_has(COMICS, x.ext) && !x.series.is_empty() { return "" }
     if has_cover && !x.artist.is_empty() && (how != "audiobook" || !x.narrator.is_empty()) { return "" }
     try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
     let own = Match { title: x.title.clone(), year: x.year.to_u64(), tmdb: "", artist: x.artist.clone(), series: x.series.clone(), number: x.number.clone(), narrator: x.narrator.clone() }
     let .Some(found) = sure_for(how, own, find_works(how, x.title, x.artist, s, folder)?) else { return "" }
     let m = fill_in(own, found)
+    // Someone said what series it is in, or that it is in none.
+    if told_series(l.id, x.grp)?.is_some() { m = Match { series: x.series.clone(), number: x.number.clone(), ..m.clone() } }
     let _ = sql"UPDATE items SET tmdb = ${m.tmdb}, cover = ${m.cover}, year = ${m.year.to_i64()}, artist = ${m.artist}, narrator = ${m.narrator}, series = ${m.series}, number = ${m.number} WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
+    if m.series != x.series { gather_series(l)? }
     m.cover.clone()
 }
 

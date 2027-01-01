@@ -1,0 +1,233 @@
+/// Books of one series share a picture: what names tell, what is put together, and what can be done with it.
+namespace bloodflow
+
+fn as_told(path: str, title: str = "", artist: str = "") -> str {
+    let tags = Map.new<str, str>()
+    if !title.is_empty() { tags.insert("title", title.clone()) }
+    if !artist.is_empty() { tags.insert("artist", artist.clone()) }
+    let n = name_item("books", "/lib", "/lib/$path", tags)
+    "${n.series}|${n.number}|${n.title}|${n.artist}"
+}
+
+test "names tell which volume of which comic a file is" {
+    assert as_told("One Piece/One Piece v01 (2003) (Digital) (1r0n).cbz") == "One Piece|1|One Piece v01|"
+    assert as_told("Manga/One Piece/One.Piece.v012.cbz") == "One Piece|12|One Piece v012|"
+    assert as_told("[Group] One Piece Vol. 3 [Digital].cbz") == "One Piece|3|One Piece Vol. 3|"
+    assert as_told("Frieren - Beyond Journey's End v02 (2021).cbz") == "Frieren - Beyond Journey's End|2|Frieren - Beyond Journey's End v02|"
+    assert as_told("Chainsaw Man/Chainsaw Man - Volume 01.cbz") == "Chainsaw Man|1|Chainsaw Man - Volume 01|"
+    assert as_told("Chainsaw Man/Chainsaw Man - c012 (v02).cbr") == "Chainsaw Man|Chapter 12|Chainsaw Man - c012|"
+    assert as_told("Berserk/Kentaro Miura - Berserk v01 (1990).cbz") == "Berserk|1|Berserk v01|Kentaro Miura"
+    assert as_told("Kaiju No. 8 v01.cbz") == "Kaiju No. 8|1|Kaiju No. 8 v01|"
+    assert as_told("Mob Psycho 100 v03.cbz") == "Mob Psycho 100|3|Mob Psycho 100 v03|"
+    assert as_told("Eiichiro Oda/One Piece v01-03 (2010)/One Piece v01-03.cbz") == "One Piece|1-3|One Piece v01-03|Eiichiro Oda"
+    assert as_told("Berserk/Berserk (Vol. 3) (1990) (Digital).cbz") == "Berserk|3|Berserk Vol. 3|" && as_told("Berserk [v04].cbz") == "Berserk|4|Berserk v04|"
+    // Only the folder says what it is, and two of them do not become one book.
+    assert as_told("Manga/Naruto/01.cbz") == "Naruto|1|Naruto 01|" && as_told("Manga/Bleach/Volume 1/Chapter 004.cbz") == "Bleach|Chapter 4|Bleach Chapter 004|"
+    let (a, b) = (name_item("books", "/lib", "/lib/Manga/Naruto/01.cbz", Map.new<str, str>()), name_item("books", "/lib", "/lib/Manga/Bleach/01.cbz", Map.new<str, str>()))
+    assert a.grp != b.grp
+    // Issues, whose numbers stand alone.
+    assert as_told("Saga/Saga 012 (2013) (Digital).cbr") == "Saga|12|Saga 012|" && as_told("Saga #7.cbz") == "Saga|7|Saga #7|"
+    assert as_told("Vinland Saga 01 - Normanni.cbz") == "Vinland Saga|1|Vinland Saga 01 - Normanni|"
+    // No number, or one that is a year.
+    assert as_told("Watchmen (1987).cbz") == "||Watchmen|" && as_told("Best of 2019.cbz") == "||Best of 2019|"
+}
+
+test "titles and names tell which book of which series a file is" {
+    assert as_told("a.epub", "Overlord, Vol. 2 (light novel)", "Kugane Maruyama") == "Overlord|2|Overlord, Vol. 2 (light novel)|Kugane Maruyama"
+    assert as_told("a.epub", "The Way of Kings (The Stormlight Archive, Book 1)", "Brandon Sanderson").starts_with("The Stormlight Archive|1|")
+    assert as_told("a.epub", "Leviathan Wakes: The Expanse, Book 1", "X Y").starts_with("The Expanse|1|") && as_told("a.epub", "Leviathan Wakes: Book 1 of The Expanse", "X Y").starts_with("The Expanse|1|")
+    assert as_told("a.epub", "Mort (Discworld #4)", "Terry Pratchett").starts_with("Discworld|4|")
+    assert as_told("a.epub", "The Feynman Lectures on Physics, Volume 1: Mainly Mechanics", "Richard Feynman").starts_with("The Feynman Lectures on Physics|1|")
+    assert as_told("Brandon Sanderson - [Mistborn 01] - The Final Empire.epub", "The Final Empire", "Brandon Sanderson") == "Mistborn|1|The Final Empire|Brandon Sanderson"
+    assert as_told("Frank Herbert - Dune 02 - Dune Messiah.epub", "Dune Messiah", "Frank Herbert") == "Dune|2|Dune Messiah|Frank Herbert"
+    assert as_told("Terry Pratchett/Discworld/04 - Mort.pdf") == "Discworld|4|Mort|Terry Pratchett"
+    assert as_told("a.pdf", "Quantum Mechanics (Volume 2)", "Claude Cohen-Tannoudji").starts_with("Quantum Mechanics|2|") && as_told("a.pdf", "Learning C# 10", "A B").starts_with("||")
+    // None of these is in a series.
+    for x in ["Joseph Heller/Catch 22.epub", "Ray Bradbury - Fahrenheit 451.pdf", "Catch 22 - Joseph Heller.pdf", "Nineteen Eighty-Four (1949).pdf", "Calculus (3rd Edition).pdf", "Notes v2.pdf", "Optics (Edition 5).pdf", "Author/Title (1965)/Title.epub"] { assert as_told(x).starts_with("||") }
+    assert within("Overlord, Vol. 2 (light novel)", "Overlord") == "Volume 2" && within("The Feynman Lectures on Physics, Volume 1: Mainly Mechanics", "Feynman Lectures on Physics") == "Volume 1: Mainly Mechanics"
+    assert within("Dune Messiah", "Dune") == "Dune Messiah" && within("One Piece c1001", "One Piece") == "Chapter 1001"
+    assert series_key("The Stormlight Archive") == series_key("Stormlight Archive") && series_key("Mistborn Trilogy") == series_key("Mistborn") && series_key("Saga") == "saga" && series_key("Dune") != series_key("Dune (abridged)")
+    let order = ["Chapter 2", "", "10", "1.5", "2-3", "1"]
+    order.sort_by({ a, b => if volume_place(a) < volume_place(b) { .Less } else if volume_place(a) > volume_place(b) { .Greater } else { .Equal } })
+    assert order == ["1", "1.5", "2-3", "10", "Chapter 2", ""]
+    assert own_series([("The Long List", "12"), ("Discworld: Death", "1"), ("Discworld", "4")]) == ("Discworld", "4") && own_series([("The Cosmere", ""), ("The Stormlight Archive", "1")]) == ("The Stormlight Archive", "1") && own_series([]) == ("", "")
+}
+
+const MAKE_COMIC: str = "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('p1.jpg','x')\nif len(sys.argv)>2: z.writestr('ComicInfo.xml','<?xml version=\"1.0\"?><ComicInfo><Series>'+sys.argv[2]+'</Series><Number>'+sys.argv[3]+'</Number><Volume>2016</Volume><Writer>Some Writer</Writer><Year>2016</Year></ComicInfo>')\nz.close()\n"
+
+fn shelf_of(id: i64, find: str = "", set: str = "") -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([if c.books > 0 { "${c.title} (${c.books} ${c.unit}s)" } else if c.within.is_empty() { c.title.clone() } else { c.within.clone() } for c in library_page(ItemFilter { library: id, find: find.clone(), set: set.clone() }, false)?.cards], ", ")
+}
+
+fn id_of_file(path: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM items WHERE path = $path".scalar_opt<i64>()? ?? 0 }
+
+test "volumes of a comic share a picture, which opens, moves and goes as one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["One Piece/One Piece v01.cbz", "One Piece/One Piece v02.cbz", "One Piece/One Piece v10.cbz", "Solo/Solo v01.cbz", "Watchmen (1987).cbz"] { write_file("$lib/$x", "x")? }
+        std.sys.Fs.make_dir_all("$lib/odd")?
+        let _ = capture("python3", ["-I", "-c", MAKE_COMIC, "$lib/odd/first.cbz", "Batman", "1"], 30)?
+        let _ = capture("python3", ["-I", "-c", MAKE_COMIC, "$lib/odd/second.cbz", "Batman", "2"], 30)?
+        let id = save_library(Library { name: "comics", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "books", extensions: "cbz,pdf,epub", online: false })?
+        let _ = look_through(as_saved(id)?, f)?
+        // One volume alone is a book like any other.
+        assert shelf_of(id)? == "Batman (2 issues), One Piece (3 volumes), Solo v01, Watchmen"
+        let page = library_page(ItemFilter { library: id }, false)?
+        assert page.found == 4 && page.total == 4 && page.things == 7 && page.cards[0].artist == "Some Writer" && page.cards[1].pile == "onepiece" && page.cards[1].files == 3
+        // Its picture is the cover of the first volume, which its number stands for.
+        assert page.cards[1].id == id_of_file("$lib/One Piece/One Piece v01.cbz")?
+        assert shelf_of(id, "", "onepiece")? == "Volume 1, Volume 2, Volume 10"
+        let inside = library_page(ItemFilter { library: id, set: "onepiece" }, false)?
+        assert (inside.of ?? fail_card()).title == "One Piece" && inside.total == 3 && inside.things == 3 && library_page(ItemFilter { library: id, set: "gone" }, false)?.of.is_none()
+        // A search for the series finds it, and one for a volume that volume.
+        assert shelf_of(id, "one piece")? == "One Piece (3 volumes)" && shelf_of(id, "piece v10")? == "One Piece v10" && library_page(ItemFilter { library: id, flat: true }, false)?.cards.len() == 7
+        let v = item_view(id_of_file("$lib/One Piece/One Piece v02.cbz")?)? ?? fail_view()
+        assert v.pile == "onepiece" && !v.told && v.items.len() == 1
+        assert (item_view(id_of_file("$lib/Solo/Solo v01.cbz")?)? ?? fail_view()).pile.is_empty()
+
+        // Chosen, it means every volume, and is asked about as such.
+        let all = things_chosen(false, [], ["onepiece"], ItemFilter { library: id })?
+        assert all.len() == 3 && many_view(all, f)?.things == 3 && things_chosen(true, [], [], ItemFilter { library: id })?.len() == 7 && things_chosen(true, [], [], ItemFilter { library: id, set: "onepiece", find: "v10" })?.len() == 1
+        assert things_chosen(false, [all[0]], ["onepiece"], ItemFilter { library: id })?.len() == 3 && things_chosen(false, [], ["onepiece"], ItemFilter { library: 99 })?.is_empty()
+        let say = save_flow(FlowRow { name: "say", doc: std.json.encode(chain([node("a", "input.file", [])])) })?
+        assert ask_items(ItemAsk { flow: say, sets: ["batman"], filter: ItemFilter { library: id } })? == 2
+
+        // Another name for all of it, then one volume out, and back to what the files say.
+        assert set_series(id, all, Told { name: "Wan Pīsu" })? == series_key("Wan Pīsu") && shelf_of(id)?.contains("Wan Pīsu (3 volumes)")
+        let _ = set_series(id, [all[0]], Told { name: "" })?
+        assert shelf_of(id)?.contains("Wan Pīsu (2 volumes)") && (item_view(all[0])? ?? fail_view()).told
+        // A look from the beginning changes nothing about it, and neither does another folder.
+        let _ = sql"UPDATE items SET mtime = 0".exec()?
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)?.contains("Wan Pīsu (2 volumes)")
+        forget_series(id, all)?
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)? == "Batman (2 issues), One Piece (3 volumes), Solo v01, Watchmen"
+        // A number given by hand puts it in its place.
+        let _ = set_series(id, [id_of_file("$lib/Watchmen (1987).cbz")?], Told { name: "one piece", number: "3" })?
+        assert shelf_of(id, "", "onepiece")? == "Volume 1, Volume 2, Watchmen, Volume 10" && series_names(id)?.len() == 3
+
+        // With one left there is no series to show.
+        for x in ["One Piece v01.cbz", "One Piece v02.cbz"] { std.sys.Fs.remove("$lib/One Piece/$x")? }
+        std.sys.Fs.remove("$lib/Watchmen (1987).cbz")?
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)? == "Batman (2 issues), One Piece v10, Solo v01"
+    }
+}
+
+test "a series moves and goes with its folder, and what was said about it goes along" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        put_setting("trash_days", "2")?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["Manga/Naruto/01.cbz", "Manga/Naruto/02.cbz", "Manga/Naruto/cover.jpg", "Manga/Bleach/Bleach v01.cbz", "Manga/Bleach/Bleach v02.cbz", "Manga/Bleach/Guide.cbz"] { write_file("$lib/$x", x)? }
+        let id = save_library(Library { name: "comics", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "books", extensions: "cbz,pdf,epub", online: false })?
+        let look = ItemFilter { library: id }
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)? == "Bleach (2 volumes), Guide, Naruto (2 issues)"
+        let _ = set_series(id, things_chosen(false, [], ["bleach"], look)?, Told { name: "Burīchi" })?
+
+        // All of Naruto takes its folder along, with the cover in it. Bleach shares its folder, and goes by itself.
+        let both = things_chosen(false, [], ["naruto", series_key("Burīchi")], look)?
+        let x = change(ChangeAsk { id: -5, ids: both, what: "move", folder: "big" }, f)
+        assert x.state == "done" && x.text == "Moved 4"
+        for y in ["big/Naruto/01.cbz", "big/Naruto/02.cbz", "big/Naruto/cover.jpg", "big/Bleach v01.cbz", "big/Bleach v02.cbz", "Manga/Bleach/Guide.cbz"] { assert exists("$lib/$y") }
+        assert !exists("$lib/Manga/Naruto")
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)? == "Burīchi (2 volumes), Guide, Naruto (2 issues)"
+
+        // One of them alone goes alone. Its new folder no longer says what it is, and it is known all the same.
+        let one = id_of_file("$lib/big/Naruto/01.cbz")?
+        assert change(ChangeAsk { id: -6, ids: [one], what: "move", folder: "new" }, f).state == "done" && exists("$lib/new/01.cbz") && exists("$lib/big/Naruto/02.cbz")
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)? == "Burīchi (2 volumes), Guide, Naruto (2 issues)"
+        // Looked into once more from the beginning, it still is.
+        let _ = sql"UPDATE items SET mtime = 0".exec()?
+        let _ = look_through(as_saved(id)?, f)?
+        assert shelf_of(id)? == "Burīchi (2 volumes), Guide, Naruto (2 issues)"
+
+        // Deleted, nothing of its folder is left behind.
+        assert change(ChangeAsk { id: -7, ids: [one], what: "move", folder: "big/Naruto" }, f).state == "done"
+        let _ = look_through(as_saved(id)?, f)?
+        let z = change(ChangeAsk { id: -8, ids: things_chosen(false, [], ["naruto"], look)?, what: "delete" }, f)
+        assert z.state == "done" && z.text == "Deleted 2" && !exists("$lib/big/Naruto") && exists("$lib/big/Bleach v01.cbz") && trash_has(f, "cover.jpg")
+    }
+}
+
+test "trying again is about what failed, and not about the rest of a show or series" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        for x in ["tv/Show/Show S01E01.mkv", "tv/Show/Show S01E02.mkv", "books/Q v01.cbz", "books/Q v02.cbz"] { write_file(t.join(x)?, "x")? }
+        let say = save_flow(FlowRow { name: "say", doc: std.json.encode(chain([node("a", "input.file", [])])) })?
+        for x in [("tv", "series", "mkv"), ("books", "books", "cbz")] {
+            let id = save_library(Library { name: x.0.clone(), path: t.join(x.0)?, flow_id: say, settle_s: 0, kind: x.1.clone(), extensions: x.2.clone(), online: false })?
+            let _ = scan(as_saved(id)?, f)?
+            let _ = look_through(as_saved(id)?, f)?
+            let _ = sql"UPDATE files SET status = CASE WHEN instr(path, '01.') > 0 THEN 'failed' ELSE 'done' END WHERE library_id = $id".exec()?
+            let needs = ItemFilter { library: id, stage: NEEDS }
+            assert library_page(needs, false)?.cards.len() == 1
+            assert ask_items(ItemAsk { flow: 0, all: true, filter: needs })? == 1 && sql"SELECT count(*) FROM files WHERE library_id = $id AND status = 'done'".scalar<i64>()? == 1
+        }
+    }
+}
+
+fn fail_card() -> Card { card_of([blank_item()], "") }
+
+test "one name for two things stays two things" {
+    // The comic and the novel of it both have a first volume. A comic in two formats does not.
+    let two = parted("q", [vol("a", "1", "Q v01", "", "cbz"), vol("b", "2", "Q v02", "", "cbz"), vol("c", "1", "One", "A One", "epub"), vol("d", "2", "Two", "A One", "epub")])
+    assert [x.0.clone() for x in two] == ["q|comics", "q"] && two[0].1.len() == 2 && two[1].1.len() == 2
+    assert parted("q", [vol("a", "1", "Q v01", "", "cbz"), vol("b", "2", "Q v02", "", "pdf")]).len() == 1
+    // Two textbooks with one title are not by the same person. A series by its tags may have many authors.
+    let books = parted("q", [vol("a", "1", "Q, Volume 1", "A One", "pdf"), vol("b", "2", "Q, Volume 2", "One, A", "pdf"), vol("c", "1", "Q, Volume 1", "B Two", "pdf")])
+    assert [x.1.len() for x in books] == [2, 1] && books[1].0 == "q|btwo"
+    assert parted("q", [vol("a", "1", "First", "A One", "epub"), vol("b", "2", "Second", "B Two", "epub")]).len() == 1
+}
+
+fn vol(grp: str, number: str, title: str, artist: str, ext: str) -> Volume { Volume { grp: grp.clone(), series: "Q", number: number.clone(), title: title.clone(), artist: artist.clone(), ext: ext.clone() } }
+
+test "books that do not say their series are asked about once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f) = stand_ins(t)?
+        for x in ["Frank Herbert - Dune.pdf", "Frank Herbert - Dune Messiah.pdf", "Frank Herbert - Children of Dune.pdf", "Somebody - Nothing.pdf", "Who Knows.pdf", "Comic v01.cbz"] { write_file(t.join("books/$x")?, "x")? }
+        let id = save_library(Library { name: "books", path: t.join("books")?, flow_id: 0, settle_s: 0, kind: "books", extensions: "pdf,cbz" })?
+        let _ = look_through(as_saved(id)?, f)?
+        // A busy service is asked again later, and nothing is noted.
+        std.sys.write_text(t.join("busy-books")?, "x")?
+        assert (try { seek_series(f)? } catch { StepError { .. } => false, _ => ? }) == false && sql"SELECT count(*) FROM items WHERE sought > 0".scalar<i64>()? == 0
+        for x in ["busy-books", "log"] { std.sys.Fs.remove(t.join(x)?)? }
+        let _ = set_series(id, [id_of_file(t.join("books/Frank Herbert - Children of Dune.pdf")?)?], Told { name: "" })?
+        let n: u64 = 0
+        while n < 20 && seek_series(f)? { n += 1 }
+        // Three with an author and one a person spoke about. Neither the comic nor the one by nobody.
+        assert n == 4
+        assert shelf_of(id)? == "Children of Dune, Comic v01, Dune (2 books), Nothing, Who Knows" && shelf_of(id, "", "dune")? == "Dune, Dune Messiah"
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert !log.contains("Children") && !log.contains("Comic") && !log.contains("Who")
+        // Looked into again, they keep it, and nobody is asked again.
+        let _ = sql"UPDATE items SET mtime = 0".exec()?
+        let _ = look_through(as_saved(id)?, f)?
+        assert !seek_series(f)? && shelf_of(id, "", "dune")? == "Dune, Dune Messiah" && std.sys.Fs.read_text(t.join("log")?)? == log
+        // Not in a library that may not ask.
+        let _ = save_library(Library { online: false, ..as_saved(id)? })?
+        let _ = sql"UPDATE items SET sought = 0, series = ''".exec()?
+        assert !seek_series(f)?
+    }
+}

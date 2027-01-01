@@ -2,7 +2,7 @@
 # Starts BloodFlow on port 19330 with generated clips, and stand-ins for qBittorrent, TMDb and a language model.
 # Usage: server.sh NEW_EMPTY_FOLDER. Then, in a folder where `npm install playwright` was run, in this order:
 #   node 9-variables.mjs FOLDER; node 8-library.mjs FOLDER; node 6-paths.mjs FOLDER; node 7-labels.mjs FOLDER; node 5-fileflows.mjs FOLDER; node 4-assistant.mjs FOLDER; node 1-flows.mjs FOLDER; node a-books.mjs FOLDER; REAL=1 node 2-everything-else.mjs FOLDER; node 3-layout.mjs
-# b-already.mjs, c-deleted.mjs, d-tags.mjs, e-together.mjs, f-setup.mjs and g-tidy.mjs each want a fresh server of their own.
+# b-already.mjs, c-deleted.mjs, d-tags.mjs, e-together.mjs, f-setup.mjs, g-tidy.mjs and k-series.mjs each want a fresh server of their own.
 # Without REAL=1 the page comes from ui/index.html, so a change needs no rebuild.
 set -u
 S=$(realpath "${1:?give a new empty folder}"); R=$(realpath "$(dirname "$0")/../.."); P=19330
@@ -18,4 +18,6 @@ P
 fake torrents_tests.blood FAKE "$S/fake.py"; python3 -I "$S/fake.py" "$S" "$S" &
 mkdir "$S/llm"; fake assistant_tests.blood LLM "$S/llm/fake.py"; python3 -I "$S/llm/fake.py" "$S/llm" &
 sleep 1; echo "fake qBittorrent and TMDb on port $(cat "$S/port"), fake language model on port $(cat "$S/llm/port")"
+# Comics and EPUBs are opened with Python, which the box has to see where it is not the one of the system.
+export BF_BOX_SEE=${BF_BOX_SEE:-$(python3 -c 'import sys,os;print(":".join({os.path.realpath(p) for p in (sys.prefix,sys.base_prefix)} | {sys.prefix}))')}
 PATH=$R/build:$PATH BF_DATA=$S/data BF_PORT=$P exec "$R/build/bloodflow"
