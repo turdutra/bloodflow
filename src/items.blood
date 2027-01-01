@@ -46,7 +46,9 @@ pub struct ItemFilter { library: i64 = 0, stage: i64 = -1, sub: i64 = 0, find: s
 pub struct Card { id: i64, title: str, year: i64, artist: str, sort: str, ext: str, pic: i64, stage: i64, sub: i64, files: u64, done: u64, lines: i64, audio: str, subs: str, pictures: str, seconds: i64, size: i64, before: i64, after: i64, codec: str, narrator: str, series: str, number: str,
     /// The file it speaks for: its place in the queue, why it failed, what its torrent does, and its number.
     file_id: i64, reason: str, told: str, once: i64, season: i64, episode: i64, name: str,
-    lacks: bool, unread: bool }
+    lacks: bool, unread: bool,
+    /// What its picture is of, and the kinds of its e-books, such as `epub,pdf`.
+    face: str = "", texts: str = "" }
 
 @derive(std.Json)
 pub struct LibraryPage { cards: Vec<Card>, found: u64, total: u64, stages: Vec<u64>, subs: Vec<u64>, lacking: u64, audio: Vec<str>, lines: Vec<i64>, looking: bool, asked: i64,
@@ -242,6 +244,7 @@ fn look_into(l: Library, f: Folders, mut fresh: bool) -> u64 needs { sql.Db, std
     }
     if Jobs.stopping() { return n }
     forget_items(l)?
+    let _ = pair_books(l)?
     mark_items(l.id)?
     let left = outside.keys()
     left.sort()
@@ -256,7 +259,7 @@ fn shown(kind: str, parts: Vec<Part>, path: str) -> bool {
     let .Some(p) = part_in(parts, path) else { return false }
     if !p.extensions.trim().is_empty() || kind == "other" { return true }
     let sort = sort_of(path)
-    sort != "other" && !(sort == "image" && list_has("films,series,music,audiobooks,books", kind))
+    sort != "other" && !(sort == "image" && list_has("films,series,music,books", kind))
 }
 
 /// Whether a person may have expected a file in one of the lists. Posters beside films are not worth a word.
@@ -407,6 +410,10 @@ fn card_of(all: Vec<Item>, want: str) -> Card {
         if !want.is_empty() && y.lines > 0 && !list_has("${y.subs},${y.pictures}", want) { c.lacks = true }
         if !y.problem.is_empty() { c.unread = true }
     }
+    c.face = if all.is_empty() { "" } else { sort_of(all[first].path) }
+    let texts: Vec<str> = []
+    for y in all { if sort_of(y.path) == "book" { add_code(mut texts, y.ext) } }
+    c.texts = std.text.join(texts, ",")
     c.audio = std.text.join(audio, ",")
     c.subs = std.text.join(subs, ",")
     c.pictures = std.text.join(pictures, ",")

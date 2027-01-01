@@ -10,8 +10,7 @@ const WORKS: str = "music,audiobook,book"
 fn words_for(how: str) -> Vec<str> {
     match how {
         "music" => ["artist", "album", "year", "track", "title"],
-        "audiobook" => ["author", "title", "year", "series", "number", "narrator"],
-        "book" => ["author", "title", "year", "series", "number"],
+        "audiobook" | "book" => ["author", "title", "year", "series", "number", "narrator"],
         _ => [],
     }
 }
@@ -20,12 +19,14 @@ fn words_for(how: str) -> Vec<str> {
 pub fn work_naming(how: str) -> str {
     match how {
         "music" => "{artist}/{album} ({year})/{track} {title}",
-        "audiobook" => "{author}/{title} ({year})/{name}",
-        _ => "{author}/{title} ({year})/{title}",
+        _ => "{author}/{title} ({year})/{name}",
     }
 }
 
-fn how_for(kind: str) -> str { match kind { "films" => "film", "series" => "series", "music" => "music", "audiobooks" => "audiobook", "books" => "book", _ => "name" } }
+/// Whether someone reads this book. Libraries and torrents say `book` for both, and the files say which one it is.
+fn work_how(how: str, files: Vec<str>) -> str { if how == "book" && files.any({ f => sort_of(f) == "sound" }) { "audiobook" } else { how.clone() } }
+
+fn how_for(kind: str) -> str { match kind { "films" => "film", "series" => "series", "music" => "music", "books" => "book", _ => "name" } }
 
 /// What stands for the words of a name. For music the title of the album is `{album}`, and `{title}` is each song's.
 fn words_of_work(how: str, m: Match) -> Map<str, str> {
@@ -143,6 +144,11 @@ fn read_work(how: str, folder: str, mut files: Vec<TorrentFile>) -> Match needs 
             m.number = tag_in(tags, ["series-part", "mvin"])
         }
     }
+    // A download may hold the text as well, which often knows more than the sound does.
+    if how == "audiobook" && (m.title.is_empty() || m.artist.is_empty()) { if files.find({ f => extension(f.name) == "epub" }) is .Some(f) {
+        let b = epub_tags(std.path.join(folder, f.name))
+        if !b.title.is_empty() && !b.author.is_empty() { m = Match { title: b.title.clone(), artist: plain_person(b.author), year: if m.year == 0 { std.num.parse_u64(b.year) ?? 0 } else { m.year }, ..m.clone() } }
+    } }
     m
 }
 

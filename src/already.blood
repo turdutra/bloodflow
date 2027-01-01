@@ -128,9 +128,12 @@ struct Owned { path: str, year: i64, tmdb: str, season: u64, first: u64, last: u
 /// A library's files by title and by data. Made once per check, and only when a torrent has to be compared.
 struct Holding { root: str, places: Vec<str>, how: str, titles: Map<str, Vec<Owned>>, data: Map<str, str> }
 
-fn holding_of(x: Shelf, owned: Set<str>) -> Holding needs { std.sys.Fs } {
+/// The subfolders someone has moved things to in the library of a destination.
+fn homes_for(x: Shelf) -> Vec<str> needs { sql.Db } fails { sql.Error } { if libraries()?.find({ l => l.id == x.library }) is .Some(l) { places_in(l) } else { [] } }
+
+fn holding_of(x: Shelf, owned: Set<str>, homes: Vec<str> = []) -> Holding needs { std.sys.Fs } {
     let root = no_slash(x.folder)
-    let h = Holding { root: root.clone(), places: places_of([x.clone()]), how: x.how.clone(), titles: Map.new<str, Vec<Owned>>(), data: Map.new<str, str>() }
+    let h = Holding { root: root.clone(), places: if homes.is_empty() { places_of([x.clone()]) } else { homes.clone() }, how: x.how.clone(), titles: Map.new<str, Vec<Owned>>(), data: Map.new<str, str>() }
     let dirs: Vec<str> = [root.clone()]
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? ""

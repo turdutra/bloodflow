@@ -263,8 +263,8 @@ const FIRST_PAGE: str = "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1])\nn=s
 
 /// Asks about an album or book once when its files lack something: who made it, or a cover. Answers where a cover is.
 fn look_up_work(l: Library, x: Item, has_cover: bool, s: TorrentSettings, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StepError, sql.Error } {
-    let how = how_for(l.kind)
-    if !l.online || !list_has(WORKS, how) || !x.tmdb.is_empty() { return x.cover.clone() }
+    if !l.online || !list_has(WORKS, how_for(l.kind)) || !x.tmdb.is_empty() { return x.cover.clone() }
+    let how = work_how(how_for(l.kind), [y.path.clone() for y in items_in(l.id, x.grp)?])
     if has_cover && !x.artist.is_empty() && (how != "audiobook" || !x.narrator.is_empty()) { return "" }
     try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
     let own = Match { title: x.title.clone(), year: x.year.to_u64(), tmdb: "", artist: x.artist.clone(), series: x.series.clone(), number: x.number.clone(), narrator: x.narrator.clone() }

@@ -66,10 +66,11 @@ fn read_flow(req: http.Request) -> FlowRow fails { BadInput } {
 }
 
 fn read_library(req: http.Request) -> Library needs { sql.Db, std.sys.Fs } fails { BadInput, sql.Error } {
-    let l = try { std.json.decode<Library>(body_text(req)?)? } catch {
+    let given = try { std.json.decode<Library>(body_text(req)?)? } catch {
         std.json.Bad { .. } => fail bad("the library could not be read"),
         BadInput { message } => fail BadInput { message },
     }
+    let l = of_today(given)
     if l.name.trim().is_empty() { fail bad("give the library a name") }
     if !l.path.starts_with("/") || l.path == "/" { fail bad("the folder must be a full path, and not / itself") }
     if !exists(l.path) { fail bad("the folder ${l.path} does not exist on this server") }
@@ -402,8 +403,44 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
         },
         102 => {
             let from = try { std.json.decode<ApartAsk>(body_text(req)?)?.from } catch { _ => fail bad("say which part to take out") }
-            if !take_apart(id_of(req)?, from)? { return http.Response.text(404, move "That part is no longer in this show.") }
+            if !take_apart(id_of(req)?, from)? { return http.Response.text(404, move "That part is no longer in there.") }
+            // Of a book, its own files say what it goes by.
+            Jobs.ask_look()
             done()
+        },
+        105 => {
+            let .Some(x) = change_view(id_of(req)?, asked(req, "alone") == "1", f)? else { return http.Response.text(404, move "That is no longer in the library.") }
+            http.Response.json(200, x)
+        },
+        106 => {
+            let a = try { std.json.decode<ChangeAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("what to do could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            if !list_has("delete,move", a.what) { fail bad("say what to do with it") }
+            if a.folder.len() > 1000 { fail bad("that is too long for a folder") }
+            let .Some(x) = item(id_of(req)?)? else { return http.Response.text(404, move "That is no longer in the library.") }
+            if !Jobs.ask_change(ChangeAsk { id: x.id, ids: [], unseen: true, ..a.clone() }) { return hit(false) }
+            note(who.name, if a.what == "delete" { "deleted from a library" } else { "moved in a library" }, if a.alone { file_name(x.path) } else { x.title.clone() })?
+            done()
+        },
+        107 => http.Response.json(200, Jobs.change_of(id_of(req)?)),
+        108 => {
+            let a = try { std.json.decode<ManyAsk>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("what to do could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            let ids = chosen_ids(a)?
+            if ids.is_empty() { fail bad("choose something first") }
+            if a.what.is_empty() { return http.Response.json(200, many_view(ids, f)?) }
+            if !list_has("delete,move", a.what) { fail bad("say what to do with them") }
+            if a.folder.len() > 1000 { fail bad("that is too long for a folder") }
+            // No picture has a number below zero, so this one is free to ask about it by.
+            let id = 0 - std.sys.Clock.wall().ns / 1000
+            let n = ids.len()
+            if !Jobs.ask_change(ChangeAsk { id, ids, what: a.what.clone(), torrent: a.torrent, folder: a.folder.clone() }) { return hit(false) }
+            note(who.name, if a.what == "delete" { "deleted from a library" } else { "moved in a library" }, "$n chosen")?
+            http.Response.json(200, Saved { id })
         },
         88 => hit(set_next(id_of(req)?)? > 0),
         89 => {
@@ -803,6 +840,10 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Post, "/api/items/{id}/title", 87),
         (.Post, "/api/items/{id}/join", 101),
         (.Post, "/api/items/{id}/apart", 102),
+        (.Get, "/api/items/{id}/change", 105),
+        (.Post, "/api/items/{id}/change", 106),
+        (.Get, "/api/items/{id}/changed", 107),
+        (.Post, "/api/items/change", 108),
         (.Get, "/api/pics/{id}", 85),
         (.Post, "/api/pics", 86),
         (.Post, "/api/files/{id}/next", 88),

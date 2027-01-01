@@ -22,9 +22,9 @@ test "files are called what a person would look for" {
     assert named("music", "/lib/Someone/Album/CD 2/01 Song.flac") == "Album|0|0x0||/lib/Someone/Album"
     let tags = Map.new<str, str>()
     for x in [("album", "Dune"), ("artist", "Frank Herbert"), ("date", "1965-08"), ("track", "3/12")] { tags.insert(x.0.clone(), x.1.clone()) }
-    let n = name_item("audiobooks", "/lib", "/lib/part3.mp3", tags)
+    let n = name_item("books", "/lib", "/lib/part3.mp3", tags)
     assert n.title == "Dune" && n.artist == "Frank Herbert" && n.year == 1965 && n.episode == 3 && n.grp == "dune|frankherbert"
-    assert name_item("audiobooks", "/lib", "/lib/Dune/part3.mp3", tags).grp == "/lib/Dune"
+    assert name_item("books", "/lib", "/lib/Dune/part3.mp3", tags).grp == "/lib/Dune"
     // An audiobook among books is one too, not a song.
     tags.insert("narrator", "Some Reader")
     assert name_item("books", "/lib", "/lib/part3.mp3", tags).narrator == "Some Reader"

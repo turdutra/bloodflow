@@ -16,7 +16,7 @@ const MAX_ASKS: u64 = 1000
 /// Encoders of one kind on this machine. `most` 0 means no limit.
 struct Slots { most: u64, used: u64 }
 
-struct Board { tidy: Tidying, jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, names: bool, naming: bool, nameless: str, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, pics: Vec<(i64, bool)>, backs: Vec<i64>, stopping: bool, broken: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots, loads: Vec<Load> }
+struct Board { tidy: Tidying, jobs: Vec<Job>, asks: Vec<TaskAsk>, check: bool, names: bool, naming: bool, nameless: str, note: str, torrents: Vec<(str, str)>, search: Option<SearchAsk>, answer: str, assist: Option<AssistantAsk>, assisted: str, models: Option<AssistantSettings>, listed: str, look: bool, looks: bool, pics: Vec<(i64, bool)>, backs: Vec<i64>, changes: Vec<ChangeAsk>, changed: Vec<(i64, ChangeState)>, stopping: bool, broken: bool, paused: bool, scan_now: bool, gpu: Slots, cpu: Slots, loads: Vec<Load> }
 
 pub shareable service Jobs {
     fn begin(file_id: i64, path: str)
@@ -41,6 +41,11 @@ pub shareable service Jobs {
     /// Files whose original is to be put back.
     fn ask_back(file_id: i64)
     fn take_back() -> Option<i64>
+    /// What someone wants done to something in a library (see change.blood), and what came of it.
+    fn ask_change(a: ChangeAsk) -> bool
+    fn take_change() -> Option<ChangeAsk>
+    fn changed(id: i64, x: ChangeState)
+    fn change_of(id: i64) -> ChangeState
     /// Goes through the libraries once more. `looking` says whether that is going on.
     fn ask_look()
     fn take_look() -> bool
@@ -94,7 +99,7 @@ pub shareable service Jobs {
 }
 
 pub layer LiveJobs: Jobs {
-    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { tidy: Tidying {}, jobs: [], asks: [], check: false, names: false, naming: false, nameless: "", note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, pics: [], backs: [], stopping: false, broken: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 }, loads: [] })
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex<Board>(Board { tidy: Tidying {}, jobs: [], asks: [], check: false, names: false, naming: false, nameless: "", note: "", torrents: [], search: .None, answer: "", assist: .None, assisted: "", models: .None, listed: "", look: false, looks: false, pics: [], backs: [], changes: [], changed: [], stopping: false, broken: false, paused: false, scan_now: true, gpu: Slots { most: 0, used: 0 }, cpu: Slots { most: 0, used: 0 }, loads: [] })
 
     fn begin(file_id: i64, path: str) {
         std.sync.Shared.with_mutex(board, { mut b => b.jobs.push(Job { file_id, path: path.clone(), step: "", percent: 0.0, cancel: false }) })
@@ -155,6 +160,30 @@ pub layer LiveJobs: Jobs {
     fn ask_back(file_id: i64) { std.sync.Shared.with_mutex(board, { mut b => if b.backs.len() < 1000 && !b.backs.contains(file_id) { b.backs.push(file_id) } }) }
     fn take_back() -> Option<i64> {
         std.sync.Shared.with_mutex(board, { mut b => if b.backs.is_empty() { .None } else { try { .Some(b.backs.remove(0)?) } catch { _ => .None } } })
+    }
+    fn ask_change(a: ChangeAsk) -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            if b.changes.len() >= MAX_ASKS || b.changes.any({ x => x.id == a.id }) { return false }
+            b.changes.push(a.clone())
+            b.changed.retain({ x => x.0 != a.id })
+            b.changed.push((a.id, ChangeState { state: "wait" }))
+            while b.changed.len() > MAX_ASKS { let _ = b.changed.remove(0) ?? (0, ChangeState {}) }
+            true
+        })
+    }
+    fn take_change() -> Option<ChangeAsk> {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            if b.changes.is_empty() { return .None }
+            let a = try { b.changes.remove(0)? } catch { _ => return .None }
+            for x in mut b.changed { if x.0 == a.id { x.1 = ChangeState { state: "busy" } } }
+            .Some(a)
+        })
+    }
+    fn changed(id: i64, x: ChangeState) {
+        std.sync.Shared.with_mutex(board, { mut b => for y in mut b.changed { if y.0 == id { y.1 = x.clone() } } })
+    }
+    fn change_of(id: i64) -> ChangeState {
+        std.sync.Shared.with_mutex(board, { b => if b.changed.find({ x => x.0 == id }) is .Some(x) { x.1.clone() } else { ChangeState {} } })
     }
     fn looking(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.looks = on }) }
     fn is_looking() -> bool { std.sync.Shared.with_mutex(board, { b => b.look || b.looks }) }

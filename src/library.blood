@@ -8,7 +8,13 @@ namespace bloodflow
 pub struct Part { extensions: str = "", flow: i64 = 0, given: str = "" }
 
 /// What can be in a library. It decides how it looks, and where titles and pictures come from.
-pub const KINDS: str = "films,series,videos,photos,music,audiobooks,books,other"
+pub const KINDS: str = "films,series,videos,photos,music,books,other"
+
+/// Audiobooks were a kind of their own once. Now a library of books holds them as well, and each file says what it is.
+/// An older backup may still have one.
+fn of_today(l: Library) -> Library {
+    Library { kind: if l.kind == "audiobooks" { "books" } else { l.kind.clone() }, torrents: l.torrents.replace("\"how\":\"audiobook\"", "\"how\":\"book\""), ..l.clone() }
+}
 
 pub fn parts_of(l: Library) -> Vec<Part> {
     let out: Vec<Part> = [Part { extensions: l.extensions.clone(), flow: l.flow_id, given: l.given.clone() }]
@@ -76,8 +82,16 @@ pub fn own_shelves(l: Library) -> Vec<Shelf> {
     [Shelf { name: l.name.clone(), folder: no_slash(l.path), library: l.id, ..x.clone() } for x in all]
 }
 
-/// The subfolders a library has for tags. Asked for every file, so one without any is not read.
-fn places_in(l: Library) -> Vec<str> { if l.torrents.contains("\"places\":[{") { places_of(own_shelves(l)) } else { [] } }
+/// The subfolders that only sort what is in them: those for tags, and those someone has moved things to. Asked for every
+/// file, so a library without any is not read.
+fn places_in(l: Library) -> Vec<str> {
+    let out = if l.torrents.contains("\"places\":[{") { places_of(own_shelves(l)) } else { [] }
+    for x in homes_of(l) { if !out.contains(x) { out.push(x.clone()) } }
+    out
+}
+
+/// The subfolders someone has moved things to (see change.blood).
+fn homes_of(l: Library) -> Vec<str> { if l.homes.len() < 3 { [] } else { try { std.json.decode<Vec<str>>(l.homes)? } catch { _ => [] } } }
 
 /// What is wrong with the torrents a library asks for, if anything.
 pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
@@ -149,7 +163,7 @@ pub fn kind_by(files: str) -> str {
         if e == "m4b" { spoken += 1 }
         if list_has(SOUNDS, e) { sound += 1 }
     }
-    if video > 0 { "films" } else if spoken > 0 { "audiobooks" } else if image > 0 && image >= sound { "photos" } else if sound > 0 { "music" } else if book > 0 { "books" } else { "other" }
+    if video > 0 { "films" } else if spoken > 0 { "books" } else if image > 0 && image >= sound { "photos" } else if sound > 0 { "music" } else if book > 0 { "books" } else { "other" }
 }
 
 /// Gives every destination from the old torrent settings its library, and every library a kind. Runs at each start and

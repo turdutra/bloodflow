@@ -688,12 +688,12 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         if old is .Some(why) {
             // Left alone, but its data may lie in the library under a name of someone's own.
             if shares_data(wanted, row.folder) {
-                if !held.contains(kind) { held.insert(kind.clone(), holding_of(place, owned_below(no_slash(place.folder))?)) }
+                if !held.contains(kind) { held.insert(kind.clone(), holding_of(place, owned_below(no_slash(place.folder))?, homes_for(place)?)) }
                 let h = held.get(kind) catch { _ => continue }
                 let _ = adopt(t.hash, wanted, row.folder, h)?
             }
             row.status = "left"
-            row.message = if why == "mine" { "you kept your own" } else { "it was there before its library, so it is left alone" }
+            row.message = if why == "mine" { "you kept your own" } else if why == "deleted" { LEFT_DELETED } else { "it was there before its library, so it is left alone" }
             store(row)?
             continue
         }
@@ -701,7 +701,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         // A corrected torrent needs no looking up.
         let how = place.how.clone()
         let (m, unsure) = if fix.is_some() || how == "name" { (Match { title: "", year: 0, tmdb: "" }, "") } else if list_has(WORKS, how) {
-            let got = identify_work(t.hash, how, t.name, row.folder, mut wanted, asks_online(kind, s)?, s, folder)?
+            let got = identify_work(t.hash, work_how(how, [y.name.clone() for y in wanted]), t.name, row.folder, mut wanted, asks_online(kind, s)?, s, folder)?
             row.files = std.json.encode(wanted)
             got
         } else { try { identify_unless(guess_torrent(t.name, how == "series"), how == "series", s, folder, mut down)? } catch {
@@ -713,7 +713,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
         } }
         judge(mut row, wanted, s, fix, m, unsure)
         if row.status == "ready" && row.kind == kind {
-            if !held.contains(kind) { held.insert(kind.clone(), holding_of(place, owned_below(no_slash(place.folder))?)) }
+            if !held.contains(kind) { held.insert(kind.clone(), holding_of(place, owned_below(no_slash(place.folder))?, homes_for(place)?)) }
             let h = held.get(kind) catch { _ => continue }
             compare(mut row, wanted, h, place.since > 0 && !began_after(t, place.since))?
         }
@@ -941,6 +941,10 @@ pub fn torrent_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std
                 Jobs.names_trouble(why)
             }
             Jobs.names_done()
+        }
+        while !Jobs.stopping() {
+            let .Some(ask) = Jobs.take_change() else { break }
+            Jobs.changed(ask.id, change(ask, f))
         }
         if Jobs.take_search() is .Some(ask) { Jobs.search_done(run_search(ask, s, f)) }
         let acted = false

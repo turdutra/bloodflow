@@ -93,7 +93,7 @@ fn restore_all(b: Backup) -> str needs { sql.Db, std.sys.Clock } fails { sql.Err
         let more: Vec<Part> = []
         let parts = parts_of(x.library)
         for i in 1..parts.len() { more.push(Part { flow: if now_flows.find({ y => y.name == (x.flows.get(i - 1) ?? "") }) is .Some(y) { y.id } else { 0 }, ..parts[i].clone() }) }
-        let _ = save_library(Library { id, enabled, flow_id, more: std.json.encode(more), ..x.library.clone() })?
+        let _ = save_library(Library { id, enabled, flow_id, more: std.json.encode(more), ..of_today(x.library) })?
     }
     let jobs = tasks()?
     for x in b.tasks {

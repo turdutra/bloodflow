@@ -84,7 +84,7 @@ test "libraries of music and books show who made what, with covers" {
         let _ = capture("python3", ["-I", "-c", MAKE_EPUB, t.join("books/x/d.epub")?, "Dune", "Herbert, Frank"], 30)?
         write_file(t.join("books/Twice.pdf")?, "x")?
         let music = save_library(Library { name: "music", path: t.join("music")?, flow_id: 0, settle_s: 0, kind: "music", extensions: "flac,mp3" })?
-        let spoken = save_library(Library { name: "spoken", path: t.join("spoken")?, flow_id: 0, settle_s: 0, kind: "audiobooks", extensions: "mp3,m4b" })?
+        let spoken = save_library(Library { name: "spoken", path: t.join("spoken")?, flow_id: 0, settle_s: 0, kind: "books", extensions: "mp3,m4b" })?
         let books = save_library(Library { name: "books", path: t.join("books")?, flow_id: 0, settle_s: 0, kind: "books", extensions: "epub,pdf" })?
         for l in libraries()? { let _ = look_through(l, f)? }
         for l in [music, spoken, books] { for c in library_page(ItemFilter { library: l }, false)?.cards { make_pic(c.id, false, f) } }
@@ -124,7 +124,7 @@ test "downloads of music and books are read, looked up, and wait when nothing is
         let a: Vec<Shelf> = [Shelf { id: "dm", name: "", labels: "music", how: "music", naming: work_naming("music") }]
         let b: Vec<Shelf> = [Shelf { id: "ds", name: "", labels: "spoken", how: "audiobook", naming: work_naming("audiobook") }]
         let _ = save_library(Library { name: "music", path: t.join("lib/music")?, flow_id: 0, kind: "music", torrents: std.json.encode(a) })?
-        let _ = save_library(Library { name: "spoken", path: t.join("lib/spoken")?, flow_id: 0, kind: "audiobooks", torrents: std.json.encode(b) })?
+        let _ = save_library(Library { name: "spoken", path: t.join("lib/spoken")?, flow_id: 0, kind: "books", torrents: std.json.encode(b) })?
         // Busy: what the files say is enough for the album, and the others wait without being given up.
         std.sys.write_text(t.join("busy")?, "x")?
         let _ = check_torrents(f)?

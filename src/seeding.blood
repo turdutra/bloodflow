@@ -310,8 +310,13 @@ fn take_out(t: TorrentRow, links: Vec<MadeLink>, s: TorrentSettings, f: Folders,
     if q.progress < 1.0 || ["checking", "moving", "missing", "error", "unknown"].any({ x => lower(q.state).contains(x) }) { return "stays for now: qBittorrent says it is ${if q.state.is_empty() { "not finished" } else { q.state.clone() }}" }
     let again = decide_now(q, if deleted { without_now(labels) } else { labels }, rules_for(t.kind, s), s, folder)?
     if deleted {
-        let why = seeds_still(again, labels)
-        if !why.is_empty() { return why }
+        if missed_of(t.hash)?.wiped == WIPED_HERE {
+            let (now, why) = leaves_when(again, labels)
+            if !now { return "deleted from the library, and removed once it has seeded enough. Now $why" }
+        } else {
+            let why = seeds_still(again, labels)
+            if !why.is_empty() { return why }
+        }
     } else if !again.met { return again.text }
     let files = qb_files(s, t.hash, folder)?
     let other = shared_with(q, files, all, s, folder, mut lists)?
@@ -324,7 +329,7 @@ fn take_out(t: TorrentRow, links: Vec<MadeLink>, s: TorrentSettings, f: Folders,
         let why = still_deleted(t, paths, f)?
         let said = missed_of(t.hash)?
         // Whatever qBittorrent answers, or does not, they stay there: an answer can get lost after the deed.
-        if why.is_empty() && !into_trash(paths, f.trash) && said.wiped != WIPED_GO { why = "the trash is on another disk, so its download would be gone for good" }
+        if why.is_empty() && !into_trash(paths, f.trash) && said.wiped != WIPED_GO && said.wiped != WIPED_HERE { why = "the trash is on another disk, so its download would be gone for good" }
         if !why.is_empty() {
             if said.missed > 0 && said.wiped == WIPED_NO { put_missed(t.hash, Missed { missed: said.missed, wiped: WIPED_ASKS })? }
             return "deleted from the library, and waits${if said.wiped == WIPED_NO { " for your answer" } else { "" }}: $why"
@@ -390,14 +395,16 @@ pub fn empty_due(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } 
 pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
     let bound = Set.new<str>()
     for x in sql"SELECT DISTINCT hash FROM torrent_links".query_as<HashRow>()? { let _ = bound.insert(x.hash.clone()) }
+    let here = Set.new<str>()
+    for x in sql"SELECT hash FROM torrents WHERE wiped = $WIPED_HERE".query_as<HashRow>()? { let _ = here.insert(x.hash.clone()) }
     let all = torrents()?
     drop_foreign()?
     note_deleted(all, s, f)?
     let lists = Map.new<str, Vec<QbFile>>()
     for t in all {
         if Jobs.stopping() { return }
-        if t.status == "removed" || t.status != "linked" && !bound.contains(t.hash) { continue }
-        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else if t.status != "linked" { advance_left(t, s)? } else {
+        if t.status == "removed" || t.status != "linked" && !bound.contains(t.hash) && !here.contains(t.hash) { continue }
+        let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else if here.contains(t.hash) { advance_deleted(t, missed_of(t.hash)?, f, mut lists)? } else if t.status != "linked" { advance_left(t, s)? } else {
             let m = missed_of(t.hash)?
             if m.missed > 0 && follows(t.kind, s) { advance_deleted(t, m, f, mut lists)? } else { advance(t, s, f, mut lists)? }
         } } catch {

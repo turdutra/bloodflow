@@ -201,7 +201,7 @@ pub fn check_library(kind: str, f: Folders) -> u64 needs { sql.Db, std.sys.Fs, s
     defer std.sys.Fs.remove_tree(folder) ?? ()
     let now = now_s()
     let _ = try { std.sys.Fs.list(base)? } catch { e => fail io_step(e, "could not read $base") }
-    let roots = tidy_roots(base, how == "series", if shelf(kind, s) is .Some(x) { places_of([x.clone()]) } else { [] })
+    let roots = tidy_roots(base, how == "series", if shelf(kind, s) is .Some(x) { homes_for(x)? } else { [] })
     for root in roots { look.of += (std.sys.Fs.list(root) ?? []).len() }
     for root in roots { check_entries(kind, how, root, base, roots, s, now, folder, mut look)? }
     if Jobs.stopping() { return look.seen }

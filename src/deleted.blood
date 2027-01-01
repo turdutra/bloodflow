@@ -9,6 +9,9 @@ const WIPED_NO: i64 = 0
 const WIPED_ASKS: i64 = 1
 const WIPED_KEEP: i64 = 2
 const WIPED_GO: i64 = 3
+/// Deleted on BloodFlow's own page, together with its torrent. Nothing has to be guessed then, and it does not matter
+/// whether its library removes torrents by itself.
+const WIPED_HERE: i64 = 4
 
 /// What became of the library files of a torrent. `Unsure` is no reason to do anything, nor to forget what was decided.
 @derive(Eq, Show)
@@ -230,6 +233,15 @@ fn looked_since(then: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Erro
 fn advance_deleted(t: TorrentRow, m: Missed, f: Folders, mut lists: Map<str, Vec<QbFile>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     // As they are now: a check can take minutes, and someone may have changed their mind.
     let s = torrent_settings()?
+    if m.wiped == WIPED_HERE {
+        if made_links(t.hash)?.any({ l => exists(l.target) }) {
+            put_missed(t.hash, Missed { missed: 0, wiped: WIPED_NO })?
+            return "stays: its files are back in the library"
+        }
+        let (now, why) = leaves_when(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), t.labels)
+        if !now { return "deleted from the library, and removed once it has seeded enough. Now $why" }
+        return take_out(t, made_links(t.hash)?, s, f, true, mut lists)?
+    }
     if !follows(t.kind, s) { return "stays: its files are missing from the library" }
     if m.wiped == WIPED_KEEP { return "stays: its files were deleted from the library, and you chose to keep it" }
     let fate = fate_of(t.hash, s, f)?
@@ -246,6 +258,7 @@ fn advance_deleted(t: TorrentRow, m: Missed, f: Folders, mut lists: Map<str, Vec
 fn still_deleted(t: TorrentRow, files: Vec<str>, f: Folders) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let s = torrent_settings()?
     let m = missed_of(t.hash)?
+    if m.wiped == WIPED_HERE { return if made_links(t.hash)?.any({ l => exists(l.target) }) { "its files are back in the library" } else { "" } }
     if !follows(t.kind, s) || m.missed == 0 || m.wiped == WIPED_KEEP || m.wiped == WIPED_ASKS { return "it is not to be removed any more" }
     match fate_of(t.hash, s, f)? {
         .Gone => {},
@@ -286,12 +299,12 @@ fn into_trash(files: Vec<str>, trash: str) -> bool needs { std.sys.Fs } {
 /// `note` says why it waits, or when it goes. `asks` when nothing happens without an answer.
 @derive(sql.Row, std.Json) pub struct DeletedRow { hash: str, name: str, note: str, asks: bool }
 
-pub fn deleted_torrents() -> Vec<DeletedRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, message AS note, wiped = $WIPED_ASKS AS asks FROM torrents WHERE missed > 0 AND wiped <> $WIPED_KEEP AND gone = 0 AND status = 'linked' AND message LIKE 'deleted%' ORDER BY asks DESC, name".query_as<DeletedRow>()? }
+pub fn deleted_torrents() -> Vec<DeletedRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, message AS note, wiped = $WIPED_ASKS AS asks FROM torrents WHERE missed > 0 AND wiped <> $WIPED_KEEP AND gone = 0 AND (status = 'linked' OR wiped = $WIPED_HERE AND status <> 'removed') AND message LIKE 'deleted%' ORDER BY asks DESC, name".query_as<DeletedRow>()? }
 
 /// What a person decided about some of them: `keep` or `remove`. Only those they were shown.
 pub fn decide_deleted(how: str, hashes: Vec<str>) -> i64 needs { sql.Db } fails { sql.Error } {
     let what = if how == "remove" { WIPED_GO } else { WIPED_KEEP }
     let n: i64 = 0
-    for h in hashes { n += sql"UPDATE torrents SET wiped = $what WHERE hash = $h AND missed > 0 AND gone = 0 AND status = 'linked'".exec()? }
+    for h in hashes { n += sql"UPDATE torrents SET wiped = $what WHERE hash = $h AND missed > 0 AND gone = 0 AND (status = 'linked' OR wiped = $WIPED_HERE)".exec()? }
     n
 }

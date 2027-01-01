@@ -43,6 +43,8 @@ pub struct Library {
     online: bool = true,
     /// Nothing starts by itself until someone says so. A new library waits, so that they can try a few files first.
     waiting: bool = false,
+    /// Subfolders someone has moved things to, as JSON. Saving the library's settings does not change them.
+    homes: str = "[]",
 }
 
 /// `status` is queued, processing, done, failed, cancelled, left (there before its library began), or aside:
@@ -258,6 +260,11 @@ CREATE INDEX files_by_inode ON files(inode) WHERE inode <> 0;
 CREATE INDEX items_by_inode ON items(inode) WHERE inode <> 0;
 CREATE INDEX torrent_links_by_inode ON torrent_links(inode);
 "# },
+        sql.Migration { version: 29, name: "audiobooks among books, and folders to sort things in", up: r#"
+ALTER TABLE libraries ADD COLUMN homes TEXT NOT NULL DEFAULT '[]';
+UPDATE libraries SET kind = 'books' WHERE kind = 'audiobooks';
+UPDATE libraries SET torrents = replace(torrents, '"how":"audiobook"', '"how":"book"') WHERE instr(torrents, '"how":"audiobook"') > 0;
+"# },
     ]
 }
 
@@ -327,12 +334,12 @@ pub fn delete_flow(id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn libraries() -> Vec<Library> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online FROM libraries ORDER BY name COLLATE NOCASE".query_as<Library>()?
+    sql"SELECT id, name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online, homes FROM libraries ORDER BY name COLLATE NOCASE".query_as<Library>()?
 }
 
 pub fn save_library(l: Library) -> i64 needs { sql.Db } fails { sql.Error } {
     if l.id == 0 {
-        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}, ${l.only_new}, ${l.only_new}, ${l.kind}, ${l.more}, ${l.torrents}, ${l.want}, ${l.waiting}, ${l.online}) RETURNING id".returning_one<IdRow>()?.id
+        return sql"INSERT INTO libraries(name, path, flow_id, enabled, extensions, exclude, settle_s, scan_s, priority, schedule, folders, given, only_new, first_look, kind, more, torrents, want, waiting, online, homes) VALUES(${l.name}, ${l.path}, ${l.flow_id}, ${l.enabled}, ${l.extensions}, ${l.exclude}, ${l.settle_s}, ${l.scan_s}, ${l.priority}, ${l.schedule}, ${l.folders}, ${l.given}, ${l.only_new}, ${l.only_new}, ${l.kind}, ${l.more}, ${l.torrents}, ${l.want}, ${l.waiting}, ${l.online}, ${l.homes}) RETURNING id".returning_one<IdRow>()?.id
     }
     let look = false
     if libraries()?.find({ x => x.id == l.id }) is .Some(old) {

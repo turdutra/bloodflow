@@ -238,6 +238,7 @@ pub fn plan_named(x: Shelf, download: str, files: Vec<TorrentFile>, told: Option
     let top = "${top_of(if files.is_empty() { "" } else { files[0].name.clone() })}/"
     let folder = top != "/" && files.all({ f => f.name.starts_with(top) })
     let whole = x.naming.contains("{path}") || x.naming.contains("{file}")
+    let parts = files.filter({ y => sort_of(y.name) == "sound" }).len()
     let taken = Set.new<str>()
     for f in files {
         let why = if !sound_source(f.name) { "unsafe path" }
@@ -252,21 +253,23 @@ pub fn plan_named(x: Shelf, download: str, files: Vec<TorrentFile>, told: Option
         clean.insert("path", if folder { f.name[top.len()..f.name.len()].clone() } else { f.name.clone() })
         clean.insert("file", file_name(f.name))
         clean.insert("name", stem(f.name))
-        let work = list_has(WORKS, x.how)
-        let main = !work || sort_of(f.name) == (if x.how == "book" { "book" } else { "sound" })
+        let book = x.how == "book" || x.how == "audiobook"
+        // In a book both the text and the sound count. Parts that a name has no word for keep their own names in its folder,
+        // and so do booklets that come with the sound.
+        let main = if book { match sort_of(f.name) { "sound" => parts == 1 || whole || x.naming.contains("{name}"), "book" => parts == 0 || files.filter({ y => sort_of(y.name) == "book" && extension(y.name) == extension(f.name) }).len() == 1, _ => false } } else { x.how != "music" || sort_of(f.name) == "sound" }
         if x.how == "music" {
             clean.insert("title", clean_name(if f.song.trim().is_empty() { stem(f.name) } else { f.song }))
             // A name that begins with its number already has it.
             clean.insert("track", if f.song.trim().is_empty() { "" } else { f.track.clone() })
         }
         // One file is the book; several keep their own names inside it.
-        if x.how == "audiobook" && main && [y.name.clone() for y in files if sort_of(y.name) == "sound"].len() == 1 { clean.insert("name", clean.get_cloned("title") ?? stem(f.name)) }
+        if book && main && (parts == 1 || sort_of(f.name) == "book") { clean.insert("name", clean.get_cloned("title") ?? stem(f.name)) }
         let base = fill_words(x.naming, clean)
         let to = if !main {
             // Covers and booklets go along under their own names.
             let dir = parent_dir("/$base")
             if dir == "/" {
-                p.left.push(Left { file: f.name.clone(), why: if x.how == "book" { "not a book" } else { "not a sound file" } })
+                p.left.push(Left { file: f.name.clone(), why: if book { "not a book" } else { "not a sound file" } })
                 continue
             }
             "${dir[1..dir.len()].clone()}/${clean.get_cloned("path") ?? file_name(f.name)}"

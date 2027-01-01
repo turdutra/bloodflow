@@ -41,9 +41,9 @@ for(const width of [1280,360]){
   assert.match(await summary('Subtitles').innerText(),/French/);
   assert.match(await summary('Scanning').innerText(),/Every 10 min/);
   await addLibrary();await p.getByRole('combobox',{name:'Library type'}).selectOption('books');
-  await button('Music and audiobooks').click();await button('+ Add file group').click();
+  await button('+ Add file group').click();
   await button('Photos').last().click();
-  await p.getByRole('combobox',{name:'Library type'}).selectOption('audiobooks');
+  await p.getByRole('combobox',{name:'Library type'}).selectOption('music');
   assert.equal(await field('Flow').count(),2);
   assert.equal(await button('Books').first().getAttribute('aria-pressed'),'true');
   assert.equal(await button('Music and audiobooks').first().getAttribute('aria-pressed'),'true');

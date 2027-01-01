@@ -1,4 +1,5 @@
-/// One show that its folder names split in two: a person puts the parts together, and can take them apart again.
+/// One show that its folder names split in two: a person puts the parts together, and can take them apart again. A book to
+/// read and the same one to listen to are put together by themselves, when title and author agree.
 /// Only what the page shows and what tidying makes of it changes, never a file.
 namespace bloodflow
 
@@ -27,9 +28,14 @@ fn own_name(l: Library, path: str, tags: Map<str, str>) -> ItemName needs { sql.
     n
 }
 
-/// The same, in the show it was put with.
+/// What can be put together at all.
+fn joins(l: Library) -> bool { l.kind == "series" || l.kind == "books" && !l.folders }
+
+/// The same, in the show or book it was put with.
 fn placed(l: Library, n: ItemName) -> ItemName needs { sql.Db } fails { sql.Error } {
-    if l.kind != "series" { return n.clone() }
+    if !joins(l) { return n.clone() }
+    // Who reads, and the number at a service, are those of the recording.
+    if l.kind == "books" { return if joined(l.id, n.grp)? is .Some(j) { ItemName { title: j.title.clone(), year: if j.year > 0 { j.year } else { n.year }, grp: j.into.clone(), ..n.clone() } } else { n.clone() } }
     if joined(l.id, n.grp)? is .Some(j) { ItemName { title: j.title.clone(), year: j.year, tmdb: j.tmdb.clone(), grp: j.into.clone(), ..n.clone() } } else { n.clone() }
 }
 
@@ -48,9 +54,11 @@ fn joined_into(library: i64, grp: str) -> Vec<(str, Joined)> needs { sql.Db } fa
 
 /// The parts of a show that can be taken out again. After tidying, all files may have one name, and there are none.
 fn parts_of_show(l: Library, grp: str, all: Vec<Item>) -> Vec<PartOf> needs { sql.Db } fails { sql.Error } {
-    if l.kind != "series" { return [] }
+    if !joins(l) { return [] }
     let known = joined_into(l.id, grp)?
     if known.is_empty() { return [] }
+    // What a book goes by is in its tags, which are not read here. Alone it has nothing to be taken out of.
+    if l.kind == "books" { return if all.len() < 2 { [] } else { [PartOf { from: x.0.clone(), title: x.1.was.clone() } for x in known] } }
     let here = Set.new<str>()
     for x in all { let _ = here.insert(own_name(l, x.path, Map.new<str, str>())?.grp.clone()) }
     if here.len() < 2 { return [] }
@@ -72,12 +80,13 @@ pub fn put_together(id: i64, into: i64) -> str needs { sql.Db } fails { sql.Erro
 }
 
 fn put_in(id: i64, into: i64) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(x) = item(id)? else { return "that show is no longer in the library" }
-    let .Some(y) = item(into)? else { return "the show you chose is no longer in the library" }
+    let .Some(x) = item(id)? else { return "that is no longer in the library" }
+    let .Some(y) = item(into)? else { return "the one you chose is no longer in the library" }
     let .Some(l) = libraries()?.find({ z => z.id == x.library_id }) else { return "that library is gone" }
-    if l.kind != "series" { return "only series can be put together" }
+    if !joins(l) { return "only series and books can be put together" }
     if y.library_id != x.library_id { return "both have to be in the same library" }
-    if x.grp == y.grp { return "these are one show already" }
+    if x.grp == y.grp { return "these are one already" }
+    for g in [x.grp.clone(), y.grp.clone()] { drop_fix_named(apart_key(l.id, g))? }
     let to = Joined { into: y.grp.clone(), title: y.title.clone(), year: y.year, tmdb: y.tmdb.clone() }
     // Its own title is noted, so that taking back a correction there counts here too.
     for z in items_in(l.id, y.grp)? {
@@ -108,8 +117,13 @@ fn split_off(id: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
     let .Some(l) = libraries()?.find({ z => z.id == x.library_id }) else { return false }
     let .Some(j) = joined(l.id, from)? else { return false }
     if j.into != x.grp { return false }
-    let key = join_key(l.id, from)
-    let _ = sql"DELETE FROM fixes WHERE name = $key".exec()?
+    drop_fix_named(join_key(l.id, from))?
+    if l.kind == "books" {
+        // Kept apart from now on. Which files these are is in their tags, so that is found out by looking into them.
+        put_fix(apart_key(l.id, from), x.grp)?
+        let _ = sql"UPDATE items SET mtime = $LOOK_AGAIN WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
+        return true
+    }
     let told = title_fix(l.id, from)?
     for y in items_in(l.id, x.grp)? {
         let n = own_name(l, y.path, Map.new<str, str>())?
@@ -118,4 +132,48 @@ fn split_off(id: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
         let _ = sql"UPDATE items SET grp = $from, title = ${m.title}, year = ${m.year.to_i64()}, tmdb = ${m.tmdb}, cover = ${m.cover}, pic = 0 WHERE id = ${y.id}".exec()?
     }
     true
+}
+
+// ---- a book to read, and the same one to listen to ----
+
+fn apart_key(library: i64, grp: str) -> str { "apart:$library:$grp" }
+fn drop_fix_named(key: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM fixes WHERE name = $key".exec()? }
+
+@derive(sql.Row) struct Work { grp: str, title: str, artist: str, year: i64 }
+
+/// What a book counts as. Without an author two books with one title may be different ones.
+fn work_key(title: str, artist: str) -> str {
+    let (t, a) = (plain_title(title), plain_title(artist))
+    if t.is_empty() || a.is_empty() { "" } else { "$t|$a" }
+}
+
+/// Puts each recording with the book it is read from, when title and author are the same and nobody has taken them
+/// apart. Returns how many were put together.
+pub fn pair_books(l: Library) -> u64 needs { sql.Db } fails { sql.Error } {
+    if l.kind != "books" || l.folders { return 0 }
+    let (sounds, books) = (sql.list([x.clone() for x in SOUNDS.split(",")]), sql.list([x.clone() for x in BOOKS.split(",")]))
+    // Most libraries have either, or have put together what fits, and then the books need not be gone through.
+    let open = Map.new<str, Vec<Work>>()
+    for w in sql"SELECT grp, max(title) AS title, max(artist) AS artist, max(year) AS year FROM items WHERE library_id = ${l.id} AND ext IN $sounds AND grp NOT IN (SELECT grp FROM items WHERE library_id = ${l.id} AND ext IN $books) GROUP BY grp".query_as<Work>()? {
+        let key = work_key(w.title, w.artist)
+        if key.is_empty() || !get_fix(apart_key(l.id, w.grp))?.is_empty() { continue }
+        let all = open.get_cloned(key) ?? []
+        all.push(w.clone())
+        open.insert(key, all)
+    }
+    if open.is_empty() { return 0 }
+    let n: u64 = 0
+    for b in sql"SELECT grp, max(title) AS title, max(artist) AS artist, max(year) AS year FROM items WHERE library_id = ${l.id} AND ext IN $books GROUP BY grp".query_as<Work>()? {
+        for w in (open.get_cloned(work_key(b.title, b.artist)) ?? []) {
+            n += 1
+            sql.tx_write({ mut t =>
+                provide { sql.InTx(t.id()) } {
+                    put_fix(join_key(l.id, w.grp), std.json.encode(Joined { into: b.grp.clone(), title: b.title.clone(), year: b.year, was: with_year(w.title, w.year) }))?
+                    let _ = sql"UPDATE items SET grp = ${b.grp}, title = ${b.title}, year = CASE WHEN ${b.year} > 0 THEN ${b.year} ELSE year END WHERE library_id = ${l.id} AND grp = ${w.grp}".exec()?
+                }
+            })?
+        }
+        let _ = open.remove(work_key(b.title, b.artist))
+    }
+    n
 }

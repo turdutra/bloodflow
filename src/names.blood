@@ -50,8 +50,7 @@ pub fn name_item(kind: str, root: str, path: str, tags: Map<str, str>) -> ItemNa
     }
     match sort_of(path) {
         "video" => if kind == "series" { name_episode(dirs, path) } else if kind == "films" { name_film(dirs, path, loose) } else { ItemName { title: spaced(stem(path)), grp: path.clone() } },
-        // Among books, sound is somebody reading one.
-        "sound" => name_sound(if kind == "books" { "audiobooks" } else { kind.clone() }, dirs, path, tags),
+        "sound" => name_sound(kind, dirs, path, tags),
         "book" => name_book(dirs, path, tags),
         _ => ItemName { title: file_name(path), grp: path.clone() },
     }
@@ -115,7 +114,8 @@ fn name_sound(kind: str, dirs: Vec<str>, path: str, tags: Map<str, str>) -> Item
     let track = std.num.parse_i64(((tags.get_cloned("track") ?? "").split("/").get(0) ?? "").trim()) ?? 0
     let disc = std.num.parse_i64(((tags.get_cloned("disc") ?? "").split("/").get(0) ?? "").trim()) ?? 0
     let n = ItemName { title: album.clone(), year: year_in(tags).to_i64(), artist: artist.clone(), season: if track_in(tags).contains("-") { disc } else { 0 }, episode: track, grp: "", name: tag_in(tags, ["title"]) }
-    if kind == "audiobooks" {
+    // Among books, sound is somebody reading one.
+    if kind == "books" {
         n.narrator = tag_in(tags, ["narrator", "composer"])
         n.series = tag_in(tags, ["series", "mvnm"])
         n.number = tag_in(tags, ["series-part", "mvin"])
@@ -137,7 +137,7 @@ fn name_sound(kind: str, dirs: Vec<str>, path: str, tags: Map<str, str>) -> Item
         return n
     }
     // A folder of an author with single books in it, or of one album.
-    let single = kind == "audiobooks" && extension(path) == "m4b" && !album.is_empty() && plain_title(guess_work(above(all), "").title) != plain_title(album)
+    let single = kind == "books" && extension(path) == "m4b" && !album.is_empty() && plain_title(guess_work(above(all), "").title) != plain_title(album)
     let g = guess_work(above(all), if all.len() > 1 { all[all.len() - 2].clone() } else { "" })
     if album.is_empty() { n.title = g.title.clone() }
     if artist.is_empty() { n.artist = g.artist.clone() }

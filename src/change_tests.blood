@@ -1,0 +1,422 @@
+/// Deleting something from its page, and giving it another folder. Everything here is in the test's own folder, with a
+/// stand-in for qBittorrent that deletes downloads as the real one does.
+namespace bloodflow
+
+fn here(library: i64) -> str needs { sql.Db } fails { sql.Error } { std.text.join(["${c.title}: ${c.files}" for c in library_page(ItemFilter { library }, false)?.cards], ", ") }
+fn id_at(path: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM items WHERE path = $path".scalar_opt<i64>()? ?? 0 }
+fn trash_has(f: Folders, name: str) -> bool needs { std.sys.Fs } { exists(std.path.join(f.trash, name)) }
+fn delete_it(id: i64, f: Folders, torrent: bool = false, alone: bool = false) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
+    let x = change(ChangeAsk { id, what: "delete", torrent, alone }, f)
+    "${x.state}: ${x.text}"
+}
+fn move_it(id: i64, folder: str, f: Folders, alone: bool = false) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
+    let x = change(ChangeAsk { id, what: "move", folder: folder.clone(), alone }, f)
+    "${x.state}: ${x.text}"
+}
+
+/// Films and a torrent full of pictures, both linked from downloads, which seed until a ratio of `ratio`.
+fn big_torrent(t: std.r#test.TempDir, ratio: f64, follow: bool) -> (TorrentSettings, Folders, i64, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.tasks.Cancelled, StepError, sql.Error } {
+    for x in ["Shoot/1.jpg", "Shoot/raw/2.jpg", "Shoot/clip.mkv", "Shoot/notes.txt"] { write_file(t.join("downloads/$x")?, "content of $x")? }
+    say(t, "extra.json", "{\"x2\":[\"Shoot\",[\"Shoot/1.jpg\",\"Shoot/raw/2.jpg\",\"Shoot/clip.mkv\",\"Shoot/notes.txt\"]]}")?
+    let (_, f, id, lib) = bare_place(t, Shelf { how: "name", ..films_named("{torrent}/{path}", ratio) }, "")?
+    choose(id, Shelf { follow, ..chosen(id)? })?
+    let _ = save_library(Library { kind: "photos", extensions: "jpg,mkv", ..as_saved(id)? })?
+    assert link_torrent("x2", torrent_settings()?)?
+    looks(f)?
+    (torrent_settings()?, f, id, lib)
+}
+
+test "a big torrent moves to a subfolder, and everything still knows it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = big_torrent(t, 1.0, true)?
+        assert here(id)? == "other: 1, Shoot: 3"
+        let one = id_at("$lib/Shoot/1.jpg")?
+        let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert v.place == "" && v.name == "Shoot" && v.files == 4 && v.more == 1 && v.such == "notes.txt" && v.stuck.is_empty() && v.still.is_empty() && !v.far
+        assert v.torrents.len() == 1 && v.torrents[0].name == "Shoot" && v.torrents[0].stays.is_empty() && v.torrents[0].follow
+        let before = file_id("$lib/Shoot/raw/2.jpg")
+        assert before.is_some()
+
+        assert move_it(one, " /big//old shoots/ ", f) == "done: Moved to big/old shoots"
+        let new = "$lib/big/old shoots/Shoot"
+        assert !exists("$lib/Shoot") && file_id("$new/raw/2.jpg") == before && exists("$new/notes.txt") && file_id(t.join("downloads/Shoot/raw/2.jpg")?) == before
+        // The same picture on the page, with the same number, also after a look and a scan.
+        assert id_at("$new/1.jpg")? == one && here(id)? == "other: 1, Shoot: 3"
+        looks(f)?
+        let _ = scan(as_saved(id)?, f)?
+        assert id_at("$new/1.jpg")? == one && here(id)? == "other: 1, Shoot: 3"
+        // Its torrent has them, so that nothing passes for deleted.
+        assert made_links("x2")?.all({ k => inside(k.target, new) && exists(k.target) }) && made_links("x2")?.len() == 4
+        assert !hour_later("x2", f)?.starts_with("deleted") && fate_of("x2", s, f)? == Fate.Here && !removed(t, "x2")?
+
+        // From there it can go back, and undoing the torrent finds it wherever it is.
+        let .Some(w) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert w.place == "big/old shoots" && w.name == "Shoot"
+        assert move_it(one, "big/old shoots", f).contains("there already")
+        assert move_it(one, "", f) == "done: Moved to the folder of the library" && exists("$lib/Shoot/raw/2.jpg") && !exists("$lib/big")
+        assert move_it(one, "again", f).starts_with("done") && undo_torrent("x2", s)? && !exists("$lib/again") && exists(t.join("downloads/Shoot/1.jpg")?)
+    }
+}
+
+test "what cannot move stays where it is, as a whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, id, lib) = big_torrent(t, 1.0, true)?
+        let one = id_at("$lib/Shoot/1.jpg")?
+        for x in [("Shoot/inside", "into itself"), ("../out", "not a usable"), (".hidden", "not a usable"), ("a/../b", "not a usable")] { assert move_it(one, x.0, f).contains(x.1) }
+        // Something has that name already.
+        write_file("$lib/full/Shoot/x.jpg", "x")?
+        assert move_it(one, "full", f).contains("full/Shoot is there already")
+        // Another library has that folder, and this one ignores another.
+        write_file("$lib/theirs/y.jpg", "y")?
+        let other = save_library(Library { name: "theirs", path: "$lib/theirs", flow_id: 0, settle_s: 0, kind: "photos", extensions: "jpg" })?
+        assert move_it(one, "theirs/new", f).contains("belongs to the library theirs")
+        delete_library(other)?
+        let _ = save_library(Library { exclude: "skipped", ..as_saved(id)? })?
+        assert move_it(one, "skipped", f).contains("ignores")
+        // A link that leads out of the library is no way out.
+        std.sys.Fs.make_dir_all(t.join("elsewhere")?)?
+        std.sys.Fs.symlink(t.join("elsewhere")?, "$lib/door")?
+        assert move_it(one, "door/x", f).contains("outside the library")
+        // One that is worked on.
+        let _ = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, added) VALUES($id, ${"$lib/Shoot/clip.mkv"}, 'processing', 1, 1, 1, 1)".exec()?
+        assert move_it(one, "busy", f).contains("clip.mkv is being converted right now") && delete_it(one, f).contains("clip.mkv is being converted right now")
+        assert !exists("$lib/busy") && !exists("$lib/skipped") && exists("$lib/Shoot/raw/2.jpg") && here(id)? == "other: 1, Shoot: 3" && std.sys.Fs.list(f.trash)?.is_empty()
+        let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert v.stuck.contains("being converted")
+        // Something came since the page was drawn.
+        let _ = sql"DELETE FROM files WHERE status = 'processing'".exec()?
+        assert change(ChangeAsk { id: one, what: "delete", files: 3 }, f).text.contains("have changed just now") && exists("$lib/Shoot/1.jpg")
+    }
+}
+
+test "deleting takes the torrent along when asked, at once without a limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        // Its library does not follow deletions, and has no limit either. Someone asked for just this one.
+        let (_, f, id, lib) = big_torrent(t, 1.0, false)?
+        choose(id, Shelf { rules: [], ..chosen(id)? })?
+        let s = torrent_settings()?
+        let one = id_at("$lib/Shoot/1.jpg")?
+        let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert v.torrents[0].goes.is_empty() && v.torrents[0].stays.is_empty() && !v.torrents[0].follow
+        assert delete_it(one, f, true) == "done: Deleted 4 files"
+        assert !exists("$lib/Shoot") && here(id)? == "other: 1" && trash_has(f, "1.jpg") && trash_has(f, "2.jpg") && trash_has(f, "notes.txt") && exists(t.join("downloads/Shoot/1.jpg")?)
+        assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && !exists(t.join("downloads/Shoot/1.jpg")?)
+        // It is all in the trash, and only once.
+        assert std.sys.Fs.list(f.trash)?.len() == 4 && std.sys.Fs.read_text(std.path.join(f.trash, "2.jpg"))? == "content of Shoot/raw/2.jpg"
+    }
+}
+
+test "a limit still counts for a torrent whose files were deleted here, and so does a change of mind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = big_torrent(t, 50.0, false)?
+        let one = id_at("$lib/Shoot/1.jpg")?
+        let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert v.torrents[0].goes.contains("of 50.00")
+        assert delete_it(one, f, true).starts_with("done")
+        assert step_on("x2", s, f)?.contains("removed once it has seeded enough") && !removed(t, "x2")?
+        assert deleted_torrents()?.len() == 1 && !deleted_torrents()?[0].asks
+        // Kept after all: then it stays, whatever its ratio.
+        assert decide_deleted("keep", ["x2"])? == 1
+        choose(id, Shelf { rules: seeds(1.0), ..chosen(id)? })?
+        let _ = step_on("x2", torrent_settings()?, f)?
+        assert !removed(t, "x2")? && deleted_torrents()?.is_empty() && exists(t.join("downloads/Shoot/1.jpg")?)
+    }
+}
+
+test "without the torrent it is left alone, and can come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        // Even where deletions take torrents along: someone has just said that this one stays.
+        let (s, f, id, lib) = big_torrent(t, 1.0, true)?
+        assert delete_it(id_at("$lib/Shoot/1.jpg")?, f).starts_with("done")
+        assert row("x2")?.status == "left" && hour_later("x2", f)? == LEFT_DELETED
+        check_later(f)?
+        assert row("x2")?.status == "left" && row("x2")?.message == LEFT_DELETED && !removed(t, "x2")? && !exists("$lib/Shoot") && left_count(id)? == 1
+        assert bring_in("x2", false, f)? && exists("$lib/Shoot/raw/2.jpg")
+        looks(f)?
+        assert here(id)? == "other: 1, Shoot: 3" && step_on("x2", s, f)? != "" && !removed(t, "x2")?
+    }
+}
+
+test "one picture of many is deleted alone, and its torrent stays for the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = big_torrent(t, 1.0, true)?
+        let one = id_at("$lib/Shoot/1.jpg")?
+        let .Some(v) = change_view(one, true, f)? else { fail std.NotFound {} }
+        assert v.files == 1 && v.more == 0 && v.place == "Shoot" && v.name.is_empty() && v.torrents[0].stays.contains("3 more files")
+        assert delete_it(one, f, true, true) == "done: Deleted" && !exists("$lib/Shoot/1.jpg") && exists("$lib/Shoot/raw/2.jpg") && here(id)? == "other: 1, Shoot: 2"
+        assert !hour_later("x2", f)?.starts_with("deleted") && !removed(t, "x2")?
+        // Moved alone, it only leaves its folder.
+        let two = id_at("$lib/Shoot/raw/2.jpg")?
+        assert move_it(two, "best", f, true) == "done: Moved to best" && exists("$lib/best/2.jpg") && !exists("$lib/Shoot/raw") && exists("$lib/Shoot/clip.mkv")
+        looks(f)?
+        assert here(id)? == "other: 1, Shoot: 2" && id_at("$lib/best/2.jpg")? == two
+        // What is left in both folders still goes as one, with the text nobody sees, and then its torrent can go too.
+        assert move_it(two, "all", f) == "done: Moved to all" && exists("$lib/all/best/2.jpg") && exists("$lib/all/Shoot/clip.mkv") && exists("$lib/all/Shoot/notes.txt")
+        let .Some(w) = change_view(two, false, f)? else { fail std.NotFound {} }
+        assert w.files == 3 && w.more == 1 && w.torrents[0].stays.is_empty()
+        assert delete_it(two, f, true) == "done: Deleted 3 files" && !exists("$lib/all") && step_on("x2", s, f)? == GONE_TOO
+    }
+}
+
+test "films and shows take along what is theirs, and nothing of their neighbours" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["Dune (1984).mkv", "Dune (1984).srt", "Dune (1984) Extended (1988).mkv", "Dune (1984) Extended (1988).srt", "Alien (1979)/Alien (1979).mkv", "Alien (1979)/poster.jpg", "Alien (1979)/Extras/making.mkv"] { write_file("$lib/$x", "film $x")? }
+        let id = save_library(Library { name: "films", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "films", extensions: "mkv" })?
+        looks(f)?
+        // A loose film, with its subtitle but not that of the longer one.
+        let dune = id_at("$lib/Dune (1984).mkv")?
+        assert move_it(dune, "Old ones", f) == "done: Moved to Old ones"
+        assert exists("$lib/Old ones/Dune (1984).srt") && exists("$lib/Dune (1984) Extended (1988).srt") && homes_of(as_saved(id)?) == ["Old ones"]
+        // That folder is not the film's own, although nothing else is in it.
+        let .Some(v) = change_view(dune, false, f)? else { fail std.NotFound {} }
+        assert v.place == "Old ones" && v.name.is_empty() && v.files == 2 && v.folders == ["Old ones"]
+        // Its folder and all in it.
+        let alien = id_at("$lib/Alien (1979)/Alien (1979).mkv")?
+        assert move_it(alien, "Old ones", f).starts_with("done") && exists("$lib/Old ones/Alien (1979)/Extras/making.mkv") && exists("$lib/Old ones/Alien (1979)/poster.jpg") && !exists("$lib/Alien (1979)")
+        // Two films of a pack in one folder: one goes, and the other stays with what is its own.
+        for x in ["Pack/One (1990).mkv", "Pack/One (1990).srt", "Pack/Two (1991).mkv", "Pack/Two (1991).srt", "Pack/readme.nfo"] { write_file("$lib/$x", "film $x")? }
+        looks(f)?
+        assert delete_it(id_at("$lib/Pack/One (1990).mkv")?, f) == "done: Deleted 2 files" && exists("$lib/Pack/Two (1991).mkv") && exists("$lib/Pack/Two (1991).srt") && exists("$lib/Pack/readme.nfo") && !exists("$lib/Pack/One (1990).srt")
+        // Saving the settings of the library keeps where things are.
+        let _ = save_library(Library { homes: "[]", ..as_saved(id)? })?
+        assert homes_of(as_saved(id)?) == ["Old ones"]
+
+        // Episodes that lie loose are still of their show in a folder that only sorts.
+        for x in ["Show.S01E01.mkv", "Show.S01E02.mkv", "Else (2001)/Season 1/Else S01E01.mkv"] { write_file(t.join("tv/$x")?, "episode $x")? }
+        let tv = save_library(Library { name: "tv", path: t.join("tv")?, flow_id: 0, settle_s: 0, kind: "series", extensions: "mkv" })?
+        looks(f)?
+        assert here(tv)? == "Else: 1, Show: 2"
+        assert move_it(id_at(t.join("tv/Show.S01E01.mkv")?)?, "kids", f).starts_with("done") && exists(t.join("tv/kids/Show.S01E02.mkv")?)
+        assert move_it(id_at(t.join("tv/Else (2001)/Season 1/Else S01E01.mkv")?)?, "kids", f).starts_with("done") && exists(t.join("tv/kids/Else (2001)/Season 1/Else S01E01.mkv")?)
+        looks(f)?
+        assert here(tv)? == "Else: 1, Show: 2"
+
+        // A converted file whose original goes back beside it, and not to where it was.
+        let now = "$lib/Old ones/Dune (1984).mkv"
+        let _ = sql"INSERT INTO files(library_id, path, status, size_seen, mtime_seen, size_before, added, kept) VALUES($id, $now, 'done', 1, 1, 9, 1, ${std.json.encode(KeptOriginal { from: "$lib/Old ones/Dune (1984).avi", at: "/trash/x" })})".exec()?
+        assert move_it(dune, "", f).starts_with("done")
+        assert (sql"SELECT kept FROM files WHERE path = ${"$lib/Dune (1984).mkv"}".scalar_opt<str>()? ?? "").contains("$lib/Dune (1984).avi")
+        // Deleted, it still counts in what was saved.
+        assert delete_it(dune, f).starts_with("done") && trash_has(f, "Dune (1984).mkv") && trash_has(f, "Dune (1984).srt") && exists("$lib/Dune (1984) Extended (1988).mkv")
+        assert sql"SELECT count(*) FROM files WHERE path = ${"$lib/Dune (1984).mkv"} AND status = 'done' AND gone > 0".scalar<i64>()? == 1
+    }
+}
+
+test "a book to read and the same to listen to are one, until someone takes them apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["Frank Herbert - Dune (1965).pdf", "Frank Herbert/Dune/01.mp3", "Frank Herbert/Dune/02.mp3", "Someone Else/Dune/01.mp3", "Jane Austen - Emma.pdf"] { write_file("$lib/$x", "book $x")? }
+        let id = save_library(Library { name: "books", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "books", extensions: "pdf,epub,mp3", online: false })?
+        looks(f)?
+        assert here(id)? == "Dune: 1, Dune: 3, Emma: 1"
+        let part = id_at("$lib/Frank Herbert/Dune/01.mp3")?
+        let .Some(v) = item_view(part)? else { fail std.NotFound {} }
+        assert v.card.texts == "pdf" && v.items.len() == 3 && v.joined.len() == 1 && v.card.year == 1965
+        // A part that comes later joins them, and a look changes nothing.
+        write_file("$lib/Frank Herbert/Dune/03.mp3", "late")?
+        looks(f)?
+        assert here(id)? == "Dune: 1, Dune: 4, Emma: 1"
+        // Moving one book moves both of its halves; they are together there as well.
+        assert move_it(part, "read", f).starts_with("done") && exists("$lib/read/Frank Herbert - Dune (1965).pdf") && exists("$lib/read/Frank Herbert/Dune/03.mp3")
+        looks(f)?
+        assert here(id)? == "Dune: 1, Dune: 4, Emma: 1"
+        // Apart, and not put together again by itself.
+        assert take_apart(part, v.joined[0].from)? == false
+        let .Some(w) = item_view(part)? else { fail std.NotFound {} }
+        assert take_apart(part, w.joined[0].from)?
+        looks(f)?
+        looks(f)?
+        assert here(id)? == "Dune: 1, Dune: 3, Dune: 1, Emma: 1" || here(id)? == "Dune: 1, Dune: 1, Dune: 3, Emma: 1" || here(id)? == "Dune: 3, Dune: 1, Dune: 1, Emma: 1"
+        // By hand it works for any two.
+        assert put_together(part, id_at("$lib/read/Frank Herbert - Dune (1965).pdf")?)? == ""
+        looks(f)?
+        assert here(id)? == "Dune: 1, Dune: 4, Emma: 1" || here(id)? == "Dune: 4, Dune: 1, Emma: 1"
+    }
+}
+
+test "a library of audiobooks becomes one of books, with its own names" {
+    provide { std.sys.Host, sql.sqlite.Memory, LiveJobs } {
+        let old = migrations()
+        while old.len() > 28 { let _ = old.pop()? }
+        let _ = sql.migrate(old)?
+        let shelf = "[{\"id\":\"dsp\",\"name\":\"\",\"labels\":\"spoken\",\"how\":\"audiobook\",\"naming\":\"{author}/{title}/{name}\"}]"
+        let _ = sql"INSERT INTO libraries(name, path, flow_id, kind, torrents) VALUES('Spoken', '/s', 0, 'audiobooks', $shelf), ('Films', '/f', 0, 'films', '[]')".exec()?
+        let _ = sql.migrate(migrations())?
+        let .Some(l) = libraries()?.find({ x => x.name == "Spoken" }) else { fail std.NotFound {} }
+        assert l.kind == "books" && own_shelves(l)[0].how == "book" && own_shelves(l)[0].naming == "{author}/{title}/{name}" && own_shelves(l)[0].labels == "spoken" && check_torrents_of(l, []) == ""
+        assert libraries()?.find({ x => x.name == "Films" }) is .Some(x) && x.kind == "films"
+        // So does one in an older backup.
+        assert of_today(Library { name: "x", path: "/x", flow_id: 0, kind: "audiobooks", torrents: shelf }).kind == "books" && list_has(KINDS, "books") && !list_has(KINDS, "audiobooks")
+    }
+}
+
+test "each file of a book gets the name that fits it" {
+    let dune = words_of_work("book", Match { title: "Dune", year: 1965, tmdb: "", artist: "Frank Herbert" })
+    let named = Shelf { id: "b", name: "Books", how: "book", naming: work_naming("book") }
+    let all: Vec<(Vec<str>, str)> = [
+        (["D/x.epub"], "Dune.epub"), (["D/x.mp3"], "Dune.mp3"), (["D/x.epub", "D/x.pdf"], "Dune.epub,Dune.pdf"), (["D/a.mp3", "D/b.mp3", "D/x.epub"], "a.mp3,b.mp3,Dune.epub"),
+        // Booklets that come with the sound keep their own names.
+        (["D/a.mp3", "D/map.pdf", "D/family tree.pdf"], "Dune.mp3,map.pdf,family tree.pdf"),
+    ]
+    for x in all {
+        let p = plan_named(named, "D", [tf(n, 1) for n in x.0], .Some(dune.clone()), [])
+        assert p.doubt.is_empty() && std.text.join([file_name(l.to) for l in p.links], ",") == x.1 && p.links.all({ l => l.to.starts_with("Frank Herbert/Dune (1965)/") })
+    }
+    // A pattern from before, without a word for the parts.
+    let p = plan_named(Shelf { naming: "{author}/{title} ({year})/{title}", ..named.clone() }, "D", [tf("D/a.mp3", 1), tf("D/b.mp3", 1)], .Some(dune.clone()), [])
+    assert p.doubt.is_empty() && p.links[1].to == "Frank Herbert/Dune (1965)/b.mp3"
+    // Two books under one title are for a person to sort out.
+    assert plan_named(named, "D", [tf("D/a.epub", 1), tf("D/b.epub", 1)], .Some(dune), []).doubt.contains("two files would both become")
+}
+
+test "many are deleted or moved at once, and what cannot be is named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs, LiveSessions } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["A (2001)/A (2001).mkv", "B (2002)/B (2002).mkv", "B (2002)/B.nfo", "C (2003).mkv", "D (2004)/D (2004).mkv", "D (2004)/thesis.pdf", "E (2005).mkv"] { write_file("$lib/$x", "film $x")? }
+        let id = save_library(Library { name: "films", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "films", extensions: "mkv" })?
+        looks(f)?
+        assert here(id)? == "A: 1, B: 1, C: 1, D: 1, E: 1"
+        let of = [id_at("$lib/A (2001)/A (2001).mkv")?, id_at("$lib/B (2002)/B (2002).mkv")?, id_at("$lib/C (2003).mkv")?]
+        provide { WebApp(f, ""), http.Call.Loopback } {
+            let said = body_of(http.call(.Post, "/api/items/change", H, "{\"ids\":[${of[0]},${of[1]},${of[2]}]}"))
+            assert said.contains("\"things\":3") && said.contains("\"files\":3")
+            assert http.call(.Post, "/api/items/change", H, "{\"ids\":[],\"what\":\"delete\"}").status == 422 && http.call(.Post, "/api/items/change", H, "{\"ids\":[1],\"what\":\"burn\"}").status == 422
+            assert http.call(.Post, "/api/items/change", H, "{\"ids\":[${of[0]},${of[1]},${of[2]}],\"what\":\"move\",\"folder\":\"old\"}").status == 200
+        }
+        let .Some(a) = Jobs.take_change() else { fail std.NotFound {} }
+        assert a.id < 0 && a.ids.len() == 3 && Jobs.change_of(a.id).state == "busy"
+        let x = change(a, f)
+        assert x.state == "done" && x.text == "Moved 3" && exists("$lib/old/A (2001)/A (2001).mkv") && exists("$lib/old/B (2002)/B.nfo") && exists("$lib/old/C (2003).mkv")
+        looks(f)?
+        assert here(id)? == "A: 1, B: 1, C: 1, D: 1, E: 1" && homes_of(as_saved(id)?) == ["old"]
+
+        // Everything that fits, but for one whose folder holds something nobody was told about.
+        let all = chosen_ids(ManyAsk { all: true, filter: ItemFilter { library: id } })?
+        assert all.len() == 5 && chosen_ids(ManyAsk { all: true, filter: ItemFilter { library: id, find: "B (2002)" } })? == [of[1]]
+        let y = change(ChangeAsk { id: -5, ids: all, what: "delete" }, f)
+        assert y.state == "failed" && y.text.starts_with("Deleted 4 of 5. D: its folder has thesis.pdf") && here(id)? == "D: 1" && exists("$lib/D (2004)/D (2004).mkv") && !exists("$lib/old")
+        assert trash_has(f, "B.nfo") && trash_has(f, "E (2005).mkv")
+        // On its own page it was named, and goes.
+        assert delete_it(id_at("$lib/D (2004)/D (2004).mkv")?, f) == "done: Deleted 2 files" && trash_has(f, "thesis.pdf")
+    }
+}
+
+test "what a download has besides is named before it goes, and never goes unnamed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        for x in ["Shoot/1.jpg", "Shoot/film.mov"] { write_file(t.join("downloads/$x")?, "content of $x")? }
+        say(t, "extra.json", "{\"x2\":[\"Shoot\",[\"Shoot/1.jpg\",\"Shoot/film.mov\"]]}")?
+        let (_, f, id, lib) = bare_place(t, Shelf { how: "name", files: "jpg", ..films_named("{torrent}/{path}", 1.0) }, "")?
+        let _ = save_library(Library { kind: "photos", extensions: "jpg", ..as_saved(id)? })?
+        let s = torrent_settings()?
+        assert link_torrent("x2", s)?
+        looks(f)?
+        let one = id_at("$lib/Shoot/1.jpg")?
+        let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert v.torrents[0].more.contains("such as film.mov") && v.torrents[0].stays.is_empty()
+        // Chosen with others, the torrent stays and says why.
+        let x = change(ChangeAsk { id: -1, ids: [one], what: "delete", torrent: true }, f)
+        assert x.text.starts_with("Deleted 1 of 1. 1.jpg: its torrent stays, because it also has 1 file") && !exists("$lib/Shoot") && row("x2")?.status == "left" && step_on("x2", s, f)? == LEFT_DELETED && !removed(t, "x2")?
+        // On its own page, where it was named, it goes, and is in the trash as a whole.
+        assert bring_in("x2", false, f)?
+        looks(f)?
+        assert delete_it(id_at("$lib/Shoot/1.jpg")?, f, true) == "done: Deleted" && step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && trash_has(f, "film.mov")
+    }
+}
+
+test "a library of books without a flow links e-books and audiobooks alike" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f) = stand_ins(t)?
+        make_song(t.join("downloads/Frank.Herbert.-.Dune/x.mp3")?, [])?
+        std.sys.Fs.make_dir_all(t.join("downloads/text")?)?
+        let _ = capture("python3", ["-I", "-c", MAKE_EPUB, t.join("downloads/text/d.epub")?, "Dune", "Herbert, Frank"], 30)?
+        say(t, "extra.json", "{\"b1\":[\"text\",[\"text/d.epub\"],\"ebooks\"],\"b2\":[\"Frank.Herbert.-.Dune\",[\"Frank.Herbert.-.Dune/x.mp3\"],\"spoken\"]}")?
+        let lib = t.join("lib/books")?
+        std.sys.Fs.make_dir_all(lib)?
+        // Two categories for one library, as someone may have them.
+        let shelves: Vec<Shelf> = [Shelf { id: "db", name: "", labels: "ebooks, spoken", how: "book", naming: work_naming("book") }]
+        let id = save_library(Library { name: "books", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "books", extensions: "epub,pdf,mp3,m4b", torrents: std.json.encode(shelves) })?
+        let _ = check_torrents(f)?
+        assert row("b1")?.status == "ready" && row("b2")?.status == "ready"
+        assert link_torrent("b1", torrent_settings()?)? && link_torrent("b2", torrent_settings()?)?
+        assert file_id("$lib/Frank Herbert/Dune (1965)/Dune.epub") == file_id(t.join("downloads/text/d.epub")?) && file_id("$lib/Frank Herbert/Dune (1965)/Dune.mp3") == file_id(t.join("downloads/Frank.Herbert.-.Dune/x.mp3")?) && file_id("$lib/Frank Herbert/Dune (1965)/Dune.mp3").is_some()
+        // And they are one book on the page. Nothing waits for a flow.
+        looks(f)?
+        assert here(id)? == "Dune: 2" && scan(as_saved(id)?, f)? == 0 && !s.url.is_empty()
+    }
+}
+
+test "with the trash on another disk a copy is made first, but not of what a download still has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let far = "/dev/shm/${file_name(t.path())}-trash"
+        // Only where there is another disk to try it on.
+        if mark_disk("/dev/shm") == 0 || mark_disk("/dev/shm") == mark_disk(t.path()) { return }
+        defer std.sys.Fs.remove_tree(far) ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, near, id, lib) = big_torrent(t, 1.0, false)?
+        let f = Folders { trash: far.clone(), data: near.data.clone(), temp: near.temp.clone(), logs: near.logs.clone() }
+        let one = id_at("$lib/Shoot/1.jpg")?
+        // One that was converted is nowhere else.
+        write_fresh("$lib/Shoot/clip.mkv", "smaller")?
+        let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
+        assert v.far
+        assert spare_room(1000) < 20_000_000 && spare_room(50 * GIB) == GIB
+        // The torrent stays, so what it has needs no copy. It stays left alone, and comes back whole.
+        assert delete_it(one, f) == "done: Deleted 4 files" && std.sys.Fs.list(far)?.len() == 1 && std.sys.Fs.read_text("$far/clip.mkv")? == "smaller"
+        assert bring_in("x2", false, f)? && exists("$lib/Shoot/raw/2.jpg")
+        looks(f)?
+        // With the torrent, everything is copied before anything goes.
+        assert delete_it(id_at("$lib/Shoot/1.jpg")?, f, true) == "done: Deleted 4 files" && std.sys.Fs.read_text("$far/2.jpg")? == "content of Shoot/raw/2.jpg" && std.sys.Fs.list(far)?.len() == 5
+        assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && std.sys.Fs.list(far)?.len() == 5 && here(id)? == "other: 1"
+    }
+}
