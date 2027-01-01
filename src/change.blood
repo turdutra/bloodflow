@@ -243,9 +243,9 @@ pub fn change_view(id: i64, alone: bool, f: Folders) -> Option<ChangeView> needs
 // ---- many at once ----
 
 /// Pictures someone has chosen in a library: some, or all that fit the filter. Without `what` they only want to know what
-/// these come to.
+/// these come to. `things` is how many they were told of: with another number, something has come or gone since.
 @derive(std.Json)
-pub struct ManyAsk { what: str = "", ids: Vec<i64> = [], all: bool = false, filter: ItemFilter = ItemFilter {}, torrent: bool = false, folder: str = "" }
+pub struct ManyAsk { what: str = "", things: u64 = 0, ids: Vec<i64> = [], all: bool = false, filter: ItemFilter = ItemFilter {}, torrent: bool = false, folder: str = "" }
 
 /// What the page shows before someone decides about many. It goes by what is noted, without a look at every file.
 /// `torrents` may go at once when asked to, and `waits` only after they have seeded enough.

@@ -435,6 +435,7 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             if a.what.is_empty() { return http.Response.json(200, many_view(ids, f)?) }
             if !list_has("delete,move", a.what) { fail bad("say what to do with them") }
             if a.folder.len() > 1000 { fail bad("that is too long for a folder") }
+            if a.things > 0 && a.things != ids.len() { fail bad("what you chose has changed just now: there are ${ids.len()} instead of ${a.things}. Look again, and decide then") }
             // No picture has a number below zero, so this one is free to ask about it by.
             let id = 0 - std.sys.Clock.wall().ns / 1000
             let n = ids.len()

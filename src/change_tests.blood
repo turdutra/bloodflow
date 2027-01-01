@@ -321,6 +321,9 @@ test "many are deleted or moved at once, and what cannot be is named" {
             let said = body_of(http.call(.Post, "/api/items/change", H, "{\"ids\":[${of[0]},${of[1]},${of[2]}]}"))
             assert said.contains("\"things\":3") && said.contains("\"files\":3")
             assert http.call(.Post, "/api/items/change", H, "{\"ids\":[],\"what\":\"delete\"}").status == 422 && http.call(.Post, "/api/items/change", H, "{\"ids\":[1],\"what\":\"burn\"}").status == 422
+            // All that fits a search, but one more has come since the question.
+            let late = http.call(.Post, "/api/items/change", H, "{\"all\":true,\"filter\":{\"library\":$id,\"find\":\"(200\"},\"what\":\"delete\",\"things\":4}")
+            assert late.status == 422 && body_of(late).contains("there are 5 instead of 4") && Jobs.take_change().is_none()
             assert http.call(.Post, "/api/items/change", H, "{\"ids\":[${of[0]},${of[1]},${of[2]}],\"what\":\"move\",\"folder\":\"old\"}").status == 200
         }
         let .Some(a) = Jobs.take_change() else { fail std.NotFound {} }
