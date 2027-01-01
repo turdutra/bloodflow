@@ -97,7 +97,7 @@ test "what cannot move stays where it is, as a whole" {
     }
 }
 
-test "deleting takes the torrent along when asked, at once without a limit" {
+test "deleting takes the torrent along when asked, after the days of the trash" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
         let t = std.r#test.TempDir.with_prefix("bf")?
         defer t.close() ?? ()
@@ -109,12 +109,17 @@ test "deleting takes the torrent along when asked, at once without a limit" {
         let s = torrent_settings()?
         let one = id_at("$lib/Shoot/1.jpg")?
         let .Some(v) = change_view(one, false, f)? else { fail std.NotFound {} }
-        assert v.torrents[0].goes.is_empty() && v.torrents[0].stays.is_empty() && !v.torrents[0].follow
+        assert v.torrents[0].goes == "in 2 days" && v.torrents[0].stays.is_empty() && !v.torrents[0].follow
         assert delete_it(one, f, true) == "done: Deleted 4 files"
         assert !exists("$lib/Shoot") && here(id)? == "other: 1" && trash_has(f, "1.jpg") && trash_has(f, "2.jpg") && trash_has(f, "notes.txt") && exists(t.join("downloads/Shoot/1.jpg")?)
-        assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && !exists(t.join("downloads/Shoot/1.jpg")?)
+        // Until then the torrent seeds on, and removing it would free nothing.
+        assert step_on("x2", s, f)? == "deleted from the library, and removed in 2 more days" && !removed(t, "x2")?
         // It is all in the trash, and only once.
         assert std.sys.Fs.list(f.trash)?.len() == 4 && std.sys.Fs.read_text(std.path.join(f.trash, "2.jpg"))? == "content of Shoot/raw/2.jpg"
+        days_on(3)?
+        assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && !exists(t.join("downloads/Shoot/1.jpg")?)
+        // And with that the trash lets go of it as well, instead of holding it once more as long.
+        assert empty_due(f)? == 4 && std.sys.Fs.list(f.trash)?.is_empty()
     }
 }
 
@@ -134,6 +139,7 @@ test "a limit still counts for a torrent whose files were deleted here, and so d
         // Kept after all: then it stays, whatever its ratio.
         assert decide_deleted("keep", ["x2"])? == 1
         choose(id, Shelf { rules: seeds(1.0), ..chosen(id)? })?
+        days_on(9)?
         let _ = step_on("x2", torrent_settings()?, f)?
         assert !removed(t, "x2")? && deleted_torrents()?.is_empty() && exists(t.join("downloads/Shoot/1.jpg")?)
     }
@@ -178,7 +184,9 @@ test "one picture of many is deleted alone, and its torrent stays for the others
         assert move_it(two, "all", f) == "done: Moved to all" && exists("$lib/all/best/2.jpg") && exists("$lib/all/Shoot/clip.mkv") && exists("$lib/all/Shoot/notes.txt")
         let .Some(w) = change_view(two, false, f)? else { fail std.NotFound {} }
         assert w.files == 3 && w.more == 1 && w.torrents[0].stays.is_empty()
-        assert delete_it(two, f, true) == "done: Deleted 3 files" && !exists("$lib/all") && step_on("x2", s, f)? == GONE_TOO
+        assert delete_it(two, f, true) == "done: Deleted 3 files" && !exists("$lib/all")
+        days_on(3)?
+        assert step_on("x2", s, f)? == GONE_TOO
     }
 }
 
@@ -366,7 +374,9 @@ test "what a download has besides is named before it goes, and never goes unname
         // On its own page, where it was named, it goes, and is in the trash as a whole.
         assert bring_in("x2", false, f)?
         looks(f)?
-        assert delete_it(id_at("$lib/Shoot/1.jpg")?, f, true) == "done: Deleted" && step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && trash_has(f, "film.mov")
+        assert delete_it(id_at("$lib/Shoot/1.jpg")?, f, true) == "done: Deleted"
+        days_on(3)?
+        assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && trash_has(f, "film.mov")
     }
 }
 
@@ -420,6 +430,8 @@ test "with the trash on another disk a copy is made first, but not of what a dow
         looks(f)?
         // With the torrent, everything is copied before anything goes.
         assert delete_it(id_at("$lib/Shoot/1.jpg")?, f, true) == "done: Deleted 4 files" && std.sys.Fs.read_text("$far/2.jpg")? == "content of Shoot/raw/2.jpg" && std.sys.Fs.list(far)?.len() == 5
+        assert step_on("x2", s, f)?.contains("removed in 2 more days") && !removed(t, "x2")?
+        days_on(3)?
         assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && std.sys.Fs.list(far)?.len() == 5 && here(id)? == "other: 1"
     }
 }

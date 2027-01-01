@@ -485,6 +485,25 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
             Jobs.ask_torrent_check()
             done()
         },
+        109 => http.Response.json(200, stopped_torrents()?),
+        110 => {
+            let on = try { std.json.decode<LeaveAsk>(body_text(req)?)?.on } catch { _ => fail bad("say whether it is kept") }
+            if !keep_torrent(req.param(0) ?? "", on)? { return http.Response.text(404, move "That torrent is gone.") }
+            Jobs.ask_torrent_check()
+            done()
+        },
+        111 => {
+            if !release_torrent(req.param(0) ?? "")? { return hit(false) }
+            Jobs.ask_torrent_check()
+            done()
+        },
+        112 => {
+            let x = try { std.json.decode<Shelf>(body_text(req)?)? } catch {
+                std.json.Bad { .. } => fail bad("the settings could not be read"),
+                BadInput { message } => fail BadInput { message },
+            }
+            http.Response.json(200, cleanup_view(x)?)
+        },
         98 => {
             let how = try { std.json.decode<Start>(body_text(req)?)?.how } catch { _ => fail bad("say what happened to them") }
             if !list_has("wait,gone", how) { fail bad("say what happened to them") }
@@ -857,6 +876,10 @@ pub fn route_list() -> Vec<(http.Method, str, u32)> {
         (.Get, "/api/torrents/lost", 97),
         (.Post, "/api/torrents/lost", 98),
         (.Get, "/api/torrents/deleted", 99),
+        (.Get, "/api/torrents/stopped", 109),
+        (.Post, "/api/torrents/{id}/keep", 110),
+        (.Post, "/api/torrents/{id}/release", 111),
+        (.Post, "/api/libraries/cleanup", 112),
         (.Post, "/api/torrents/deleted", 100),
         (.Post, "/api/login", LOGIN_ROUTE),
         (.Post, "/api/login/{ticket}", LOGIN_END_ROUTE),

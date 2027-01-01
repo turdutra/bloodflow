@@ -7,12 +7,14 @@ pub struct MadeLink { id: i64, hash: str, source: str, target: str, dev: i64, in
     /// Made here. Otherwise the file was in the library before, and is the torrent's data under another name.
     own: bool = true,
     /// Something else was seen under its name, so its data may be anywhere now.
-    changed: bool = false }
+    changed: bool = false,
+    /// Since when its library file is gone, and who did that (see leaving.blood).
+    gone: i64 = 0, gone_by: i64 = 0 }
 
 @derive(sql.Row) struct LinkId { id: i64 }
 
 pub fn made_links(hash: str) -> Vec<MadeLink> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, hash, source, target, dev, inode, own, changed FROM torrent_links WHERE hash = $hash ORDER BY id".query_as<MadeLink>()?
+    sql"SELECT id, hash, source, target, dev, inode, own, changed, gone, gone_by FROM torrent_links WHERE hash = $hash ORDER BY id".query_as<MadeLink>()?
 }
 
 /// Library files that torrents have a note of and that still seed, by their names. Flows leave them alone until the torrent

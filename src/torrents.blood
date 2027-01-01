@@ -721,6 +721,7 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
     }
     for x in new { change_setting("noted:$x", "1")? }
     refresh_linked(linked, now)?
+    note_halted(all)?
     count_silence(s, now)?
     note_gone(s, now, folder)?
     // Torrents that have left qBittorrent have nothing left to preview, unless their files are in a library. An empty
@@ -731,6 +732,16 @@ pub fn check_torrents(f: Folders, fresh: bool = true) -> u64 needs { sql.Db, std
 }
 
 fn is_linked(hash: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT status FROM torrents WHERE hash = $hash".scalar_opt<str>()? == .Some("linked") }
+
+/// Notes which torrents are stopped: qBittorrent counts no time for them, so a limit in days is never reached.
+fn note_halted(all: Vec<QbTorrent>) needs { sql.Db } fails { sql.Error } {
+    let before = Set.new<str>()
+    for x in sql"SELECT hash FROM torrents WHERE halted = 1".query_as<HashRow>()? { let _ = before.insert(x.hash.clone()) }
+    for t in all {
+        let now = lower(t.state).starts_with("stopped") || lower(t.state).starts_with("paused")
+        if now != before.contains(t.hash) { let _ = sql"UPDATE torrents SET halted = $now WHERE rowid = ${torrent_at(t.hash)?}".exec()? }
+    }
+}
 
 /// Something that had to be asked did not answer. What was found out before still counts, and otherwise the torrent waits
 /// for the next check, by itself.

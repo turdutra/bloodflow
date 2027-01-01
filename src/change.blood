@@ -39,10 +39,11 @@ pub struct ChangeView {
     /// Why it can not be moved, or neither moved nor deleted.
     still: str, stuck: str }
 
-/// `stays` says why a torrent stays whatever is chosen, and `goes` when it would go. `follow` is what its library is set to.
-/// `more` are files of its download that never came to the library, and that would go with it.
+/// `stays` says why a torrent stays whatever is chosen, and `goes` when it would go. `follow` says that it does unless someone
+/// wants to keep it. `rest` is how many of its files stay in the library, and `more` names files of its download that never
+/// came there, and that would go with it.
 @derive(std.Json)
-pub struct ChangeTorrent { hash: str, name: str, stays: str, goes: str, follow: bool, more: str }
+pub struct ChangeTorrent { hash: str, name: str, stays: str, goes: str, follow: bool, rest: u64, more: str }
 
 @derive(sql.Row) struct ItemAt { id: i64, path: str }
 
@@ -189,12 +190,7 @@ fn leaves_when(v: Verdict, labels: str) -> (bool, str) {
     (true, "")
 }
 
-/// What a download has that never came to the library, in words, or nothing.
-fn not_here(t: TorrentRow, s: TorrentSettings) -> str {
-    let p = try { std.json.decode<Plan>(t.plan)? } catch { _ => return "" }
-    let more = never_came(p, if shelf(t.kind, s) is .Some(x) { x.how.clone() } else { "" })
-    if more.is_empty() { "" } else { holds_more(more) }
-}
+fn days_said(n: i64) -> str { if n == 1 { "a day" } else { "$n days" } }
 
 /// The subfolders something can be put into, to choose from.
 fn sorting_folders(l: Library) -> Vec<str> needs { std.sys.Fs } { [x.clone() for x in places_in(l) if exists(std.path.join(no_slash(l.path), x))] }
@@ -233,9 +229,11 @@ pub fn change_view(id: i64, alone: bool, f: Folders) -> Option<ChangeView> needs
         if t.gone > 0 || t.origin != "qb" { continue }
         let place = shelf(t.kind, s)
         let rest = made_links(h)?.filter({ k => !mine.contains(k.target) && exists(k.target) }).len()
-        let (now, why) = leaves_when(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), t.labels)
-        let stays = if rest > 0 { "it has $rest more ${if rest == 1 { "file" } else { "files" }} in the library" } else if !qb_address_ok(s.url) { "qBittorrent is not connected" } else if list_has(t.labels, "bf-keep") { why.clone() } else { "" }
-        out.torrents.push(ChangeTorrent { hash: h.clone(), name: t.name.clone(), stays, goes: if now { "" } else { why.clone() }, follow: if place is .Some(p) { p.follow } else { false }, more: not_here(t, s) })
+        let v = decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s))
+        let smart = is_smart(t.kind, s) && t.status == "linked" && (v.met || v.text.starts_with("seeding:"))
+        let stays = if is_kept(h)? || list_has(t.labels, "bf-keep") { "you chose to keep it" } else if !qb_address_ok(s.url) { "qBittorrent is not connected" } else if rest > 0 && !smart { "it has $rest more ${if rest == 1 { "file" } else { "files" }} in the library" } else { "" }
+        let more = never_here(t, made_links(h)?, s)
+        out.torrents.push(ChangeTorrent { hash: h.clone(), name: t.name.clone(), stays, goes: if leaves_when(v, t.labels).0 { "in ${days_said(trash_wait()?)}" } else { "once it has seeded enough. Now ${limit_said(v, h)?}" }, follow: smart || rest == 0 && place is .Some(p) && p.follow && !is_smart(t.kind, s), rest, more: if more.is_empty() { "" } else { holds_more(more) } })
     }
     .Some(out)
 }
@@ -250,7 +248,7 @@ pub struct ManyAsk { what: str = "", things: u64 = 0, ids: Vec<i64> = [], all: b
 /// What the page shows before someone decides about many. It goes by what is noted, without a look at every file.
 /// `torrents` may go at once when asked to, and `waits` only after they have seeded enough.
 @derive(std.Json)
-pub struct ManyView { things: u64, files: i64, size: i64, torrents: u64, waits: u64, follow: bool, far: bool, days: i64, folders: Vec<str>, still: str }
+pub struct ManyView { things: u64, files: i64, size: i64, torrents: u64, waits: u64, follow: bool, wait: i64, far: bool, days: i64, folders: Vec<str>, still: str }
 
 @derive(sql.Row) struct Sums { files: i64, size: i64 }
 
@@ -269,7 +267,7 @@ pub fn chosen_ids(a: ManyAsk) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn many_view(ids: Vec<i64>, f: Folders) -> ManyView needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let out = ManyView { things: 0, files: 0, size: 0, torrents: 0, waits: 0, follow: false, far: false, days: read_settings()?.trash_days, folders: [], still: "" }
+    let out = ManyView { things: 0, files: 0, size: 0, torrents: 0, waits: 0, follow: false, wait: trash_wait()?, far: false, days: read_settings()?.trash_days, folders: [], still: "" }
     let hashes = Set.new<str>()
     for id in ids {
         let .Some(x) = sql"SELECT count(*) AS files, COALESCE(sum(b.size), 0) AS size FROM items a JOIN items b ON b.library_id = a.library_id AND b.grp = a.grp WHERE a.id = $id".query_opt<Sums>()? else { continue }
@@ -283,8 +281,10 @@ pub fn many_view(ids: Vec<i64>, f: Folders) -> ManyView needs { sql.Db, std.sys.
     for h in hashes.items_view() {
         let .Some(t) = torrent(h)? else { continue }
         if t.gone > 0 || t.origin != "qb" || !qb_address_ok(s.url) { continue }
-        if leaves_when(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), t.labels).0 { out.torrents += 1 } else { out.waits += 1 }
-        if follows(t.kind, s) { out.follow = true }
+        if is_kept(h)? || list_has(t.labels, "bf-keep") { continue }
+        let v = decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s))
+        if leaves_when(v, t.labels).0 { out.torrents += 1 } else { out.waits += 1 }
+        if is_smart(t.kind, s) && (v.met || v.text.starts_with("seeding:")) || follows(t.kind, s) && !is_smart(t.kind, s) { out.follow = true }
     }
     if !ids.is_empty() { if item(ids[0])? is .Some(x) { if libraries()?.find({ y => y.id == x.library_id }) is .Some(l) {
         out.folders = sorting_folders(l)
@@ -360,6 +360,8 @@ fn take_away(a: ChangeAsk, l: Library, all: Vec<Item>, b: Belongings, f: Folders
         // What was saved with it still counts for a month, like that of any file that is gone.
         let _ = sql"UPDATE files SET gone = ${now_s()} WHERE path = $p".exec()?
         let _ = sql"DELETE FROM items WHERE path = $p".exec()?
+        // On purpose, so that nobody has to guess later.
+        let _ = sql"UPDATE torrent_links SET gone = ${now_s()}, gone_by = $BY_HERE WHERE target = $p".exec()?
         drop_empty(p, no_slash(l.path))
         n += 1
     }
@@ -374,11 +376,19 @@ fn take_away(a: ChangeAsk, l: Library, all: Vec<Item>, b: Belongings, f: Folders
     let notes: Vec<str> = []
     for h in hashes {
         let .Some(t) = torrent(h)? else { continue }
-        if t.origin != "qb" || t.gone > 0 || t.status == "removed" || made_links(h)?.any({ k => exists(k.target) }) { continue }
+        if t.origin != "qb" || t.gone > 0 || t.status == "removed" { continue }
+        let s = torrent_settings()?
+        if made_links(h)?.any({ k => exists(k.target) }) {
+            // The rest stays in the library, and the torrent goes by the rule of its library, unless someone keeps it.
+            if !a.torrent && is_smart(t.kind, s) { let _ = keep_torrent(h, true)? }
+            continue
+        }
         // With many chosen nobody was told what else it has.
-        let more = if a.torrent && !a.unseen { not_here(t, torrent_settings()?) } else { "" }
-        if !more.is_empty() { notes.push("its torrent stays, because $more") }
-        if a.torrent && more.is_empty() {
+        let more = never_here(t, made_links(h)?, s)
+        if a.torrent && !a.unseen && !more.is_empty() { notes.push("its torrent stays, because ${holds_more(more)}") }
+        // One that is kept stays, whatever was chosen for the others.
+        if a.torrent && (a.unseen || more.is_empty()) && !is_kept(h)? {
+            allow_going(h, more)?
             put_missed(h, Missed { missed: now_s(), wiped: WIPED_HERE })?
             Jobs.ask_torrent_check()
         } else {

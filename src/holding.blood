@@ -132,7 +132,7 @@ pub fn asks() -> Vec<Ask> needs { sql.Db } fails { sql.Error } {
     if waits > 0 { out.push(Ask { to: "home/lost", title: "Still waiting for $waits ${if waits == 1 { "torrent" } else { "torrents" }} to come back", sub: "They vanished from qBittorrent, and you chose to wait", warn: false }) }
     let wiped = deleted_torrents()?
     let open = [x.clone() for x in wiped if x.asks].len()
-    if open > 0 { out.push(Ask { to: "home/deleted", title: "$open ${if open == 1 { "torrent has" } else { "torrents have" }} lost their files in the library", sub: "Say whether the downloads can go as well. Until then they stay" }) }
+    if open > 0 { out.push(Ask { to: "home/deleted", title: "$open ${if open == 1 { "torrent waits" } else { "torrents wait" }} for your answer", sub: "Say whether the downloads can go. Until then they stay" }) }
     if wiped.len() > open { out.push(Ask { to: "home/deleted", title: "${wiped.len() - open} ${if wiped.len() - open == 1 { "torrent goes" } else { "torrents go" }} soon", sub: "You deleted their files from the library. They can still be kept", warn: false }) }
     for l in libraries()? {
         let x = trouble_of(l)?
@@ -140,6 +140,8 @@ pub fn asks() -> Vec<Ask> needs { sql.Db } fails { sql.Error } {
         let wrong = if l.enabled { get_setting("overlap:${l.id}")? } else { "" }
         if !wrong.is_empty() { out.push(Ask { to: "library/${l.id}/settings", title: "${l.name} is in a download folder", sub: wrong }) }
     }
+    let stopped = stopped_torrents()?.len()
+    if stopped > 0 { out.push(Ask { to: "home/stopped", title: if stopped == 1 { "1 torrent is stopped before it has seeded enough" } else { "$stopped torrents are stopped before they have seeded enough" }, sub: "qBittorrent counts no time while they are stopped, so they would wait for ever", warn: false }) }
     let later = sql"SELECT count(*) FROM torrents WHERE origin = 'qb' AND status = 'later'".scalar<i64>()?
     if later > 0 { out.push(Ask { to: "settings/torrents", title: "$later ${if later == 1 { "torrent waits" } else { "torrents wait" }} for the next check", sub: "Something did not answer. It is tried again by itself", warn: false }) }
     out

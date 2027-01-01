@@ -106,7 +106,7 @@ pub fn check_torrents_of(l: Library, others: Vec<Library>) -> str {
         if !limits.is_empty() { return limits }
         // The subfolder would be one item, whatever is in it.
         if l.folders && !x.places.is_empty() { return "${l.name}: where each folder is one item, tags cannot have subfolders" }
-        if !x.after.is_empty() && !list_has("keep,remove,all", x.after) { return "choose what happens to a torrent after seeding" }
+        if !x.after.is_empty() && !list_has("keep,remove,all,$SMART", x.after) { return "choose what happens to a torrent after seeding" }
         for o in others {
             if o.id == l.id { continue }
             for y in own_shelves(o) {

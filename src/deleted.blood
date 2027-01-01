@@ -113,7 +113,8 @@ fn fate_of(hash: str, s: TorrentSettings, f: Folders) -> Fate needs { sql.Db, st
     let links = made_links(hash)?
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(t.plan)?) } catch { _ => .None }
     let .Some(p) = plan else { return .Unsure }
-    if root.is_empty() || links.is_empty() || links.any({ l => !l.own }) { return .Unsure }
+    let smart = place.after == SMART
+    if root.is_empty() || links.is_empty() || !smart && links.any({ l => !l.own }) { return .Unsure }
     let main = main_of(links, place.how)
     if main.any({ l => exists(l.target) }) { return .Here }
     let planned = [std.path.join(root, l.to) for l in p.links if list_has(VIDEO, extension(l.to))]
@@ -127,15 +128,16 @@ fn fate_of(hash: str, s: TorrentSettings, f: Folders) -> Fate needs { sql.Db, st
         let (size, mtime) = measure(l.source)
         if shown_elsewhere(size, mtime, l.target)? { return .Unsure }
         let (names, kept) = other_names(l.source, f.trash)
-        if why.is_empty() && names > kept { why = "its data has another name somewhere, so it may have been moved, or another torrent uses it" }
-        if why.is_empty() && l.changed { why = "it was converted or replaced, so it may also have been moved or renamed" }
+        if why.is_empty() && names > kept && (!smart || strange_names(l.source, f.trash)? > 0) { why = "its data has another name somewhere, so it may have been moved, or another torrent uses it" }
+        // Where torrents go by themselves after converting, this one goes anyway, wherever the converted file is.
+        if why.is_empty() && l.changed && !smart { why = "it was converted or replaced, so it may also have been moved or renamed" }
         let known = last_seen(l.target, root)?
         if known is .Some(x) {
             // Being worked on, or taken away by its own flow.
             let late = x.reason == FILE_GONE
             if x.status == "processing" || x.size_seen == 0 && !late || x.size_seen > 0 && shown_elsewhere(x.size_seen, x.mtime_seen, l.target)? { return .Unsure }
             // A converted file shares nothing with the download, so nothing proves that it is not somewhere else.
-            if why.is_empty() && x.size_seen > 0 && (x.size_seen != size || x.mtime_seen != mtime) { why = "it was converted, so it may also have been moved or renamed" }
+            if why.is_empty() && !smart && x.size_seen > 0 && (x.size_seen != size || x.mtime_seen != mtime) { why = "it was converted, so it may also have been moved or renamed" }
             if why.is_empty() && late { why = "it was gone when its flow wanted to begin" }
             // Its flow may have put it there just before the server went down.
             if why.is_empty() && kept > 0 && !list_has("done,left,aside", x.status) { why = "the trash has it, although its flow has not finished" }
@@ -145,7 +147,7 @@ fn fate_of(hash: str, s: TorrentSettings, f: Folders) -> Fate needs { sql.Db, st
         let other = may_be(l.target)
         if why.is_empty() && !other.is_empty() { why = "its folder has another video, $other" }
     }
-    let more = never_came(p, place.how)
+    let more = if smart { never_here(t, links, s) } else { never_came(p, place.how) }
     if why.is_empty() && !more.is_empty() { why = holds_more(more) }
     if why.is_empty() { .Gone } else { .Ask { why } }
 }
@@ -233,15 +235,7 @@ fn looked_since(then: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Erro
 fn advance_deleted(t: TorrentRow, m: Missed, f: Folders, mut lists: Map<str, Vec<QbFile>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     // As they are now: a check can take minutes, and someone may have changed their mind.
     let s = torrent_settings()?
-    if m.wiped == WIPED_HERE {
-        if made_links(t.hash)?.any({ l => exists(l.target) }) {
-            put_missed(t.hash, Missed { missed: 0, wiped: WIPED_NO })?
-            return "stays: its files are back in the library"
-        }
-        let (now, why) = leaves_when(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), t.labels)
-        if !now { return "deleted from the library, and removed once it has seeded enough. Now $why" }
-        return take_out(t, made_links(t.hash)?, s, f, true, mut lists)?
-    }
+    if is_kept(t.hash)? { return "stays: you chose to keep this torrent" }
     if !follows(t.kind, s) { return "stays: its files are missing from the library" }
     if m.wiped == WIPED_KEEP { return "stays: its files were deleted from the library, and you chose to keep it" }
     let fate = fate_of(t.hash, s, f)?
@@ -258,21 +252,20 @@ fn advance_deleted(t: TorrentRow, m: Missed, f: Folders, mut lists: Map<str, Vec
 fn still_deleted(t: TorrentRow, files: Vec<str>, f: Folders) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let s = torrent_settings()?
     let m = missed_of(t.hash)?
-    if m.wiped == WIPED_HERE { return if made_links(t.hash)?.any({ l => exists(l.target) }) { "its files are back in the library" } else { "" } }
     if !follows(t.kind, s) || m.missed == 0 || m.wiped == WIPED_KEEP || m.wiped == WIPED_ASKS { return "it is not to be removed any more" }
     match fate_of(t.hash, s, f)? {
         .Gone => {},
         .Ask { why } => if m.wiped != WIPED_GO { return why.clone() },
         _ => return "its files are back, or it is no longer certain that they were deleted",
     }
-    if m.wiped == WIPED_GO { return "" }
-    // Someone may have chosen more files in qBittorrent since it was linked.
+    // Someone may have chosen more files in qBittorrent since it was linked. An answer only covers what there was then.
+    let fine = may_go(t.hash)? ?? []
     let how = if shelf(t.kind, s) is .Some(x) { x.how.clone() } else { "" }
     let known = Set.new<str>()
     for l in made_links(t.hash)? { let _ = known.insert(l.source.clone()) }
     let plan: Option<Plan> = try { .Some(std.json.decode<Plan>(if torrent(t.hash)? is .Some(x) { x.plan } else { "" })?) } catch { _ => .None }
     let samples = if plan is .Some(p) { [l.file.clone() for l in p.left if l.why == "sample"] } else { [] }
-    let more = [x.clone() for x in files if has_worth(x, how) && !known.contains(std.sys.Fs.resolve(x) ?? x.clone()) && !samples.any({ y => x.ends_with("/$y") })]
+    let more = [x.clone() for x in files if has_worth(x, how) && !known.contains(std.sys.Fs.resolve(x) ?? x.clone()) && !samples.any({ y => x.ends_with("/$y") }) && !fine.any({ y => !y.is_empty() && x.ends_with("/$y") })]
     if more.is_empty() { "" } else { holds_more(more) }
 }
 
@@ -299,12 +292,27 @@ fn into_trash(files: Vec<str>, trash: str) -> bool needs { std.sys.Fs } {
 /// `note` says why it waits, or when it goes. `asks` when nothing happens without an answer.
 @derive(sql.Row, std.Json) pub struct DeletedRow { hash: str, name: str, note: str, asks: bool }
 
-pub fn deleted_torrents() -> Vec<DeletedRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, message AS note, wiped = $WIPED_ASKS AS asks FROM torrents WHERE missed > 0 AND wiped <> $WIPED_KEEP AND gone = 0 AND (status = 'linked' OR wiped = $WIPED_HERE AND status <> 'removed') AND message LIKE 'deleted%' ORDER BY asks DESC, name".query_as<DeletedRow>()? }
+pub fn deleted_torrents() -> Vec<DeletedRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, message AS note, wiped = $WIPED_ASKS AS asks FROM torrents WHERE missed > 0 AND wiped <> $WIPED_KEEP AND gone = 0 AND (status = 'linked' OR wiped = $WIPED_HERE AND status <> 'removed') AND message LIKE 'deleted%' UNION ALL SELECT hash, name, message AS note, 1 AS asks FROM torrents WHERE gone = 0 AND status <> 'removed' AND message LIKE 'waits for your answer%' ORDER BY asks DESC, name".query_as<DeletedRow>()? }
 
 /// What a person decided about some of them: `keep` or `remove`. Only those they were shown.
-pub fn decide_deleted(how: str, hashes: Vec<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn decide_deleted(how: str, hashes: Vec<str>) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let what = if how == "remove" { WIPED_GO } else { WIPED_KEEP }
     let n: i64 = 0
-    for h in hashes { n += sql"UPDATE torrents SET wiped = $what WHERE hash = $h AND missed > 0 AND gone = 0 AND (status = 'linked' OR wiped = $WIPED_HERE)".exec()? }
+    let shown = deleted_torrents()?
+    for h in hashes {
+        let .Some(t) = torrent(h)? else { continue }
+        // Only what they were shown: what it has besides is written down, and anything new is asked about again.
+        if !shown.any({ x => x.hash == h }) && !(missed_of(h)?.missed > 0 && t.gone == 0 && t.status == "linked") { continue }
+        n += 1
+        if how == "remove" {
+            let asked = [x.clone() for x in get_fix("ask:$h")?.split("\n") if !x.is_empty()]
+            for x in never_here(t, made_links(h)?, torrent_settings()?) { asked.push(x.clone()) }
+            if t.message.contains("gone for good") { asked.push(NO_TRASH.clone()) }
+            allow_going(h, asked)?
+        } else { let _ = keep_torrent(h, true)? }
+        let m = missed_of(h)?
+        // One that was deleted on BloodFlow's page goes on being that.
+        if m.missed > 0 && !(how == "remove" && m.wiped == WIPED_HERE) { put_missed(h, Missed { missed: m.missed, wiped: what })? }
+    }
     n
 }

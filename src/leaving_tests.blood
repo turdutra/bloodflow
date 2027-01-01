@@ -1,0 +1,376 @@
+/// Libraries that clean up by themselves: when a torrent goes, and above all when it does not. Everything is in the test's
+/// own folder, with a stand-in for qBittorrent that deletes downloads as the real one does.
+namespace bloodflow
+
+const FREE: str = "done, and seeds on: that takes no extra space"
+
+/// Lets time pass for everything that is dated.
+fn days_on(n: i64) needs { sql.Db } fails { sql.Error } {
+    let s = n * DAY_S
+    let _ = sql"UPDATE files SET finished = finished - $s WHERE finished > 0".exec()?
+    let _ = sql"UPDATE torrent_links SET gone = gone - $s WHERE gone > 0".exec()?
+    let _ = sql"UPDATE torrents SET missed = missed - $s WHERE missed > 0".exec()?
+}
+
+/// A picture that a flow makes smaller, and everything else as it is.
+fn smaller() -> str { pack([node("a", "input.file", []), node("b", "tool.script", [("language", "sh"), ("code", "echo less > \"$$BF_TEMP/out.jpg\"; echo \"file:$$BF_TEMP/out.jpg\"")]), node("c", "file.replace", [])]) }
+
+/// A set of pictures, linked from a download, in a library that cleans up by itself. With `doc` its pictures go through
+/// that flow once the torrent has seeded enough.
+fn clean_place(t: std.r#test.TempDir, doc: str, rules: Vec<SeedRule>, follow: bool, extra: str = "") -> (TorrentSettings, Folders, i64, str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Jobs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.tasks.Cancelled, StepError, sql.Error } {
+    for x in ["Set/1.jpg", "Set/2.jpg", "Set/3.jpg", "Set/notes.txt"] { write_file(t.join("downloads/$x")?, "the content of $x")? }
+    let more = if extra.is_empty() { "" } else { ",\"Set/$extra\"" }
+    if !extra.is_empty() { write_file(t.join("downloads/Set/$extra")?, "the content of $extra")? }
+    say(t, "extra.json", "{\"s1\":[\"Set\",[\"Set/1.jpg\",\"Set/2.jpg\",\"Set/3.jpg\",\"Set/notes.txt\"$more]]}")?
+    let (_, f, id, lib) = bare_place(t, Shelf { id: "films", name: "", labels: "movies", how: "name", naming: "{torrent}/{path}", files: if extra.is_empty() { "" } else { "" }, rules: rules.clone(), after: SMART, follow }, doc)?
+    let _ = save_library(Library { kind: "photos", extensions: "jpg", ..as_saved(id)? })?
+    assert link_torrent("s1", torrent_settings()?)?
+    looks(f)?
+    (torrent_settings()?, f, id, lib)
+}
+
+/// The flow for everything that waits.
+fn convert(id: i64, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Jobs } fails { sql.Error } {
+    let _ = scan(as_saved(id)?, f)?
+    run_all(f)?
+}
+
+fn asked_qb(t: std.r#test.TempDir) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(t.join("log")?)?.len() }
+
+test "a torrent goes when its files were converted and the trash had its days, and seeds on when nothing was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = clean_place(t, smaller(), seeds(1.0), false)?
+        assert step_on("s1", s, f)?.contains("waiting for the next scan") && step_on("s1", s, f)? == "waiting for its flow: 0 of 3 done"
+        convert(id, f)?
+        assert std.sys.Fs.read_text("$lib/Set/1.jpg")? == "less\n"
+        // Its originals are in the trash, so that going now would free nothing.
+        assert step_on("s1", s, f)? == "done, and seeds for 2 more days" && !removed(t, "s1")?
+        days_on(1)?
+        assert step_on("s1", s, f)? == "done, and seeds for less than a day more"
+        days_on(2)?
+        assert step_on("s1", s, f)? == "done, and removed from qBittorrent" && removed(t, "s1")? && !exists(t.join("downloads/Set/1.jpg")?)
+        // The library has all it had, and the trash lets go of the originals as well.
+        for x in ["1.jpg", "2.jpg", "3.jpg", "notes.txt"] { assert exists("$lib/Set/$x") }
+        assert std.sys.Fs.read_text("$lib/Set/notes.txt")? == "the content of Set/notes.txt" && empty_due(f)? == 3 && std.sys.Fs.list(f.trash)?.is_empty()
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = clean_place(t, "", seeds(1.0), true)?
+        let _ = step_on("s1", s, f)?
+        let asked = asked_qb(t)?
+        for _ in 0..3 {
+            assert step_on("s1", s, f)? == FREE
+            days_on(10)?
+        }
+        // A text or a subtitle that goes, or comes as another one, is no reason.
+        std.sys.Fs.remove("$lib/Set/notes.txt")?
+        assert step_on("s1", s, f)? == FREE
+        write_file("$lib/Set/notes.txt", "other notes")?
+        assert step_on("s1", s, f)? == FREE && asked_qb(t)? == asked && !removed(t, "s1")?
+    }
+}
+
+test "deleting some of it lets the torrent go later, and the rest stays in the library" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        // It has to seed on for now.
+        let (_, f, id, lib) = clean_place(t, "", seeds(50.0), false)?
+        let .Some(v) = change_view(id_at("$lib/Set/1.jpg")?, true, f)? else { fail std.NotFound {} }
+        assert v.torrents[0].follow && v.torrents[0].rest == 3 && v.torrents[0].stays.is_empty() && v.torrents[0].goes.contains("once it has seeded enough. Now seeding: ratio 1.50 of 50.00")
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, true, true).starts_with("done")
+        assert step_on("s1", torrent_settings()?, f)? == "seeding: ratio 1.50 of 50.00"
+        days_on(5)?
+        assert step_on("s1", torrent_settings()?, f)?.starts_with("seeding") && !removed(t, "s1")?
+        choose(id, Shelf { rules: seeds(1.0), ..chosen(id)? })?
+        let s = torrent_settings()?
+        // Enough now, and the days of the trash are long over.
+        let _ = step_on("s1", s, f)?
+        assert step_on("s1", s, f)? == "done, and removed from qBittorrent" && removed(t, "s1")?
+        assert std.sys.Fs.read_text("$lib/Set/2.jpg")? == "the content of Set/2.jpg" && exists("$lib/Set/3.jpg") && exists("$lib/Set/notes.txt") && !exists(t.join("downloads/Set/2.jpg")?)
+    }
+}
+
+test "what comes back is as if it had never gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = clean_place(t, "", seeds(1.0), false)?
+        let _ = step_on("s1", s, f)?
+        // All of it is deleted with its torrent, and then someone takes it out of the trash again.
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, true).starts_with("done") && step_on("s1", s, f)?.contains("removed in 2 more days") && may_go("s1")?.is_some()
+        for x in ["1.jpg", "2.jpg", "3.jpg"] { write_file("$lib/Set/x", "")?; std.sys.Fs.rename(std.path.join(f.trash, x), "$lib/Set/$x")? }
+        days_on(9)?
+        for _ in 0..3 { let _ = step_on("s1", s, f)? }
+        assert step_on("s1", s, f)? == FREE && !removed(t, "s1")? && may_go("s1")?.is_none() && made_links("s1")?.all({ l => l.gone_by == 0 || l.target.ends_with("notes.txt") })
+        // Lost by mishap later on, it is not what was deleted on purpose once.
+        std.sys.Fs.remove("$lib/Set/1.jpg")?
+        days_on(9)?
+        assert step_on("s1", s, f)?.contains("1.jpg is missing from the library, and it is not certain") && !removed(t, "s1")?
+    }
+}
+
+test "for ever is for ever, unless someone asks for it to go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = clean_place(t, "", [], false)?
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, true, true).starts_with("done")
+        days_on(9)?
+        assert step_on("s1", s, f)? == "keeps seeding" && !removed(t, "s1")?
+        let .Some(v) = change_view(id_at("$lib/Set/2.jpg")?, false, f)? else { fail std.NotFound {} }
+        assert !v.torrents[0].follow && v.torrents[0].stays.is_empty() && v.torrents[0].goes == "in 2 days"
+        // All of it, with its torrent. That still gives the two days in which it can be undone.
+        assert delete_it(id_at("$lib/Set/2.jpg")?, f, true).starts_with("done") && !exists("$lib/Set")
+        assert step_on("s1", s, f)? == "deleted from the library, and removed in 2 more days" && !removed(t, "s1")? && deleted_torrents()?.len() == 1 && !deleted_torrents()?[0].asks
+        days_on(3)?
+        assert step_on("s1", s, f)? == GONE_TOO && removed(t, "s1")?
+    }
+}
+
+test "what is deleted outside counts only when that was chosen, and when it is certain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = clean_place(t, "", seeds(1.0), false)?
+        let _ = step_on("s1", s, f)?
+        std.sys.Fs.remove("$lib/Set/1.jpg")?
+        days_on(9)?
+        assert step_on("s1", s, f)?.contains("1.jpg is missing from the library, and it is not certain") && !removed(t, "s1")?
+        // From now on it counts, but not what went before.
+        choose(id, Shelf { follow: true, ..chosen(id)? })?
+        s = torrent_settings()?
+        looks(f)?
+        let _ = step_on("s1", s, f)?
+        days_on(9)?
+        assert step_on("s1", s, f)?.contains("1.jpg is missing") && !removed(t, "s1")?
+        // It comes back, and with that all is as it was.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(t.join("downloads/Set/1.jpg")?), std.path.OsPath.from_str("$lib/Set/1.jpg"))?
+        assert step_on("s1", s, f)? == FREE
+        // Renamed by another program, and then moved to another folder: nothing was deleted.
+        std.sys.Fs.rename("$lib/Set/1.jpg", "$lib/Set/first.jpg")?
+        assert step_on("s1", s, f)? != GONE_TOO
+        looks(f)?
+        assert step_on("s1", s, f)? == FREE
+        std.sys.Fs.make_dir_all(t.join("elsewhere")?)?
+        std.sys.Fs.rename("$lib/Set/first.jpg", t.join("elsewhere/first.jpg")?)?
+        looks(f)?
+        let _ = step_on("s1", s, f)?
+        days_on(9)?
+        looks(f)?
+        assert step_on("s1", s, f)?.contains("is missing from the library") && !removed(t, "s1")?
+        std.sys.Fs.rename(t.join("elsewhere/first.jpg")?, "$lib/Set/first.jpg")?
+        looks(f)?
+        assert step_on("s1", s, f)? == FREE
+
+        // Really deleted. An hour and the days of the trash pass, in which the torrent is all that is left of it.
+        std.sys.Fs.remove("$lib/Set/2.jpg")?
+        let _ = step_on("s1", s, f)?
+        assert !removed(t, "s1")?
+        let _ = sql"UPDATE torrent_links SET gone = gone - 3700 WHERE gone > 0".exec()?
+        looks(f)?
+        assert step_on("s1", s, f)? == "done, and seeds for 2 more days"
+        days_on(3)?
+        assert step_on("s1", s, f)? == "done, and removed from qBittorrent" && exists("$lib/Set/first.jpg") && exists("$lib/Set/3.jpg")
+    }
+}
+
+test "what never came to the library is asked about, and an answer covers no more than it was about" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = clean_place(t, "", seeds(1.0), false)?
+        let _ = step_on("s1", s, f)?
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, true, true).starts_with("done")
+        days_on(3)?
+        // Chosen in qBittorrent after it was linked.
+        write_file(t.join("downloads/Set/film.mkv")?, "a film")?
+        say(t, "files.json", "{\"s1\":[\"Set/1.jpg\",\"Set/2.jpg\",\"Set/3.jpg\",\"Set/notes.txt\",\"Set/film.mkv\"]}")?
+        assert step_on("s1", s, f)? == "waits for your answer: it also has 1 file that is not in the library, such as film.mkv" && !removed(t, "s1")?
+        assert step_on("s1", s, f)?.starts_with("waits for your answer") && deleted_torrents()?.len() == 1 && deleted_torrents()?[0].asks
+        // Yes, and then one more arrives.
+        assert decide_deleted("remove", ["s1"])? == 1
+        write_file(t.join("downloads/Set/second.mkv")?, "another film")?
+        say(t, "files.json", "{\"s1\":[\"Set/1.jpg\",\"Set/2.jpg\",\"Set/3.jpg\",\"Set/notes.txt\",\"Set/film.mkv\",\"Set/second.mkv\"]}")?
+        assert step_on("s1", s, f)? == "waits for your answer: it also has 1 file that is not in the library, such as second.mkv" && !removed(t, "s1")?
+        assert decide_deleted("remove", ["s1"])? == 1
+        assert step_on("s1", s, f)? == "done, and removed from qBittorrent" && removed(t, "s1")?
+        // These had no days in the trash yet, so they get them.
+        assert trash_has(f, "film.mkv") && trash_has(f, "second.mkv")
+    }
+}
+
+test "a file that came to the download later is not lost by deleting on the page either" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        // A library with the settings of before.
+        let (_, f, id, lib) = clean_place(t, "", seeds(1.0), false)?
+        choose(id, Shelf { after: "keep", ..chosen(id)? })?
+        let s = torrent_settings()?
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, true).starts_with("done")
+        days_on(3)?
+        write_file(t.join("downloads/Set/film.mkv")?, "a film")?
+        say(t, "files.json", "{\"s1\":[\"Set/1.jpg\",\"Set/2.jpg\",\"Set/3.jpg\",\"Set/notes.txt\",\"Set/film.mkv\"]}")?
+        assert step_on("s1", s, f)?.contains("such as film.mkv") && !removed(t, "s1")?
+        // Kept: for good, whatever comes after.
+        assert decide_deleted("keep", ["s1"])? == 1
+        days_on(30)?
+        for _ in 0..3 { assert step_on("s1", s, f)?.contains("you chose to keep this torrent") }
+        assert !removed(t, "s1")? && deleted_torrents()?.is_empty()
+        assert keep_torrent("s1", false)? && release_torrent("s1")?
+        // What nobody has agreed to is still named before it goes.
+        assert step_on("s1", s, f)?.contains("such as film.mkv") && !removed(t, "s1")? && decide_deleted("remove", ["s1"])? == 1
+        assert step_on("s1", s, f)? == GONE_TOO && trash_has(f, "film.mkv")
+    }
+}
+
+test "one that is kept stays through everything, until that is taken back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = clean_place(t, smaller(), seeds(1.0), true)?
+        let _ = step_on("s1", s, f)?
+        // Deleting one, with the wish to keep the torrent.
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, false, true).starts_with("done") && is_kept("s1")?
+        let .Some(v) = change_view(id_at("$lib/Set/2.jpg")?, true, f)? else { fail std.NotFound {} }
+        assert v.torrents[0].stays == "you chose to keep it" && with_outlook([row("s1")?])?[0].next.contains("chose to keep")
+        // The others are converted all the same.
+        convert(id, f)?
+        assert std.sys.Fs.read_text("$lib/Set/2.jpg")? == "less\n"
+        days_on(30)?
+        for _ in 0..2 { assert step_on("s1", s, f)? == "stays: you chose to keep this torrent" }
+        // What was deleted comes back and goes again.
+        write_file("$lib/Set/1.jpg", "the content of Set/1.jpg")?
+        let _ = step_on("s1", s, f)?
+        std.sys.Fs.remove("$lib/Set/1.jpg")?
+        days_on(30)?
+        assert step_on("s1", s, f)? == "stays: you chose to keep this torrent" && !removed(t, "s1")?
+        assert keep_torrent("s1", false)? && release_torrent("s1")? && step_on("s1", s, f)? == "done, and removed from qBittorrent"
+    }
+}
+
+test "torrents on the same files go together, and not before all of them may" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, id, lib) = clean_place(t, "", [rule("any", "", "seed", 1.0, 0.0, false), rule("tracker", "slow.example", "seed", 3.0, 0.0, false)], false)?
+        // The same files, seeded at another tracker as well, which wants more.
+        say(t, "extra.json", "{\"s1\":[\"Set\",[\"Set/1.jpg\",\"Set/2.jpg\",\"Set/3.jpg\",\"Set/notes.txt\"]],\"s2\":[\"Set\",[\"Set/1.jpg\",\"Set/2.jpg\",\"Set/3.jpg\",\"Set/notes.txt\"]]}")?
+        say(t, "set.json", "{\"s2\":{\"tracker\":\"https://tr.slow.example/SECRET/announce\",\"ratio\":1.5}}")?
+        check_later(f)?
+        let s = torrent_settings()?
+        assert row("s2")?.status == "linked" && made_links("s2")?.len() > 0
+        for _ in 0..2 { let _ = step_on("s1", s, f)? }
+        assert delete_it(id_at("$lib/Set/1.jpg")?, f, true, true).starts_with("done")
+        days_on(3)?
+        assert step_on("s1", s, f)? == "waits for the torrent 'Set', which uses the same files" && row("s2")?.message.starts_with("seeding: ratio 1.50 of 3.00") && !removed(t, "s1")? && exists(t.join("downloads/Set/2.jpg")?)
+        // Now both may.
+        say(t, "set.json", "{\"s2\":{\"tracker\":\"https://tr.slow.example/SECRET/announce\",\"ratio\":3.5}}")?
+        check_later(f)?
+        for _ in 0..3 { let _ = step_on("s1", torrent_settings()?, f)? }
+        let log = std.sys.Fs.read_text(t.join("log")?)?
+        assert row("s1")?.status == "removed" && row("s2")?.status == "removed" && (log.contains("hashes=s1|s2") || log.contains("hashes=s2|s1") || log.contains("hashes=s1%7Cs2") || log.contains("hashes=s2%7Cs1"))
+        assert !exists(t.join("downloads/Set/2.jpg")?) && std.sys.Fs.read_text("$lib/Set/2.jpg")? == "the content of Set/2.jpg" && chosen(id)?.after == SMART
+    }
+}
+
+test "a group only goes when nobody outside of it is waited for" {
+    let held = Map.new<str, Vec<str>>()
+    for x in [("a", "b"), ("b", "a"), ("c", "d"), ("d", "e"), ("f", "c")] { held.insert(x.0.clone(), [x.1.clone()]) }
+    let free = free_together(held)
+    free.sort()
+    // e may not go, so neither may d, nor c that waits for d, nor f that waits for c.
+    assert free == ["a", "b"] && free_together(Map.new<str, Vec<str>>()).is_empty()
+}
+
+test "one that is stopped says so, and converting early does not mean leaving early" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, id, lib) = clean_place(t, smaller(), seeds(5.0), false)?
+        say(t, "set.json", "{\"s1\":{\"state\":\"stoppedUP\"}}")?
+        check_later(f)?
+        assert step_on("s1", s, f)? == "seeding: ratio 1.50 of 5.00$HALTED" && stopped_torrents()?.len() == 1 && asks()?.any({ a => a.to == "home/stopped" })
+        say(t, "set.json", "{\"s1\":{\"state\":\"stalledUP\",\"tags\":\"bf-now\"}}")?
+        check_later(f)?
+        let _ = step_on("s1", s, f)?
+        assert stopped_torrents()?.is_empty()
+        convert(id, f)?
+        assert std.sys.Fs.read_text("$lib/Set/1.jpg")? == "less\n"
+        days_on(9)?
+        assert step_on("s1", s, f)? == "done, and seeds on. Now seeding: ratio 1.50 of 5.00" && !removed(t, "s1")?
+        // Without any limit it is to seed for ever, converted or not.
+        choose(id, Shelf { rules: [], ..chosen(id)? })?
+        for _ in 0..2 { assert step_on("s1", torrent_settings()?, f)? == "done, and seeds on. Now it keeps seeding" && !removed(t, "s1")? }
+    }
+}
+
+test "where the trash cannot hold it, nothing goes for good without an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, near, _, lib) = clean_place(t, "", seeds(1.0), false)?
+        let _ = step_on("s1", s, near)?
+        // A trash that is never emptied, and that cannot be written: a file is in its place.
+        write_file(t.join("no trash")?, "x")?
+        let f = Folders { trash: t.join("no trash/in here")?, data: near.data.clone(), temp: near.temp.clone(), logs: near.logs.clone() }
+        put_setting("trash_days", "0")?
+        assert delete_it(id_at("$lib/Set/1.jpg")?, near, true, true).starts_with("done")
+        days_on(3)?
+        assert step_on("s1", s, f)?.contains("gone for good") && !removed(t, "s1")? && deleted_torrents()?.len() == 1
+        // With one that works it all goes there, and stays.
+        assert step_on("s1", s, near)? == "done, and removed from qBittorrent" && trash_has(near, "2.jpg") && trash_has(near, "1.jpg")
+    }
+}
+
+test "switching it on says first what would go, and changes nothing by asking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, id, lib) = clean_place(t, smaller(), seeds(1.0), false)?
+        choose(id, Shelf { after: "keep", ..chosen(id)? })?
+        let s = torrent_settings()?
+        let wanted = Shelf { after: SMART, ..chosen(id)? }
+        assert cleanup_view(wanted)?.now == 0 && cleanup_view(wanted)?.later == 0
+        let _ = step_on("s1", s, f)?
+        convert(id, f)?
+        assert step_on("s1", s, f)? == "done, and seeds on: its library keeps torrents in qBittorrent"
+        let soon = cleanup_view(wanted)?
+        assert soon.now == 0 && soon.later == 1
+        days_on(3)?
+        let v = cleanup_view(wanted)?
+        assert v.now == 1 && v.later == 0 && v.names == ["Set"] && v.size == size_of(t.join("downloads/Set/1.jpg")?)?.to_i64() * 3
+        assert cleanup_view(Shelf { rules: seeds(9.0), ..wanted.clone() })?.later == 1 && cleanup_view(Shelf { rules: [rule("any", "", "keep", 0.0, 0.0, false)], ..wanted.clone() })?.now == 0
+        assert step_on("s1", s, f)? == "done, and seeds on: its library keeps torrents in qBittorrent" && !removed(t, "s1")? && exists("$lib/Set/1.jpg")
+    }
+}

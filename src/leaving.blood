@@ -1,0 +1,464 @@
+/// When a torrent has done its work, in libraries that clean up by themselves. One rule: it seeds at least as long as
+/// someone chose, and longer while that costs no space. Once files of it were converted or deleted, and the days of the
+/// trash are over, it goes with its download. What was kept stays in the library, whose hard links hold the data. Whatever
+/// is not certain is a reason to seed on.
+namespace bloodflow
+
+/// What a library says in `after` when it goes by this rule.
+const SMART: str = "smart"
+
+/// Who made a library file go: a person on BloodFlow's page, or something outside. What was missing before anybody looked
+/// for it can have any reason.
+const BY_HERE: i64 = 1
+const BY_OUTSIDE: i64 = 2
+const BY_BEFORE: i64 = 3
+
+fn is_smart(kind: str, s: TorrentSettings) -> bool { after_of(kind, s) == SMART }
+
+/// How many days something stays in the trash, and a torrent after the last of its files went. A trash that is never
+/// emptied counts as two days.
+fn trash_wait() -> i64 needs { sql.Db } fails { sql.Error } {
+    let days = read_settings()?.trash_days
+    if days > 0 { days } else { 2 }
+}
+
+fn in_days(seconds: i64) -> str { if seconds > DAY_S { "${(seconds + DAY_S - 1) / DAY_S} more days" } else { "less than a day more" } }
+
+// ---- what a person has said about one torrent ----
+
+/// Kept for good, whatever happens to its files, until someone takes that back.
+fn is_kept(hash: str) -> bool needs { sql.Db } fails { sql.Error } { !get_fix("keep:$hash")?.is_empty() }
+
+/// Files of a download that someone was told of and that may go with it, or nothing when nobody was asked.
+fn may_go(hash: str) -> Option<Vec<str>> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let text = get_fix("go:$hash")?
+    if text.is_empty() { return .None }
+    let all = text.split("\n")
+    // Said when nothing of it was in the library. With files that are back, nobody has said so.
+    if all[0] == "gone" && made_links(hash)?.any({ l => exists(l.target) }) {
+        drop_fix_named("go:$hash")?
+        return .None
+    }
+    .Some([all[i].clone() for i in 1..all.len()])
+}
+
+/// Lets a torrent go as soon as it may, with these files although they never came to the library.
+fn allow_going(hash: str, files: Vec<str>) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    drop_fix_named("keep:$hash")?
+    drop_fix_named("ask:$hash")?
+    let word = if made_links(hash)?.any({ l => exists(l.target) }) { "any" } else { "gone" }
+    put_fix("go:$hash", "$word\n${std.text.join(files, "\n")}")?
+}
+
+/// Keeps a torrent, or stops keeping it. False when it is not known.
+pub fn keep_torrent(hash: str, on: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if torrent(hash)?.is_none() { return false }
+    for x in ["go", "ask"] { drop_fix_named("$x:$hash")? }
+    if on { put_fix("keep:$hash", "1")? } else { drop_fix_named("keep:$hash")? }
+    let m = missed_of(hash)?
+    if m.missed > 0 { put_missed(hash, Missed { missed: m.missed, wiped: if on { WIPED_KEEP } else { WIPED_ASKS } })? }
+    true
+}
+
+/// Someone wants this torrent gone, although BloodFlow would keep it. It still has to seed for as long as it was told to.
+pub fn release_torrent(hash: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(t) = torrent(hash)? else { return false }
+    if t.origin != "qb" || t.status != "linked" || t.gone > 0 { return false }
+    let links = made_links(hash)?
+    allow_going(hash, never_here(t, links, torrent_settings()?))?
+    let m = missed_of(hash)?
+    // With nothing left in the library it is as if someone had deleted it there together with the torrent.
+    if !links.any({ l => exists(l.target) }) { put_missed(hash, Missed { missed: if m.missed > 0 { m.missed } else { now_s() }, wiped: WIPED_HERE })? }
+    true
+}
+
+// ---- what a download has that never came to the library ----
+
+/// Left out because someone said so. That is an answer already.
+fn left_out(why: str) -> bool { why == "sample" || why == "hidden file" || why == "left out by you" }
+
+fn plan_of(t: TorrentRow) -> Plan { try { std.json.decode<Plan>(t.plan)? } catch { _ => Plan { links: [], left: [], doubt: "" } } }
+
+/// By its plan, as names inside the download.
+fn never_here(t: TorrentRow, links: Vec<MadeLink>, s: TorrentSettings) -> Vec<str> {
+    let how = if shelf(t.kind, s) is .Some(x) { x.how.clone() } else { "" }
+    [l.file.clone() for l in plan_of(t).left if !left_out(l.why) && has_worth(l.file, how) && !links.any({ k => k.source.ends_with("/${l.file}") })]
+}
+
+/// By what qBittorrent says now: someone may have chosen more files since it was linked.
+fn new_since(t: TorrentRow, links: Vec<MadeLink>, files: Vec<QbFile>, at: str, s: TorrentSettings) -> Vec<str> needs { std.sys.Fs } {
+    let how = if shelf(t.kind, s) is .Some(x) { x.how.clone() } else { "" }
+    let known = Set.new<str>()
+    for l in links { let _ = known.insert(l.source.clone()) }
+    let out = Set.new<str>()
+    for l in plan_of(t).left { if left_out(l.why) { let _ = out.insert(l.file.clone()) } }
+    let all: Vec<str> = []
+    for x in files {
+        let path = std.path.join(at, x.name)
+        if !(x.priority > 0 || exists(path)) || !has_worth(x.name, how) || out.contains(x.name) { continue }
+        if known.contains(path) || known.contains(std.sys.Fs.resolve(path) ?? path.clone()) { continue }
+        all.push(x.name.clone())
+    }
+    all
+}
+
+/// Asks about files nobody was told of. Empty when there are none.
+fn ask_about(hash: str, more: Vec<str>) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let fine = may_go(hash)? ?? []
+    let new = [x.clone() for x in more if !fine.contains(x)]
+    if new.is_empty() { return "" }
+    let text = std.text.join(more, "\n")
+    if get_fix("ask:$hash")? != text { put_fix("ask:$hash", text)? }
+    "waits for your answer: ${holds_more(new)}"
+}
+
+// ---- what the library still uses ----
+
+/// What became of one file of a download. `at` is since when the download holds something the library does not use.
+enum Use { Same, Unused { at: i64 }, Waits, Failed { why: str }, Unsure { why: str } }
+
+/// The files of a torrent that stand for it. Subtitles, pictures beside films, covers and notes come and go.
+fn sources_of(links: Vec<MadeLink>, how: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for l in links { if !all.contains(l.source) { all.push(l.source.clone()) } }
+    let main = [x.clone() for x in all if if list_has("film,series", how) { list_has(VIDEO, extension(x)) } else { has_worth(x, how) }]
+    if main.is_empty() { all } else { main }
+}
+
+@derive(sql.Row) struct RanRow { status: str, reason: str, finished: i64, size_seen: i64, mtime_seen: i64 }
+
+/// `rows` are all names the library had for this file.
+fn use_of(rows: Vec<MadeLink>, follow: bool, sure: bool) -> Use needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let other: Option<MadeLink> = .None
+    for l in rows {
+        let .Some(now) = file_id(l.target) else { continue }
+        let same = if file_id(l.source) is .Some(x) { x == now } else { now.inode == l.inode }
+        if !same {
+            other = .Some(l.clone())
+            continue
+        }
+        if !needs_flow(l.target)? { return .Same }
+        let .Some(x) = sql"SELECT status, reason, finished, size_seen, mtime_seen FROM files WHERE path = ${l.target}".query_opt<RanRow>()? else { return .Waits }
+        return match x.status {
+            "failed" | "cancelled" => Use.Failed { why: "${file_name(l.target)} ${x.status}${if x.reason.is_empty() { "" } else { " (${tail(x.reason, 200)})" }}" },
+            "done" | "left" => Use.Same,
+            _ => Use.Waits,
+        }
+    }
+    if other is .Some(l) {
+        let (size, mtime) = measure(l.target)
+        if sql"SELECT status, reason, finished, size_seen, mtime_seen FROM files WHERE path = ${l.target}".query_opt<RanRow>()? is .Some(x) {
+            if x.status == "processing" || x.status == "queued" { return .Waits }
+            if x.status == "done" && x.size_seen == size && x.mtime_seen == mtime { return Use.Unused { at: x.finished } }
+        }
+        // Another release, or the same one with other tags: whoever did that is outside.
+        if follow && l.gone_by == BY_OUTSIDE { return Use.Unused { at: l.gone } }
+        return Use.Unsure { why: "${file_name(l.target)} was replaced by something BloodFlow did not make" }
+    }
+    for l in rows { if l.gone_by == BY_HERE { return Use.Unused { at: l.gone } } }
+    for l in rows { if follow && l.gone_by == BY_OUTSIDE && now_s() - l.gone >= AWAY_S && looked_since(l.gone)? { return Use.Unused { at: l.gone } } }
+    // Someone has said that it may go all the same.
+    if sure { return Use.Unused { at: 0 } }
+    Use.Unsure { why: "${file_name(rows[0].target)} is missing from the library, and it is not certain that it was deleted" }
+}
+
+/// All of a torrent's files together. `why` is the first reason not to let it go, and `back` whether any is in the library.
+struct Uses { files: u64, unused: u64, waits: u64, last: i64, why: str, back: bool }
+
+fn uses_of(links: Vec<MadeLink>, how: str, follow: bool, sure: bool) -> Uses needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let out = Uses { files: 0, unused: 0, waits: 0, last: 0, why: "", back: false }
+    for source in sources_of(links, how) {
+        let rows = [l.clone() for l in links if l.source == source]
+        out.files += 1
+        if rows.any({ l => exists(l.target) }) { out.back = true }
+        match use_of(rows, follow, sure)? {
+            .Same => {},
+            .Unused { at } => {
+                out.unused += 1
+                out.last = std.num.max(out.last, at)
+            },
+            .Waits => out.waits += 1,
+            .Failed { why } | .Unsure { why } => if out.why.is_empty() { out.why = why.clone() },
+        }
+    }
+    out
+}
+
+/// How many names the data of a download has that nothing explains: not its own, the trash or another torrent.
+fn strange_names(source: str, trash: str) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (names, kept) = other_names(source, trash)
+    let mine = mark_of(source).inode
+    let others: i64 = 0
+    if names > kept { for k in sql"SELECT DISTINCT source AS target FROM torrent_links WHERE inode = $mine AND source <> $source".query_as<TargetRow>()? { if same_data(k.target, source) && place_in(k.target) != place_in(source) { others += 1 } } }
+    names - kept - others
+}
+
+/// Whether some library shows a file that may be this one: of this size, and of this time if that is known. A file that came
+/// with a torrent itself is known to be another one. Of raw photos many have the same size.
+fn may_be_shown(size: i64, mtime: i64, path: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for x in sql"SELECT path AS target FROM items WHERE size = $size AND ($mtime = 0 OR mtime = $mtime) AND path <> $path".query_as<TargetRow>()? {
+        if exists(x.target) && sql"SELECT 1 FROM torrent_links WHERE target = ${x.target} LIMIT 1".scalar_opt<i64>()?.is_none() { return true }
+    }
+    false
+}
+
+/// Whether one file that is missing beside others was surely deleted: not renamed, moved, or taken by its flow.
+fn surely_deleted(l: MadeLink, root: str, f: Folders) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !surely_gone(l, root) || strange_names(l.source, f.trash)? > 0 { return false }
+    if may_be_shown(measure(l.source).0, 0, l.target)? { return false }
+    if last_seen(l.target, root)? is .Some(x) { if x.status == "processing" || x.size_seen == 0 && x.reason != FILE_GONE || x.size_seen > 0 && may_be_shown(x.size_seen, x.mtime_seen, l.target)? { return false } }
+    !list_has(VIDEO, extension(l.target)) || may_be(l.target).is_empty()
+}
+
+/// Forgets that files were gone that are back. Should they vanish once more, that is another story.
+fn note_back(links: Vec<MadeLink>) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let any = false
+    for l in links { if l.gone_by != 0 && (file_id(l.target) is .Some(x) && (x.inode == l.inode || file_id(l.source) == .Some(x))) {
+        let _ = sql"UPDATE torrent_links SET gone_by = 0, gone = 0 WHERE id = ${l.id}".exec()?
+        any = true
+    } }
+    any
+}
+
+/// Notes since when files are gone that BloodFlow did not delete, and forgets that for those that are back.
+fn note_outside(links: Vec<MadeLink>, root: str, first: bool, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    for l in links {
+        let now = file_id(l.target)
+        let same = now is .Some(x) && (x.inode == l.inode || file_id(l.source) == now)
+        let mark = if same { 0 } else if l.gone_by != 0 { l.gone_by } else if now.is_some() {
+            // What BloodFlow made of it has a row that fits.
+            let (size, mtime) = measure(l.target)
+            if sql"SELECT 1 FROM files WHERE path = ${l.target} AND size_seen = $size AND mtime_seen = $mtime".scalar_opt<i64>()?.is_some() || !list_has("$VIDEO,$SOUNDS", extension(l.target)) { 0 } else { BY_OUTSIDE }
+        } else if first { BY_BEFORE } else if surely_deleted(l, root, f)? { BY_OUTSIDE } else { 0 }
+        if mark != l.gone_by { let _ = sql"UPDATE torrent_links SET gone_by = $mark, gone = ${if mark == 0 { 0 } else { now_s() }} WHERE id = ${l.id}".exec()? }
+    }
+}
+
+/// Why a copy in the library is not good enough to let its download go, or nothing. Reads the files, so it comes last.
+fn check_kept(links: Vec<MadeLink>) -> str needs { std.sys.Fs, std.sys.Process } {
+    for l in links {
+        if !exists(l.target) { continue }
+        let why = check_copy(l)
+        if !why.is_empty() { return why }
+        // Of sound the length says whether it is the same recording.
+        if list_has(SOUNDS, extension(l.target)) && !same_data(l.source, l.target) {
+            let short = try { probe(l.target)?.seconds() < probe(l.source)?.seconds() * 0.99 - 1.0 } catch { StepError { message } => return "could not check ${l.target}: $message" }
+            if short { return "${l.target} is shorter than the download" }
+        }
+    }
+    ""
+}
+
+/// Added to a limit that will never be reached.
+const HALTED: str = ". It is stopped in qBittorrent, which does not count on meanwhile"
+
+fn is_halted(hash: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT halted FROM torrents WHERE rowid = ${torrent_at(hash)?}".scalar_opt<i64>()? == .Some(1) }
+
+fn limit_said(v: Verdict, hash: str) -> str needs { sql.Db } fails { sql.Error } { if !v.met && v.text.starts_with("seeding:") && is_halted(hash)? { "${v.text}$HALTED" } else { v.text.clone() } }
+
+/// Whether its limit lets a torrent go. Without one it seeds for ever, unless someone asked for it to go. The tag bf-now
+/// converts early, but says nothing about leaving a tracker early, so it is taken off before.
+fn may_leave(v: Verdict, allowed: bool) -> (bool, str) { if v.met { (true, "") } else if v.text.starts_with("seeding:") { (false, v.text.clone()) } else { (allowed, "it keeps seeding") } }
+
+/// So many torrents are looked at closely in one check.
+const SENT_MOST: u64 = 10
+
+/// Moves a linked torrent along by the one rule. Returns what to show for it.
+fn advance_smart(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str, Vec<QbFile>>, mut held: Map<str, Vec<str>>, mut sent: u64) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    let .Some(place) = shelf(t.kind, s) else { return "stays: its library is no longer in the settings" }
+    let links = made_links(t.hash)?
+    if links.is_empty() { return "stays: none of its files were linked by BloodFlow" }
+    let root = no_slash(place.folder)
+    if !in_reach(root) || is_away(place.library, root)? { return "stays: the folder of its library is empty or gone" }
+    if note_back(links)? { links = made_links(t.hash)? }
+    if place.follow {
+        note_outside(links, root, get_setting("before:${place.id}")?.is_empty(), f)?
+        links = made_links(t.hash)?
+    }
+    let m = missed_of(t.hash)?
+    let allowed = may_go(t.hash)?.is_some()
+    let v = decide(t.tracker, t.labels, t.ratio, t.seeded, rules_for(t.kind, s))
+    let u = uses_of(links, place.how, place.follow, allowed || m.wiped == WIPED_GO)?
+    let here = links.any({ l => l.gone_by == BY_HERE })
+    // All of it went at once, and not by BloodFlow's own page: what `note_deleted` makes of that counts.
+    let word = if u.back { "" } else { "deleted from the library, and " }
+    if !u.back && !here && !allowed {
+        if !place.follow { return "stays: its files are missing from the library, and BloodFlow did not delete them" }
+        if m.wiped == WIPED_KEEP { return "stays: its files were deleted from the library, and you chose to keep it" }
+        if m.wiped == WIPED_ASKS { return "deleted from the library, and waits for your answer: ${if fate_of(t.hash, s, f)? is .Ask { why } { why.clone() } else { MANY_AT_ONCE }}" }
+        if m.missed == 0 { return "stays: its files are missing from the library, but it is not certain that they were deleted" }
+        if m.wiped != WIPED_GO && (now_s() - m.missed < AWAY_S || !looked_since(m.missed)?) { return "deleted from the library, and removed as well if its files are still gone in an hour" }
+        // It was certain for each of them, or someone has said so.
+        u = Uses { files: u.files, unused: u.files, waits: 0, last: m.missed, why: "", back: false }
+    }
+    if !v.met {
+        if !t.stage.is_empty() { set_stage(t.hash, "")? }
+        // No limit says how long. Someone who asked for it to go knows that.
+        if !allowed || v.text.starts_with("seeding:") { return if word.is_empty() { limit_said(v, t.hash)? } else if v.text.starts_with("seeding:") { "${word}removed once it has seeded enough. Now ${limit_said(v, t.hash)?}" } else { "stays: its files were deleted from the library, but it is to seed for ever" } }
+    } else if t.stage.is_empty() && u.back {
+        set_stage(t.hash, "transcode")?
+        return "done seeding: waiting for the next scan"
+    }
+    if u.waits > 0 { return "waiting for its flow: ${u.files - u.waits} of ${u.files} done" }
+    if is_kept(t.hash)? || list_has(t.labels, "bf-keep") { return "stays: you chose to keep this torrent" }
+    if !u.why.is_empty() { return "stays: ${u.why}" }
+    if u.unused == 0 && !allowed { return "done, and seeds on: that takes no extra space" }
+    let asks = ask_about(t.hash, never_here(t, links, s))?
+    if !asks.is_empty() { return asks }
+    let left = u.last + trash_wait()? * DAY_S - now_s()
+    if u.last > 0 && left > 0 { return if word.is_empty() { "done, and seeds for ${in_days(left)}" } else { "${word}removed in ${in_days(left)}" } }
+    let (now, why) = may_leave(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), allowed)
+    if !now { return "done, and seeds on. Now $why" }
+    // What follows reads whole films. After switching this on hundreds may be due, and other work must not wait for all.
+    if sent >= SENT_MOST { return "done, and goes at one of the next checks" }
+    sent += 1
+    let bad_copy = check_kept(links)
+    if !bad_copy.is_empty() { return "stays: $bad_copy" }
+    send_off(t, s, f, mut lists, mut held)?
+}
+
+/// One whose files were all deleted on BloodFlow's page, together with it. This goes for every library, whether it cleans
+/// up by itself or not.
+fn advance_asked(t: TorrentRow, m: Missed, s: TorrentSettings, f: Folders, mut lists: Map<str, Vec<QbFile>>, mut held: Map<str, Vec<str>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    if made_links(t.hash)?.any({ l => exists(l.target) }) {
+        put_missed(t.hash, Missed { missed: 0, wiped: WIPED_NO })?
+        return "stays: its files are back in the library"
+    }
+    if is_kept(t.hash)? || list_has(t.labels, "bf-keep") { return "stays: you chose to keep this torrent" }
+    let (now, why) = leaves_when(decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, rules_for(t.kind, s)), t.labels)
+    if !now { return "deleted from the library, and removed once it has seeded enough. Now $why${if is_halted(t.hash)? { HALTED } else { "" }}" }
+    let left = m.missed + trash_wait()? * DAY_S - now_s()
+    if left > 0 { return "deleted from the library, and removed in ${in_days(left)}" }
+    send_off(t, s, f, mut lists, mut held)?
+}
+
+// ---- going ----
+
+/// A last look at how things are at qBittorrent, and then the torrent goes. One that shares its files with others is put in
+/// `held`, and goes when they may go as well.
+fn send_off(t: TorrentRow, s: TorrentSettings, f: Folders, mut lists: Map<str, Vec<QbFile>>, mut held: Map<str, Vec<str>>) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    let folder = std.path.join(f.temp, "remove")
+    std.sys.Fs.remove_tree(folder) ?? ()
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    qb_login(s, folder)?
+    let all = qb_list(s, "all", folder)?
+    let .Some(q) = all.find({ x => x.hash == t.hash }) else { return "it has left qBittorrent already" }
+    let labels = "${q.category}, ${q.tags}"
+    if q.progress < 1.0 || ["checking", "moving", "missing", "error", "unknown"].any({ x => lower(q.state).contains(x) }) { return "stays for now: qBittorrent says it is ${if q.state.is_empty() { "not finished" } else { q.state.clone() }}" }
+    let allowed = may_go(t.hash)?.is_some()
+    if list_has(labels, "bf-keep") { return "stays: you chose to keep this torrent" }
+    // Every tracker counts, not only the first.
+    let (now, why) = may_leave(decide_now(q, without_now(labels), rules_for(t.kind, s), s, folder)?, allowed)
+    if !now { return if why.starts_with("seeding:") { why } else { "seeds on: $why" } }
+    let links = made_links(t.hash)?
+    let files = qb_files(s, t.hash, folder)?
+    let at = local_path(q.save_path, s)
+    let asks = ask_about(t.hash, new_since(t, links, files, at, s))?
+    if !asks.is_empty() { return asks }
+    // What someone did in the meantime counts.
+    if is_kept(t.hash)? { return "stays: you chose to keep this torrent" }
+    let u = uses_of(made_links(t.hash)?, if shelf(t.kind, s) is .Some(x) { x.how.clone() } else { "" }, true, true)?
+    if u.waits > 0 || u.back && u.unused == 0 && !allowed { return "stays for now: its files in the library have changed just now" }
+    // Where the trash is never emptied, nobody wants anything gone for good. Otherwise the days are over: of what was
+    // converted or deleted the trash had it, or the torrent itself did. What never came to the library had none.
+    let never = read_settings()?.trash_days <= 0
+    let over = now_s() - trash_wait()? * DAY_S
+    let m = missed_of(t.hash)?
+    let known = Set.new<str>()
+    // One that is missing for no known reason had no days either.
+    for l in links { if exists(l.target) || l.gone > 0 && l.gone <= over || m.missed > 0 && m.missed <= over { let _ = known.insert(l.source.clone()) } }
+    let paths = [std.path.join(at, x.name) for x in files if x.priority > 0 || exists(std.path.join(at, x.name))]
+    let rest = [x.clone() for x in paths if never || !known.contains(std.sys.Fs.resolve(x) ?? x.clone()) && has_worth(x, "name")]
+    if !into_trash(rest, f.trash) {
+        let gone = ask_about(t.hash, [NO_TRASH])?
+        if !gone.is_empty() { return "waits for your answer: the trash is on another disk or cannot be written, so its download would be gone for good" }
+    }
+    let others = sharers(q, files, all, s, folder, mut lists)?
+    if !others.is_empty() {
+        held.insert(t.hash.clone(), [x.0.clone() for x in others])
+        return "waits for the torrent '${others[0].1}', which uses the same files"
+    }
+    remove_torrents([t.hash.clone()], s, folder)?
+    has_left(t, links, s, f)?
+    if u.back { "done, and removed from qBittorrent" } else { "deleted from the library, and removed from qBittorrent" }
+}
+
+/// Stands among the files someone agreed to lose for the download as a whole, when the trash cannot take it.
+const NO_TRASH: str = "//for good"
+
+fn remove_torrents(hashes: Vec<str>, s: TorrentSettings, folder: str) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let a = send_from(WebCall {
+        method: "POST", url: "${no_slash(s.url)}/api/v2/torrents/delete", headers: ["Referer: ${no_slash(s.url)}", "Content-Type: application/x-www-form-urlencoded"],
+        body: "hashes=${std.text.join([url_part(h) for h in hashes], "|")}&deleteFiles=true",
+    }, folder, true)?
+    if a.status != 200 && a.status != 204 { fail step_error("qBittorrent did not remove it: it answered ${a.status}") }
+}
+
+/// Notes that a torrent and its download are gone.
+fn has_left(t: TorrentRow, links: Vec<MadeLink>, s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    note("BloodFlow", "removed torrent", t.name)?
+    // The days of its originals are over as well, or the space would stay taken.
+    if read_settings()?.trash_days > 0 { plan_trash(links, f)? }
+    keep_past(t)?
+    let hash = t.hash.clone()
+    let _ = sql"DELETE FROM torrent_links WHERE hash = $hash".exec()?
+    for x in ["keep", "go", "ask"] { drop_fix_named("$x:$hash")? }
+    let _ = sql"UPDATE torrents SET status = 'removed', stage = '', missed = 0, wiped = 0 WHERE rowid = ${torrent_at(hash)?}".exec()?
+}
+
+/// Those that wait for nobody but each other.
+fn free_together(held: Map<str, Vec<str>>) -> Vec<str> {
+    let group = held.keys()
+    let steady = false
+    while !steady {
+        let stay = [h.clone() for h in group if (held.get_cloned(h) ?? []).all({ o => group.contains(o) })]
+        steady = stay.len() == group.len()
+        group = stay
+    }
+    group
+}
+
+/// Torrents that only waited for each other, because they use the same files, go together.
+fn leave_together(held: Map<str, Vec<str>>, s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
+    let group = free_together(held)
+    if group.len() < 2 { return }
+    let folder = std.path.join(f.temp, "remove")
+    std.sys.Fs.remove_tree(folder) ?? ()
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    qb_login(s, folder)?
+    remove_torrents(group, s, folder)?
+    for h in group { if torrent(h)? is .Some(t) {
+        has_left(t, made_links(h)?, s, f)?
+        let _ = sql"UPDATE torrents SET message = 'removed from qBittorrent, together with the torrents that used the same files' WHERE rowid = ${torrent_at(h)?}".exec()?
+    } }
+}
+
+// ---- before it is switched on ----
+
+/// What a library would let go if it cleaned up by itself: at the next check, and later. `size` is what the first take.
+@derive(std.Json)
+pub struct CleanupView { now: u64 = 0, size: i64 = 0, later: u64 = 0, names: Vec<str> = [] }
+
+pub fn cleanup_view(x: Shelf) -> CleanupView needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let out = CleanupView {}
+    let s = torrent_settings()?
+    for r in sql"SELECT hash FROM torrents WHERE kind = ${x.id} AND origin = 'qb' AND status = 'linked' AND gone = 0".query_as<HashRow>()? {
+        let .Some(t) = torrent(r.hash)? else { continue }
+        if is_kept(t.hash)? || list_has(t.labels, "bf-keep") { continue }
+        let v = decide(t.tracker, without_now(t.labels), t.ratio, t.seeded, if x.rules.is_empty() { s.rules.clone() } else { x.rules.clone() })
+        let links = made_links(t.hash)?
+        let u = uses_of(links, x.how, x.follow, false)?
+        if u.unused == 0 || !u.why.is_empty() || !v.met && !v.text.starts_with("seeding:") || !never_here(t, links, s).is_empty() { continue }
+        if !v.met || u.waits > 0 || u.last + trash_wait()? * DAY_S > now_s() {
+            out.later += 1
+            continue
+        }
+        out.now += 1
+        for p in sources_of(links, "name") { if !links.any({ l => l.source == p && same_data(p, l.target) }) { out.size += measure(p).0 } }
+        if out.names.len() < 5 { out.names.push(t.name.clone()) }
+    }
+    out
+}
+
+/// Torrents that are stopped in qBittorrent before they have seeded enough.
+pub fn stopped_torrents() -> Vec<DeletedRow> needs { sql.Db } fails { sql.Error } { sql"SELECT hash, name, message AS note, 0 AS asks FROM torrents WHERE halted = 1 AND gone = 0 AND origin = 'qb' AND status = 'linked' AND instr(message, $HALTED) > 0 ORDER BY name".query_as<DeletedRow>()? }

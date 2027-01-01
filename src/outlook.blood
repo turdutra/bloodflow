@@ -29,12 +29,16 @@ pub fn outlook(t: TorrentRow, s: TorrentSettings, libs: Vec<Library>, all: Vec<F
     "$first${l.name} runs ${flow.name} on it$values${if rule.is_empty() { "" } else { " (its rule for $rule)" }}.${if after_of(t.kind, s) != "keep" { if shelf(t.kind, s) is .Some(x) && x.keep_same { " Then the torrent is removed, unless nothing had to be converted." } else { " Then the torrent is removed." } } else { "" }}"
 }
 
+const YOU_KEEP: str = "You chose to keep this torrent, so it is never removed."
+
 /// The rows as the page shows them.
 pub fn with_outlook(rows: Vec<TorrentRow>) -> Vec<TorrentRow> needs { sql.Db } fails { sql.Error } {
     let s = torrent_settings()?
     let libs = libraries()?
     let all = sql"SELECT id, name, '' AS doc FROM flows".query_as<FlowRow>()?
-    [TorrentRow { next: outlook(t, s, libs, all), ..t.clone() } for t in rows]
+    let out: Vec<TorrentRow> = []
+    for t in rows { out.push(TorrentRow { next: if is_kept(t.hash)? { YOU_KEEP } else { outlook(t, s, libs, all) }, ..t.clone() }) }
+    out
 }
 
 // ---- torrents that someone else removed ----

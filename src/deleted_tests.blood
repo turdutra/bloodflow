@@ -223,7 +223,7 @@ test "a converted film that was moved or renamed is asked about at most" {
         let _ = forget_gone(as_saved(id)?, now_s() + 31 * DAY_S)?
         assert hour_later("a1", f)?.contains("no longer knows") && !removed(t, "a1")?
         // It is still there. The person who is asked says so.
-        assert decide_deleted("keep", ["a1"])? == 1 && hour_later("a1", f)?.contains("you chose to keep it")
+        assert decide_deleted("keep", ["a1"])? == 1 && hour_later("a1", f)?.contains("you chose to keep")
         // One that was really deleted goes once they say that.
         std.sys.Fs.remove_tree("$lib/$LOOSE")?
         assert hour_later("a2", f)?.contains("waits for your answer")
@@ -375,7 +375,7 @@ test "many deleted at once are asked about, whatever else there is" {
         choose(id, Shelf { follow: false, ..chosen(id)? })?
         let _ = hour_later("a1", f)?
         choose(id, Shelf { follow: true, ..chosen(id)? })?
-        for h in ["a1", "a2", "a6"] { assert hour_later(h, f)?.contains("you chose to keep it") }
+        for h in ["a1", "a2", "a6"] { assert hour_later(h, f)?.contains("you chose to keep") }
         // The answer is about those it was given for.
         assert decide_deleted("remove", ["a9"])? == 1 && hour_later("a9", f)? == GONE_TOO
         for h in ["a1", "a2", "a6"] { assert !removed(t, h)? }

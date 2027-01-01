@@ -265,6 +265,11 @@ ALTER TABLE libraries ADD COLUMN homes TEXT NOT NULL DEFAULT '[]';
 UPDATE libraries SET kind = 'books' WHERE kind = 'audiobooks';
 UPDATE libraries SET torrents = replace(torrents, '"how":"audiobook"', '"how":"book"') WHERE instr(torrents, '"how":"audiobook"') > 0;
 "# },
+        sql.Migration { version: 30, name: "since when a library file is gone, and torrents that are stopped", up: r#"
+ALTER TABLE torrent_links ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE torrent_links ADD COLUMN gone_by INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE torrents ADD COLUMN halted INTEGER NOT NULL DEFAULT 0;
+"# },
     ]
 }
 
