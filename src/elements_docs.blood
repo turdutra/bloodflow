@@ -11,10 +11,12 @@ pub fn docs_steps() -> Vec<Element> {
     let password = f("password", "Password", "password", "")
     [
         el("comic.to_cbz", "Books", "Comic to CBZ", ["Converted", "Already CBZ"], [f("dpi", "Sharpness of PDF pages (dpi)", "number", "200")]),
+        el("comic.shrink", "Books", "Shrink comic pages", ["Smaller", "Left as it was"], [pick("format", "Pages become", "webp", ["webp", "jpg"]), f("quality", "Quality (1 to 100)", "number", "80"), f("height", "Tallest page in pixels (0 keeps the size)", "number", "0")]),
         el("comic.extract", "Books", "Extract comic pages", next, [f("to", "Destination folder", "folder", "")]),
         el("comic.info", "Books", "Write comic info", next, [f("series", "Series", "text", "{folder.Orig.Name}"), f("number", "Number", "text", ""), f("title", "Title", "text", ""), f("year", "Year", "text", ""), f("writer", "Writer", "text", "")]),
         el("book.convert", "Books", "Convert e-book (needs Calibre)", next, [pick("format", "Format", "epub", ["epub", "azw3", "mobi", "pdf"])]),
         el("audio.book", "Audio", "Folder to audiobook", next, [f("title", "Title", "text", "{file.Name}"), f("author", "Author", "text", ""), f("bitrate", "Bitrate (kbit/s)", "number", "96")]),
+        el("pdf.ocr", "Books", "Make scanned PDF searchable (OCR)", ["Text added", "Nothing to read"], [f("languages", "Languages in the scan, such as eng+deu", "text", "eng"), pick("when", "Read it when", "most pages are scans", ["most pages are scans", "any page is a scan"])]),
         el("pdf.to_text", "Books", "PDF to text file", next, []),
         el("pdf.contains", "Books", "PDF text matches", yes_no, [f("pattern", "Regular expression", "text", "")]),
         el("image.autocrop", "Image", "Crop image borders", ["Cropped", "No border"], [pick("border", "Border is", "light", ["light", "dark"])]),
@@ -90,6 +92,89 @@ fn comic_to_cbz(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process,
     r.working = make_cbz(folder, pages, mut r)?
     Monitor.log("made a comic of ${pages.len()} files")
     1
+}
+
+/// Below this much less, a comic is not worth another round of losses.
+const WORTH_IT: f64 = 0.95
+/// WebP holds no larger pictures.
+const WEBP_MOST: u64 = 16383
+
+/// Makes the pages of a CBZ smaller, each on its own. One that would not get smaller stays as it is, and so does one that
+/// cannot be read. 2 when all of it came to next to nothing.
+fn shrink_comic(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if extension(r.working) != "cbz" || is_folder(r.working) { fail step_error("only the pages of a CBZ can be made smaller: put a Comic to CBZ step first") }
+    let (format, quality, tallest) = (n.opt("format", "webp"), number(n, "quality", "80"), std.num.max(number(n, "height", "0"), 0.0).to_u64())
+    let comic = r.working.clone()
+    let folder = unpack_scratch(comic, mut r)?
+    let all = [x.clone() for x in files_in(folder, "", true)? if list_has(PAGES, extension(x)) || file_name(x) == "ComicInfo.xml"]
+    let pages = [x.clone() for x in all if list_has("jpg,jpeg,png,webp,bmp", extension(x))]
+    let names = Set.new<str>()
+    for x in all { let _ = names.insert(lower(x)) }
+    let out: Vec<str> = []
+    let (before, after, done, smaller): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for x in all {
+        let size = size_of(x)?
+        before += size
+        let to = "${x[0..x.len() - extension(x).len()].clone()}$format"
+        let now = if pages.contains(x) && (lower(to) == lower(x) || !names.contains(lower(to))) { smaller_page(x, format, quality, tallest, mut r)? } else { "" }
+        if pages.contains(x) {
+            done += 1
+            Monitor.progress(done.to_f64() * 100.0 / pages.len().to_f64())
+        }
+        if now.is_empty() {
+            after += size
+            out.push(x.clone())
+            continue
+        }
+        after += size_of(now)?
+        smaller += 1
+        // Taken from now on: `03.jpg` and `03.png` are two pages.
+        let _ = names.insert(lower(to))
+        try {
+            std.sys.Fs.remove(x)?
+            std.sys.Fs.rename(now, to)?
+        } catch { e => fail io_step(e, "could not put a page in its place") }
+        out.push(to)
+    }
+    if pages.is_empty() { fail step_error("there are no page images in ${file_name(comic)}") }
+    r.working = comic
+    if after.to_f64() > before.to_f64() * WORTH_IT {
+        Monitor.log("its pages would only go from $before to $after bytes, so they stay")
+        std.sys.Fs.remove_tree(folder) ?? ()
+        return 2
+    }
+    // Never a page less, whatever they are called.
+    let kept = Set.new<str>()
+    for x in out { let _ = kept.insert(x.clone()) }
+    if kept.len() != all.len() { fail step_error("only ${kept.len()} of ${all.len()} files of this comic are left, so it stays as it was") }
+    r.working = make_cbz(folder, out, mut r)?
+    std.sys.Fs.remove_tree(folder) ?? ()
+    Monitor.log("$smaller of ${pages.len()} pages are smaller: $before bytes became $after")
+    1
+}
+
+/// A smaller picture of one page, or nothing when it is best as it is.
+fn smaller_page(page: str, format: str, quality: f64, tallest: u64, mut r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let s = try { picture(probe(page)?)? } catch { StepError { message } => {
+        Monitor.log("${file_name(page)} stays as it is: $message")
+        return ""
+    } }
+    // Long strips are read by scrolling, and would become too narrow.
+    let lower_it = tallest > 0 && s.height > tallest && s.height < s.width * 3
+    let same = if format == "webp" { s.codec_name == "webp" } else { s.codec_name == "mjpeg" }
+    if same && !lower_it || format == "webp" && !lower_it && (s.width > WEBP_MOST || s.height > WEBP_MOST) { return "" }
+    r.working = page.clone()
+    let made = try {
+        image_to(format, if lower_it { ["-vf", "scale=-2:$tallest:flags=lanczos"] } else { [] }, quality, mut r)?
+        r.working.clone()
+    } catch { StepError { message } => {
+        if Monitor.cancelled() { fail StepError { message } }
+        Monitor.log("${file_name(page)} stays as it is: ${tail(message, 200)}")
+        return ""
+    } }
+    if size_of(made)? < size_of(page)? { return made }
+    std.sys.Fs.remove(made) ?? ()
+    ""
 }
 
 fn comic_info(n: Node, mut r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
@@ -357,6 +442,8 @@ fn anime(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monito
 pub fn docs_step(n: Node, mut r: Run) -> Option<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Monitor } fails { StepError } {
     let out: i64 = match n.kind {
         "comic.to_cbz" => comic_to_cbz(n, mut r)?,
+        "comic.shrink" => shrink_comic(n, mut r)?,
+        "pdf.ocr" => read_scan(n, mut r)?,
         "comic.extract" => {
             let to = full_path(r.expand_as("path", n.opt("to", "")))?
             let folder = if is_folder(r.working) { r.working.clone() } else { unpack_scratch(r.working, mut r)? }

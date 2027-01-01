@@ -24,7 +24,9 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src:ro" debian:trixie bash -euc '
             apt-get update -qq
-            apt-get install -y -qq --no-install-recommends ca-certificates curl git clang lld ffmpeg python3 tzdata libarchive-tools poppler-utils libimage-exiftool-perl >/dev/null
+            apt-get install -y -qq --no-install-recommends ca-certificates curl git clang lld ffmpeg python3 tzdata libarchive-tools poppler-utils libimage-exiftool-perl tesseract-ocr tesseract-ocr-eng qpdf >/dev/null
+            # Without these the tests of scans would pass by doing nothing.
+            tesseract --version >/dev/null && qpdf --version >/dev/null
             useradd -m tester && cp -r /src /home/tester/src && chown -R tester /home/tester/src
             su tester -c "cd ~/src && sh tools/install-blood.sh && tools/test.sh"'
   image:

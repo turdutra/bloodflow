@@ -20,7 +20,9 @@ docker run --rm --user 568:568 --tmpfs /tmp --workdir /tmp --entrypoint sh "$IMA
   $f -f lavfi -i testsrc2=size=320x240:duration=1 -pix_fmt yuv420p10le -c:v libx265 -x265-params log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc h.mkv
   $f -i h.mkv -vf zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,subtitles=s.srt -c:v libx264 k.mkv
   $f -i k.mkv -c:v libsvtav1 -preset 12 a.mkv; $f -i a.mkv -frames:v 1 p.webp; $f -i a.mkv -frames:v 1 p.jpg
-  bsdtar -c --format 7zip -f x.7z p.jpg; bsdtar -tf x.7z >/dev/null; exiftool p.jpg >/dev/null; pdftotext -v 2>/dev/null' || { echo "a program in the image does not work"; exit 1; }
+  bsdtar -c --format 7zip -f x.7z p.jpg; bsdtar -tf x.7z >/dev/null; exiftool p.jpg >/dev/null; pdftotext -v 2>/dev/null
+  $f -f lavfi -i color=white:size=1200x300 -vf "drawtext=text=Words on paper:fontsize=90:x=60:y=90" -frames:v 1 w.png
+  tesseract w.png w -l eng+por --dpi 200 -c textonly_pdf=1 pdf 2>/dev/null; qpdf --empty --pages w.pdf -- v.pdf; pdftotext v.pdf - | grep -q "Words on paper"' || { echo "a program in the image does not work"; exit 1; }
 docker exec "$NAME" bf-box -r /media/clip.mkv -- head -c 1 /media/clip.mkv >/dev/null || { echo "a boxed program cannot read its own file"; exit 1; }
 docker exec "$NAME" bf-box -- cat /data/bloodflow.db >/dev/null 2>&1 && { echo "a boxed program can read the database"; exit 1; }
 python3 - "$T" <<'P'

@@ -1,0 +1,247 @@
+/// Makes scanned PDFs searchable: reads their pages and lays what they say over them, unseen. The pages themselves are
+/// not touched. poppler draws them, tesseract reads them and qpdf takes the PDF apart and puts it together again, each in
+/// the box. qpdf has a way of its own to lay one page over another, but that moves pages that were cropped.
+namespace bloodflow
+
+/// A page with fewer letters than this has no text worth the name. A stamp or a page number is none.
+const FEW_LETTERS: u64 = 30
+/// Fine enough for small print, and what tesseract was made for.
+const SCAN_DPI: f64 = 300.0
+/// Larger drawings of a page take memory and time, and hold nothing more.
+const SCAN_PIXELS: f64 = 60_000_000.0
+/// So many pages are compared at a time.
+const COMPARED: u64 = 40
+
+/// Attaches one page of text to each page that was read. Takes what qpdf says about both files, and writes what qpdf has to
+/// change: the page's own content stays as it is, between a pair of marks, and the text comes after it.
+const LAY_TEXT: str = r#"
+import json, re, sys
+from base64 import b64encode
+doc, text = (json.load(open(x, encoding='utf-8'))['qpdf'][1] for x in sys.argv[1:3])
+want = [int(x) for x in sys.argv[3].split(',')]
+ref = re.compile(r'\d+ \d+ R')
+is_ref = lambda x: isinstance(x, str) and ref.fullmatch(x)
+
+def get(o, x):
+    for _ in range(50):
+        if not is_ref(x): return x
+        x = o.get('obj:' + x, {}).get('value')
+
+def inherited(o, page, key):
+    for _ in range(100):
+        page = get(o, page)
+        if not isinstance(page, dict): return None
+        if get(o, page.get(key)) is not None: return get(o, page[key])
+        page = page.get('/Parent')
+
+def pages(o):
+    out, seen, todo = [], set(), [get(o, o['trailer']['value']['/Root'])['/Pages']]
+    while todo:
+        x = todo.pop()
+        if not is_ref(x) or x in seen: raise SystemExit('the pages of this PDF are not in order')
+        seen.add(x)
+        node = get(o, x)
+        kids = get(o, node.get('/Kids'))
+        if isinstance(kids, list): todo += reversed(kids)
+        else: out.append(x)
+    return out
+
+def box(o, page, key):
+    b = inherited(o, page, key)
+    if not isinstance(b, list) or len(b) != 4: return None
+    a, b, c, d = (float(get(o, x)) for x in b)
+    return [min(a, c), min(b, d), max(a, c), max(b, d)]
+
+def signed(o):
+    for x in o.values():
+        v = x.get('value')
+        if isinstance(v, dict) and '/ByteRange' in v: return True
+    return False
+
+number = lambda k: int(k[4:].split()[0])
+top = max(number(k) for k in doc if k.startswith('obj:'))
+if signed(doc): raise SystemExit('SIGNED')
+if sys.argv[4] == '-': raise SystemExit(0)
+
+def moved(x):
+    if is_ref(x): return '%d 0 R' % (int(x.split()[0]) + top)
+    if isinstance(x, list): return [moved(y) for y in x]
+    if isinstance(x, dict): return {k: moved(v) for k, v in x.items()}
+    return x
+
+out = {}
+for k, v in text.items():
+    if k.startswith('obj:') and not (isinstance(v.get('value'), dict) and v['value'].get('/Type') in ('/Page', '/Pages', '/Catalog')): out['obj:%d 0 R' % (number(k) + top)] = moved(v)
+last = top + max(number(k) for k in text if k.startswith('obj:'))
+
+def stream(data, **more):
+    global last
+    last += 1
+    out['obj:%d 0 R' % last] = {'stream': {'data': data, 'dict': more.get('dict', {})}}
+    return '%d 0 R' % last
+
+plain = lambda t: stream(b64encode(t.encode()).decode())
+mine, theirs = pages(doc), pages(text)
+if len(theirs) != len(want) or max(want) > len(mine): raise SystemExit('the pages do not add up')
+before = plain('q\n')
+for at, t in zip(want, theirs):
+    page = dict(get(doc, mine[at - 1]))
+    x0, y0, x1, y1 = m = box(doc, page, '/MediaBox') or [0, 0, 612, 792]
+    c = box(doc, page, '/CropBox')
+    if c and min(c[2], m[2]) > max(c[0], m[0]) and min(c[3], m[3]) > max(c[1], m[1]): x0, y0, x1, y1 = max(c[0], m[0]), max(c[1], m[1]), min(c[2], m[2]), min(c[3], m[3])
+    turn = int(float(inherited(doc, page, '/Rotate') or 0)) % 360
+    _, _, w, h = box(text, t, '/MediaBox')
+    said = text['obj:' + get(text, t)['/Contents']]['stream']
+    form = stream(said['data'], dict={**moved(said['dict']), '/Type': '/XObject', '/Subtype': '/Form', '/BBox': [0, 0, w, h], '/Resources': moved(get(text, t)['/Resources'])})
+    sx, sy = ((y1 - y0) / w, (x1 - x0) / h) if turn in (90, 270) else ((x1 - x0) / w, (y1 - y0) / h)
+    place = {90: (0, sx, -sy, 0, x1, y0), 180: (-sx, 0, 0, -sy, x1, y1), 270: (0, -sx, sy, 0, x0, y1)}.get(turn, (sx, 0, 0, sy, x0, y0))
+    res = dict(inherited(doc, page, '/Resources') or {})
+    forms = dict(get(doc, res.get('/XObject')) or {})
+    name = '/BloodFlowText'
+    while name in forms: name += 'X'
+    forms[name] = form
+    res['/XObject'] = forms
+    own = page.get('/Contents')
+    own = get(doc, own) if isinstance(get(doc, own), list) else [own] if own else []
+    page['/Resources'] = res
+    page['/Contents'] = [before, *own, plain('\nQ\nq %s cm %s Do Q\n' % (' '.join('%.5f' % v for v in place), name))]
+    out['obj:' + mine[at - 1]] = {'value': page}
+json.dump({'qpdf': [{'jsonversion': 2}, out]}, open(sys.argv[4], 'w'))
+"#
+
+/// Whether pages look the same in two folders, give or take what rounding does. Names the first that does not.
+const SAME_PAGES: str = r#"
+import os, sys
+a, b = sys.argv[1:3]
+if sorted(os.listdir(a)) != sorted(os.listdir(b)): raise SystemExit('some pages are missing')
+for n in sorted(os.listdir(a)):
+    x, y = (open(d + '/' + n, 'rb').read() for d in (a, b))
+    if x != y and (len(x) != len(y) or max(abs(i - j) for i, j in zip(x, y)) > 8): raise SystemExit('DIFFERENT ' + n)
+"#
+
+@derive(Copy) struct ScanPage { number: u64, width: f64, height: f64, letters: u64, picture: bool }
+
+/// Letters and digits of any script.
+fn letters_in(t: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.len() { if letter_or_digit(t.byte(i)) || t.byte(i) >= 0xC0 { n += 1 } }
+    n
+}
+
+fn words_of_line(line: str) -> Vec<str> { [w.clone() for w in line.replace("\t", " ").split(" ") if !w.is_empty()] }
+
+/// What is on each page: its size, how much text, and whether it has a picture.
+fn look_at_pages(path: str, r: Run) -> Vec<ScanPage> needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let info = try { boxed_text("pdfinfo", "poppler-utils", ["-f", "1", "-l", "1000000", path.clone()], r.place(), 600)? } catch { StepError { message } => fail step_error(if message.contains("ncorrect password") { "this PDF is locked with a password" } else { message.clone() }) }
+    let out: Vec<ScanPage> = []
+    for line in info.lines() {
+        // Page    3 size:  612 x 792 pts (letter)
+        let w = words_of_line(line)
+        if w.len() < 6 || w[0] != "Page" || w[2] != "size:" { continue }
+        out.push(ScanPage { number: std.num.parse_u64(w[1]) ?? 0, width: std.num.parse_f64(w[3]) ?? 0.0, height: std.num.parse_f64(w[5]) ?? 0.0, letters: 0, picture: false })
+    }
+    if out.is_empty() { fail step_error("this PDF has no pages") }
+    let said = boxed_text("pdftotext", "poppler-utils", ["-enc", "UTF-8", path.clone(), "-"], r.place(), 3600)?.split("\x0c")
+    for i in 0..out.len() { if i < said.len() { out[i].letters = letters_in(said[i]) } }
+    for line in boxed_text("pdfimages", "poppler-utils", ["-list", path.clone()], r.place(), 3600)?.lines() {
+        let w = words_of_line(line)
+        let n = if w.is_empty() { 0 } else { std.num.parse_u64(w[0]) ?? 0 }
+        if n > 0 && n <= out.len() { out[n - 1].picture = true }
+    }
+    out
+}
+
+/// `eng, deu` as tesseract wants it, if it knows them all.
+fn scan_languages(text: str, r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let want = [x.trim() for x in text.replace(",", "+").replace(" ", "+").split("+") if !x.trim().is_empty()]
+    if want.is_empty() { fail step_error("say which languages the scan is in, such as eng") }
+    let known = [x.trim() for x in boxed_text("tesseract", "tesseract-ocr", ["--list-langs"], r.place(), 60)?.lines() if !x.contains(" ") && !x.trim().is_empty()]
+    for x in want { if !known.contains(x) { fail step_error("there is no language '$x' for reading scans here. There are: ${std.text.join([y.clone() for y in known if y != "osd"], ", ")}") } }
+    std.text.join(want, "+")
+}
+
+/// How finely a page is drawn. Some say they are as large as a wall.
+fn scan_dpi(p: ScanPage) -> u64 {
+    let inches = std.num.max(p.width * p.height, 1.0) / 5184.0
+    let most = std.f64.sqrt(SCAN_PIXELS / inches)
+    std.num.clamp(std.num.min(SCAN_DPI, most), 20.0, SCAN_DPI).to_u64()
+}
+
+fn qpdf(args: Vec<str>, r: Run) -> str needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    // A scanner's PDF often has small faults, which qpdf mends and mentions.
+    let all: Vec<str> = ["--warning-exit-0", "--no-warn"]
+    for a in args { all.push(a.clone()) }
+    boxed_text("qpdf", "qpdf", all, r.place(), 7200)?
+}
+
+/// Reads the scanned pages of a PDF. 1 when they can be searched now, 2 when there was nothing to do.
+fn read_scan(n: Node, mut r: Run) -> i64 needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    if extension(r.working) != "pdf" || is_folder(r.working) { fail step_error("only a PDF can be made searchable") }
+    let languages = scan_languages(n.opt("languages", "eng"), r)?
+    let all = look_at_pages(r.working, r)?
+    let scans = [p for p in all if p.picture && p.letters < FEW_LETTERS]
+    if scans.is_empty() || n.opt("when", "most pages are scans") == "most pages are scans" && scans.len() * 2 < all.len() {
+        Monitor.log("nothing to read: ${scans.len()} of ${all.len()} pages are scans without text")
+        return 2
+    }
+    r.serial += 1
+    let folder = std.path.join(r.temp, "scan-${r.serial}")
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
+    let (own, text, told, change) = (std.path.join(folder, "own.json"), std.path.join(folder, "text.pdf"), std.path.join(folder, "text.json"), std.path.join(folder, "change.json"))
+    let _ = qpdf(["--json=2", "--json-key=qpdf", "--json-stream-data=none", r.working.clone(), own.clone()], r)?
+    // Before the work, which would be for nothing.
+    try { let _ = boxed_text("python3", "python3", ["-I", "-c", LAY_TEXT, own.clone(), own.clone(), "1", "-"], r.place(), 3600)? } catch { StepError { message } => {
+        if !message.contains("SIGNED") { fail StepError { message } }
+        Monitor.log("left alone: it is signed, and any change would break the signature")
+        return 2
+    } }
+
+    let read: Vec<str> = []
+    for p in scans {
+        let (dpi, at, drawn) = (scan_dpi(p), "${p.number}", std.path.join(folder, "page-${p.number}"))
+        let _ = boxed_text("pdftoppm", "poppler-utils", ["-cropbox", "-gray", "-r", "$dpi", "-f", at.clone(), "-l", at.clone(), "-singlefile", r.working.clone(), drawn.clone()], r.place(), 900)?
+        // Pages that lie on their side are found out. Only the text is written, and nobody sees it.
+        let _ = boxed_text("tesseract", "tesseract-ocr", ["$drawn.pgm", drawn.clone(), "-l", languages.clone(), "--dpi", "$dpi", "--psm", "1", "-c", "textonly_pdf=1", "pdf"], r.place(), 1800)?
+        std.sys.Fs.remove("$drawn.pgm") ?? ()
+        read.push("$drawn.pdf")
+        Monitor.progress(read.len().to_f64() * 90.0 / scans.len().to_f64())
+    }
+    let join: Vec<str> = ["--empty", "--pages"]
+    for x in read { join.push(x.clone()) }
+    for x in ["--", text.clone()] { join.push(x.clone()) }
+    let _ = qpdf(join, r)?
+    let found = letters_in(boxed_text("pdftotext", "poppler-utils", ["-enc", "UTF-8", text.clone(), "-"], r.place(), 3600)?)
+    if found == 0 {
+        Monitor.log("no text was found on its ${scans.len()} scanned pages")
+        std.sys.Fs.remove_tree(folder) ?? ()
+        return 2
+    }
+    let _ = qpdf(["--json-output=2", "--json-stream-data=inline", text.clone(), told.clone()], r)?
+    let _ = boxed_text("python3", "python3", ["-I", "-c", LAY_TEXT, own.clone(), told.clone(), std.text.join(["${p.number}" for p in scans], ","), change.clone()], r.place(), 3600)?
+    let out = r.scratch("pdf")
+    let _ = qpdf([r.working.clone(), "--update-from-json=$change", out.clone()], r)?
+    same_pages(r.working, out, all.len(), folder, r)?
+    std.sys.Fs.remove_tree(folder) ?? ()
+    Monitor.log("read ${scans.len()} of ${all.len()} pages in $languages: $found letters")
+    r.working = out
+    1
+}
+
+/// Nothing anybody can see may have changed, on any page.
+fn same_pages(old: str, new: str, count: u64, folder: str, r: Run) needs { std.sys.Fs, std.sys.Process, Monitor } fails { StepError } {
+    let now = look_at_pages(new, r)?.len()
+    if now != count { fail step_error("the new PDF has $now of $count pages") }
+    let at: u64 = 1
+    while at <= count {
+        let to = std.num.min(at + COMPARED - 1, count)
+        let (a, b) = (std.path.join(folder, "old"), std.path.join(folder, "new"))
+        for x in [(old.clone(), a.clone()), (new.clone(), b.clone())] {
+            std.sys.Fs.remove_tree(x.1) ?? ()
+            try { std.sys.Fs.make_dir_all(x.1)? } catch { e => fail io_step(e, "could not make ${x.1}") }
+            let _ = boxed_text("pdftoppm", "poppler-utils", ["-cropbox", "-gray", "-r", "40", "-f", "$at", "-l", "$to", x.0.clone(), std.path.join(x.1, "p")], r.place(), 3600)?
+        }
+        try { let _ = boxed_text("python3", "python3", ["-I", "-c", SAME_PAGES, a, b], r.place(), 3600)? } catch { StepError { message } => fail step_error("the new PDF does not look like the old one, so that one stays: ${tail(message, 200)}") }
+        at = to + 1
+        Monitor.progress(90.0 + to.to_f64() * 10.0 / count.to_f64())
+    }
+}

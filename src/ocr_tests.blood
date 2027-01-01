@@ -1,0 +1,179 @@
+/// Scans that were put on paper by the tests themselves: a page is drawn, made into a picture, and bound again in every
+/// way scanners and readers leave behind.
+namespace bloodflow
+
+/// Writes a PDF of pictures: OUT UPRIGHT LEFT OVER RIGHT, the last three being the same page turned by quarters. `kind` is
+/// all, one, signed or empty.
+const BIND: str = r#"
+import sys
+def jpg(p):
+    b = open(p, 'rb').read(); i = 2
+    while b[i+1] not in (0xC0, 0xC1, 0xC2): i += 2 + int.from_bytes(b[i+2:i+4], 'big')
+    return b, int.from_bytes(b[i+7:i+9], 'big'), int.from_bytes(b[i+5:i+7], 'big')
+o = []
+def add(x): o.append(x if isinstance(x, bytes) else x.encode()); return len(o)
+def img(p):
+    b, w, h = jpg(p)
+    return add(b'<</Type/XObject/Subtype/Image/Width %d/Height %d/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length %d>>stream\n' % (w, h, len(b)) + b + b'\nendstream')
+def st(t): return add('<</Length %d>>stream\n%s\nendstream' % (len(t), t))
+add(''); add(''); add('<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>')
+kind, out = sys.argv[1:3]; up, left, over, right = (img(x) for x in sys.argv[3:7]); kids = []
+def page(box, content, res, extra=''): kids.append(add('<</Type/Page/Parent 2 0 R/MediaBox[%s]/Contents %s%s%s>>' % (box, content, '/Resources<<%s>>' % res if res else '', extra)))
+see = lambda w, h, x=0, y=0: '%d 0 R' % st('q %d 0 0 %d %d %d cm /I Do Q' % (w, h, x, y))
+I = lambda k: '/XObject<</I %d 0 R>>' % k
+page('0 0 612 792', see(612, 792), I(up))
+if kind == 'all':
+    page('0 0 792 612', see(792, 612), I(left), '/Rotate 90')
+    page('0 0 700 900', see(612, 792, 50, 60), I(up), '/CropBox[50 60 662 852]')
+    page('0 0 612 792', '%d 0 R' % st('BT /F 20 Tf 60 700 Td (This page was born digital and has a text layer of its own) Tj ET'), '/Font<</F 3 0 R>>')
+    page('0 0 792 612', see(792, 612), I(left))
+    page('0 0 612 792', see(612, 792), I(up), '/TrimBox[30 30 582 762]')
+    page('0 0 612 792', see(612, 792), I(over), '/Rotate 180')
+    page('0 0 792 612', see(792, 612), I(right), '/Rotate 270')
+    page('0 0 612 792', '[%d 0 R %d 0 R]' % (st('q 612 0 0 792'), st('0 0 cm /I Do Q')), '')
+if kind == 'signed': add('<</Type/Sig/Filter/Adobe.PPKLite/ByteRange[0 1 2 3]/Contents<00>>>')
+o[0] = b'<</Type/Catalog/Pages 2 0 R>>'
+o[1] = ('<</Type/Pages/Count %d/Resources<<%s>>/Kids[%s]>>' % (len(kids), I(up), ' '.join('%d 0 R' % k for k in kids))).encode()
+d, at = b'%PDF-1.4\n', []
+for i, x in enumerate(o): at.append(len(d)); d += b'%d 0 obj' % (i + 1) + x + b'\nendobj\n'
+x = len(d)
+open(out, 'wb').write(d + b'xref\n0 %d\n0000000000 65535 f \n' % (len(o) + 1) + b''.join(b'%010d 00000 n \n' % a for a in at) + b'trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n' % (len(o) + 1, x))
+"#
+
+/// Where nobody has installed it, there is nothing to try. The tests on GitHub do have it, and make sure of that.
+fn can_read_scans() -> bool needs { std.sys.Process, std.sys.Fs } { provide { QuietMonitor } { try {
+    let _ = capture("tesseract", ["--version"], 20)?
+    let _ = capture("qpdf", ["--version"], 20)?
+    true
+} catch { StepError { .. } => false } } }
+
+/// A page of a book, drawn and made into pictures of old paper up to its edges.
+fn scanned(t: std.r#test.TempDir, lines: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, StepError } { provide { QuietMonitor } {
+    let said = "BT /F1 22 Tf 30 TL 60 690 Td ${std.text.join(["(${x}) Tj T*" for x in lines], " ")} ET"
+    std.sys.write_text(t.join("drawn.pdf")?, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length ${said.len()}>>stream\n$said\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Times-Roman>>endobj\ntrailer<</Root 1 0 R>>\n")?
+    let _ = capture("pdftoppm", ["-jpeg", "-r", "200", "-singlefile", t.join("drawn.pdf")?, t.join("clean")?], 60)?
+    let _ = capture("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "gradients=s=1700x2200:c0=0xe8e0d0:c1=0xb8b098:d=1", "-i", t.join("clean.jpg")?, "-filter_complex", "[1]format=gbrp[b];[0]format=gbrp,noise=alls=6[a];[a][b]blend=all_mode=multiply", "-frames:v", "1", "-q:v", "3", t.join("up.jpg")?], 60)?
+    for x in [("left", "transpose=2"), ("over", "hflip,vflip"), ("right", "transpose=1")] { let _ = capture("ffmpeg", ["-v", "error", "-y", "-i", t.join("up.jpg")?, "-vf", x.1.clone(), "-q:v", "2", t.join("${x.0}.jpg")?], 60)? }
+} }
+
+fn bind(t: std.r#test.TempDir, kind: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, StepError } { provide { QuietMonitor } {
+    let out = t.join("$kind.pdf")?
+    let _ = capture("python3", ["-I", "-c", BIND, kind.clone(), out.clone(), t.join("up.jpg")?, t.join("left.jpg")?, t.join("over.jpg")?, t.join("right.jpg")?], 60)?
+    out
+} }
+
+fn page_says(pdf: str, n: u64) -> str needs { std.sys.Process } fails { StepError } { provide { QuietMonitor } { capture("pdftotext", ["-f", "$n", "-l", "$n", pdf.clone(), "-"], 60)? } }
+
+fn mark_in(line: str, key: str) -> i64 {
+    let rest = line.split("$key=\"").get(1) ?? ""
+    (std.num.parse_f64(rest.split("\"").get(0) ?? "") ?? 0.0).to_i64()
+}
+
+/// The box around a word on a page, as its reader sees it: left and top.
+fn word_at(pdf: str, n: u64, word: str) -> (i64, i64) needs { std.sys.Process } fails { StepError } { provide { QuietMonitor } {
+    for line in capture("pdftotext", ["-bbox", "-f", "$n", "-l", "$n", pdf.clone(), "-"], 60)?.lines() { if line.contains(">$word<") {
+        return (mark_in(line, "xMin"), mark_in(line, "yMin"))
+    } }
+    (-1, -1)
+} }
+
+test "a scanned book can be searched, and looks as it did on every page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        if !can_read_scans() { return }
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        scanned(t, ["Quantum channels and their capacities", "", "Every scanned page in this small book holds", "ordinary printed words that a person can read.", "The state was prepared in the laboratory in 1965."])?
+        let book = bind(t, "all")?
+        let size = size_of(book)?
+        let r = Run.new(book.clone(), t.path(), t.join("run")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(t.join("run")?)?
+        assert page_says(book, 1)?.trim().is_empty()
+        assert step("pdf.ocr", [], mut r)? == 1 && r.working != book && size_of(book)? == size
+        // Turned, cropped, lying on its side, with a trim box, and with what it needs kept in another place.
+        for n in 1u64..10 { if n != 4 { assert page_says(r.working, n)?.contains("laboratory in 1965") && page_says(r.working, n)?.contains("ordinary printed words") } }
+        assert page_says(r.working, 4)?.trim() == "This page was born digital and has a text layer of its own"
+        // The words lie where they are seen.
+        let (x, y) = word_at(t.join("drawn.pdf")?, 1, "laboratory")?
+        assert x > 0
+        for n in [1u64, 2, 3, 6, 7, 8, 9] {
+            let (a, b) = word_at(r.working, n, "laboratory")?
+            // Its reader counts from the edge of the whole sheet, of which 50 and 48 points were cut off.
+            let (left, top) = if n == 3 { (x + 50, y + 48) } else { (x, y) }
+            assert a > left - 8 && a < left + 8 && b > top - 8 && b < top + 8
+        }
+        // Now it has text, and a book that always had some is left alone.
+        assert step("pdf.ocr", [], mut r)? == 2
+        r.working = t.join("drawn.pdf")?
+        assert step("pdf.ocr", [("when", "any page is a scan")], mut r)? == 2
+    }
+}
+
+test "a PDF that is signed, locked, empty or in an unknown language stays as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        if !can_read_scans() { return }
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        scanned(t, ["Words that nobody may touch in this document"])?
+        let one = bind(t, "one")?
+        let r = Run.new(one.clone(), t.path(), t.join("run")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(t.join("run")?)?
+        assert refuses("pdf.ocr", [("languages", "eng, tlh")], mut r) && refuses("pdf.ocr", [("languages", " ")], mut r) && r.working == one
+        r.working = bind(t, "signed")?
+        assert step("pdf.ocr", [], mut r)? == 2 && r.working == t.join("signed.pdf")?
+        let locked = t.join("locked.pdf")?
+        let _ = capture("qpdf", ["--encrypt", "secret", "secret", "256", "--", one.clone(), locked.clone()], 60)?
+        r.working = locked.clone()
+        let why = try {
+            let _ = perform(node("s", "pdf.ocr", []), mut r)?
+            ""
+        } catch { StepError { message } => message.clone() }
+        assert why == "this PDF is locked with a password" && r.working == locked
+        // A film in the wrong place, and a page on which nothing is written.
+        r.working = t.join("up.jpg")?
+        assert refuses("pdf.ocr", [], mut r)
+        scanned(t, [""])?
+        r.working = bind(t, "empty")?
+        assert step("pdf.ocr", [], mut r)? == 2 && r.working == t.join("empty.pdf")?
+        // Should a page ever come out otherwise, the old PDF stays.
+        let work = t.join("run")?
+        let changed = try {
+            same_pages(one, r.working, 1, work, r)?
+            ""
+        } catch { StepError { message } => message.clone() }
+        assert changed.contains("does not look like the old one")
+    }
+}
+
+fn draw_page(path: str) needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } { let _ = capture("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=900x1400:duration=1,noise=alls=12", "-frames:v", "1", "-q:v", "1", path.clone()], 60)? }
+
+fn pages_of(comic: str) -> str needs { std.sys.Process, std.sys.Fs, Monitor } fails { StepError } { capture("python3", ["-I", "-c", "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);print(z.testzip(),*sorted(z.namelist()))", comic.clone()], 60)?.trim() }
+
+test "comic pages get smaller, and only where that is worth it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QuietMonitor } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        std.sys.Fs.make_dir_all(t.join("c/ch1")?)?
+        for x in ["p01.jpg", "p02.png", "p03.jpg", "p03.png", "p05.webp"] { draw_page(t.join("c/ch1/$x")?)? }
+        std.sys.write_text(t.join("c/ch1/p04.jpg")?, "no picture at all")?
+        std.sys.write_text(t.join("c/ComicInfo.xml")?, "<ComicInfo/>")?
+        std.sys.write_text(t.join("c/advert.txt")?, "buy this")?
+        let r = Run.new(t.join("c")?, t.path(), t.join("run")?, t.join("trash")?)
+        std.sys.Fs.make_dir_all(t.join("run")?)?
+        assert refuses("comic.shrink", [], mut r)
+        assert step("comic.to_cbz", [], mut r)? == 1
+        let whole = r.working.clone()
+        let size = size_of(whole)?
+        assert step("comic.shrink", [], mut r)? == 1 && r.working != whole && size_of(whole)? == size && size_of(r.working)? * 3 < size * 2
+        // Two pages that would get one name: the first has it, and nothing is lost.
+        assert pages_of(r.working)? == "None ComicInfo.xml ch1/p01.webp ch1/p02.webp ch1/p03.png ch1/p03.webp ch1/p04.jpg ch1/p05.webp"
+        // Once more there is nothing left to win, but for what was left out before.
+        let small = r.working.clone()
+        assert step("comic.shrink", [("quality", "95")], mut r)? == 2 && r.working == small
+        // Smaller pages, for a reader that knows no WebP.
+        r.working = whole
+        assert step("comic.shrink", [("format", "jpg"), ("height", "700")], mut r)? == 1
+        let _ = capture("bsdtar", ["-x", "-f", r.working.clone(), "-C", t.path()], 60)?
+        let p = picture(probe(t.join("ch1/p01.jpg")?)?)?
+        assert p.width == 450 && p.height == 700 && p.codec_name == "mjpeg" && std.sys.Fs.read_text(t.join("ch1/p04.jpg")?)? == "no picture at all"
+    }
+}
