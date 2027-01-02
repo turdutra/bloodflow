@@ -233,6 +233,41 @@ test "folders that only sort films are looked into when tidying" {
     }
 }
 
+test "shows with one title are told apart by country and episodes, and a silent service is asked again" {
+    assert split_country("The Office (U S )") == ("The Office", "US") && split_country("The Office UK") == ("The Office", "GB") && split_country("This Is Us") == ("This Is Us", "") && split_country("US").1 == ""
+    assert named("series", "/lib/The.Office.(U.S.).S01-S09/The.Office.(U.S.).S02E03.mkv").starts_with("The Office (US)|0|2x3|")
+    // A folder of specials belongs to the show around it, or to the one its files name.
+    assert named("series", "/lib/Some Show (2007)/Movie And Specials (720p x265 BMG)/Some Show S00E01.mkv") == "Some Show|2007|0x1||someshow|2007"
+    assert named("series", "/lib/Movie And Specials (720p x265 BMG)/Some Show - S00E01 - A Film.mkv").starts_with("Some Show|0|0x1|")
+    assert named("series", "/lib/Movie And Specials/A Film.mkv").starts_with("Movie And Specials|") && named("series", "/lib/Special Ops (2010)/Special Ops S01E01.mkv").starts_with("Special Ops|2010|")
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let (s, f) = fake_setup(t)?
+        let child = start_fake(t)?
+        defer child.abort()
+        for _ in 0..100 { if !exists(t.join("port")?) { std.tasks.sleep(std.time.millis(100)) ?? () } }
+        s.tmdb_url = "http://127.0.0.1:${std.sys.Fs.read_text(t.join("port")?)?}/3"
+        put_setting("torrents", std.json.encode(s))?
+        // Downloads go by the country too. Without one there are two, and nobody guesses.
+        let of = Guess { title: "The Office (US)", year: 0, season: 2, episode: 3 }
+        assert identify(of, true, s, t.join("x")?)?.0.tmdb == "82" && identify(Guess { title: "The Office", ..of.clone() }, true, s, t.join("x")?)?.0.tmdb.is_empty()
+        for x in ["Twin Show/Twin Show S01E02.mkv", "Twin Show/Twin Show S03E20.mkv", "The.Office.(U.S.)/The.Office.(U.S.).S01E01.mkv"] { make_film(t.join("tv/$x")?, "320x240", ["eng"], [])? }
+        let id = save_library(Library { name: "shows", path: t.join("tv")?, flow_id: 0, settle_s: 0, extensions: "mkv", kind: "series" })?
+        let _ = look_through(as_saved(id)?, f)?
+        std.sys.write_text(t.join("busy-tv")?, "x")?
+        for c in library_page(ItemFilter { library: id }, false)?.cards { make_pic(c.id, false, f) }
+        // A frame for now, and another try later.
+        assert sql"SELECT count(*) FROM items WHERE pic > 0 AND tmdb = '' AND sought = -1".scalar<i64>()? == 2
+        std.sys.Fs.remove(t.join("busy-tv")?)?
+        let _ = sql"UPDATE items SET pic = 0 WHERE sought < 0 AND sought > $ASK_MOST".exec()?
+        for c in library_page(ItemFilter { library: id }, false)?.cards { make_pic(c.id, false, f) }
+        // Only the older of the two has a third season.
+        assert std.text.join(["${c.title} ${c.year}" for c in library_page(ItemFilter { library: id }, false)?.cards], ", ") == "The Office (US) 2005, Twin Show 2005"
+        assert sql"SELECT count(DISTINCT tmdb) FROM items WHERE tmdb IN ('72', '82') AND sought = 0".scalar<i64>()? == 2
+    }
+}
+
 test "posters come from TMDb when none lies beside the film" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
         let t = std.r#test.TempDir.with_prefix("bf")?

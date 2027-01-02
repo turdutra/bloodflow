@@ -211,7 +211,9 @@ pub fn find_works(how: str, title: str, artist: str, s: TorrentSettings, folder:
     } }
     if how == "book" { return books }
     let spoken = try { find_spoken(title, artist, books, s, folder)? } catch { _ => [] }
-    if spoken.is_empty() { books } else { spoken }
+    // Books come after the recordings, as some are only known as one of the two.
+    for x in books { spoken.push(x.clone()) }
+    spoken
 }
 
 /// What Audible has. It knows when a recording came out, and `books` when the book did.
@@ -282,9 +284,33 @@ pub fn sure_work(want: Match, found: Vec<Match>) -> Option<Match> {
     let same = [x.clone() for x in found if plain_title(x.title) == title]
     if same.is_empty() { same = [x.clone() for x in found if plain_title(short_title(x.title)) == title || plain_title(x.title) == plain_title(short_title(want.title))] }
     if !want.artist.trim().is_empty() { same = [x.clone() for x in same if same_people(x.artist, want.artist)] }
-    else { for x in same { if !same_people(x.artist, same[0].artist) { return .None } } }
+    else if !one_person(same) {
+        // Who reads it, or its place in a series, may tell which one is meant.
+        let told = [x.clone() for x in same if !want.narrator.is_empty() && same_people(x.narrator, want.narrator) || !want.number.is_empty() && !x.series.is_empty() && x.number == want.number]
+        if told.is_empty() || !one_person(told) { return .None }
+        same = told
+    }
     if want.year > 0 { for x in same { if x.year == want.year { return .Some(x.clone()) } } }
     same.get_cloned(0)
+}
+
+fn one_person(all: Vec<Match>) -> bool { all.all({ x => same_people(x.artist, all[0].artist) }) }
+
+/// The recording of a book. Some are listed under their place in the series only, such as `Dark Tower IV`, and the book
+/// itself tells which place that is.
+fn sure_spoken(want: Match, found: Vec<Match>) -> Option<Match> {
+    let .Some(m) = sure_work(want, found) else {
+        // Under another title it has to be read by the same person, and at the same place in its series.
+        if want.narrator.is_empty() || want.number.is_empty() { return .None }
+        let same = [x.clone() for x in found if !x.series.is_empty() && x.number == want.number && same_people(x.narrator, want.narrator) && (want.artist.trim().is_empty() || same_people(x.artist, want.artist))]
+        return if same.len() == 1 { .Some(Match { title: want.title.clone(), ..same[0].clone() }) } else { .None }
+    }
+    if !m.narrator.is_empty() || m.series.is_empty() || m.number.is_empty() { return .Some(m) }
+    for x in found {
+        if x.narrator.is_empty() || x.number != m.number || series_key(x.series) != series_key(m.series) || !same_people(x.artist, m.artist) { continue }
+        if want.narrator.is_empty() || same_people(x.narrator, want.narrator) { return .Some(Match { title: m.title.clone(), year: m.year, ..x.clone() }) }
+    }
+    .Some(m)
 }
 
 /// The same for books, of which there are many editions: the oldest one says when it was written.
@@ -299,7 +325,7 @@ fn sure_book(want: Match, found: Vec<Match>) -> Option<Match> {
     .Some(out)
 }
 
-fn sure_for(how: str, want: Match, found: Vec<Match>) -> Option<Match> { if how == "book" { sure_book(want, found) } else { sure_work(want, found) } }
+fn sure_for(how: str, want: Match, found: Vec<Match>) -> Option<Match> { if how == "book" { sure_book(want, found) } else if how == "audiobook" { sure_spoken(want, found) } else { sure_work(want, found) } }
 
 /// Fills in what is missing from a sure match. What the files say stays.
 fn fill_in(own: Match, found: Match) -> Match {

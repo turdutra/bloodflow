@@ -53,6 +53,58 @@ test "titles and names tell which book of which series a file is" {
     assert own_series([("The Long List", "12"), ("Discworld: Death", "1"), ("Discworld", "4")]) == ("Discworld", "4") && own_series([("The Cosmere", ""), ("The Stormlight Archive", "1")]) == ("The Stormlight Archive", "1") && own_series([]) == ("", "")
 }
 
+test "names of recordings tell who reads, and no code is an author" {
+    assert four(tidied(ItemName { title: "Song of Susannah - read by George Guidall", artist: "DT6", grp: "" })) == "Song of Susannah||George Guidall|6"
+    assert four(tidied(ItemName { title: "Gunslinger - revised edition - read by George Guidall", artist: "DT1", grp: "" })) == "Gunslinger||George Guidall|1"
+    assert four(tidied(ItemName { title: "Everything's Eventual (14 short stories)", artist: "DT0", grp: "" })) == "Everything's Eventual (14 short stories)|||0"
+    assert four(tidied(ItemName { title: "Dune (read by Some Reader)", artist: "Frank Herbert", grp: "" })) == "Dune|Frank Herbert|Some Reader|"
+    assert four(tidied(ItemName { title: "The Code Book - 0385729138", artist: "S. Singh", grp: "" })) == "The Code Book|S. Singh||"
+    assert four(tidied(ItemName { title: "Sabaa Tahir", artist: "Ember in the Ashes, An", grp: "" })) == "An Ember in the Ashes|Sabaa Tahir||"
+    for x in ["AC", "H1000", "Frank Herbert", "", "12"] { assert place_code(x).is_none() }
+    // The same book in two formats is one, whichever way round its names are.
+    let e = Map.new<str, str>()
+    e.insert("title", "An Ember in the Ashes")
+    e.insert("artist", "Sabaa Tahir")
+    assert name_item("books", "/lib", "/lib/a.epub", e).grp == name_item("books", "/lib", "/lib/Ember in the Ashes, An - Sabaa Tahir.mobi", Map.new<str, str>()).grp
+
+    // As the services answer: two books named Gunslinger, and a recording that is only listed by its place.
+    let king = Match { title: "The Gunslinger", year: 1982, tmdb: "OL1", artist: "Stephen King", series: "The Dark Tower", number: "1" }
+    let found: Vec<Match> = [Match { title: "Dark Tower I", year: 0, tmdb: "AU1", artist: "Stephen King", narrator: "George Guidall", series: "The Dark Tower", number: "1", cover: "c" }, Match { title: "Gunslinger", year: 0, tmdb: "AU2", artist: "Jeff Pearlman", narrator: "Barry Abrams" }, king.clone(), Match { title: "Gunslinger", year: 1999, tmdb: "OL2", artist: "Connie Mason" }]
+    let got = sure_spoken(Match { title: "Gunslinger", year: 0, tmdb: "", number: "1", narrator: "George Guidall" }, found) ?? king.clone()
+    assert got.tmdb == "AU1" && got.artist == "Stephen King" && got.cover == "c" && got.year == 1982
+    assert sure_spoken(Match { title: "Gunslinger", year: 0, tmdb: "" }, found).is_none() && sure_spoken(Match { title: "Gunslinger", year: 0, tmdb: "", number: "5", narrator: "Nobody Else" }, found).is_none()
+    // Known to nobody by this title, but by who reads it and its number. One of the two is not enough.
+    assert (sure_spoken(Match { title: "Der Revolvermann", year: 0, tmdb: "", number: "1", narrator: "George Guidall" }, found) ?? king.clone()).tmdb == "AU1"
+    assert sure_spoken(Match { title: "Der Revolvermann", year: 0, tmdb: "", narrator: "George Guidall" }, found).is_none()
+}
+
+test "a book whose file says the title first is turned round, unless someone wants it so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f) = stand_ins(t)?
+        for x in ["Twice - A One.pdf", "Steve Jobs - Walter Isaacson.pdf"] { write_file(t.join("books/$x")?, "x")? }
+        let id = save_library(Library { name: "books", path: t.join("books")?, flow_id: 0, settle_s: 0, kind: "books", extensions: "pdf" })?
+        let _ = look_through(as_saved(id)?, f)?
+        let n: u64 = 0
+        while n < 20 && seek_series(f)? { n += 1 }
+        assert n == 3 && names_by(id)? == "Twice by A One, Walter Isaacson by Steve Jobs"
+        let _ = sql"UPDATE items SET mtime = 0".exec()?
+        let _ = look_through(as_saved(id)?, f)?
+        assert names_by(id)? == "Twice by A One, Walter Isaacson by Steve Jobs"
+        assert correct_title(id_of_file(t.join("books/Twice - A One.pdf")?)?, Match { title: "", year: 0, tmdb: "" })?
+        let _ = look_through(as_saved(id)?, f)?
+        while n < 40 && seek_series(f)? { n += 1 }
+        assert names_by(id)? == "A One by Twice, Walter Isaacson by Steve Jobs"
+    }
+}
+
+fn four(x: ItemName) -> str { "${x.title}|${x.artist}|${x.narrator}|${x.number}" }
+
+fn names_by(id: i64) -> str needs { sql.Db } fails { sql.Error } { std.text.join(["${c.title} by ${c.artist}" for c in library_page(ItemFilter { library: id }, false)?.cards], ", ") }
+
 const MAKE_COMIC: str = "import sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('p1.jpg','x')\nif len(sys.argv)>2: z.writestr('ComicInfo.xml','<?xml version=\"1.0\"?><ComicInfo><Series>'+sys.argv[2]+'</Series><Number>'+sys.argv[3]+'</Number><Volume>2016</Volume><Writer>Some Writer</Writer><Year>2016</Year></ComicInfo>')\nz.close()\n"
 
 fn shelf_of(id: i64, find: str = "", set: str = "") -> str needs { sql.Db } fails { sql.Error } {

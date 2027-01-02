@@ -144,7 +144,7 @@ fn only_sorts(root: str, name: str, tv: bool) -> bool needs { std.sys.Fs } {
         // Two loose films with a year each are sorted here as well; anything else beside a film belongs to it.
         if e.kind is .File && list_has(VIDEO, extension(e.name)) && (tv || guess_name(stem(e.name)).year == 0) { return false }
         if !(e.kind is .Dir) { continue }
-        if disc_folder(e.name) || beside(e.name) || lower(e.name) == "bdmv" || lower(e.name) == "video_ts" || lower(e.name) == "specials" || (tv && find_season(e.name).is_some()) { return false }
+        if disc_folder(e.name) || beside(e.name) || lower(e.name) == "bdmv" || lower(e.name) == "video_ts" || lower(e.name) == "specials" || tv && only_extras(e.name) || (tv && find_season(e.name).is_some()) { return false }
         folders += 1
     }
     folders > 0

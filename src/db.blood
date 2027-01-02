@@ -278,6 +278,14 @@ ALTER TABLE items ADD COLUMN sought INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX items_by_pile ON items(library_id, pile) WHERE pile <> '';
 UPDATE items SET mtime = 0, artist = CASE WHEN tmdb = '' AND ext IN ('cbz', 'cbr', 'cb7') THEN '' ELSE artist END WHERE series = '' AND library_id IN (SELECT id FROM libraries WHERE kind = 'books' AND folders = 0);
 "# },
+        // Names of books tell more now: who reads, and which place in a series. Author and title may have changed places.
+        // Shows without a poster are looked up again.
+        sql.Migration { version: 32, name: "what names of books and shows say", up: r#"
+UPDATE items SET mtime = 0, sought = 0, artist = CASE WHEN tmdb = '' THEN '' ELSE artist END WHERE series = '' AND library_id IN (SELECT id FROM libraries WHERE kind = 'books' AND folders = 0);
+UPDATE items SET pic = 0 WHERE pic <> 0 AND tmdb = '' AND library_id IN (SELECT id FROM libraries WHERE kind = 'series' AND folders = 0);
+UPDATE items SET mtime = 0 WHERE (title LIKE '%special%' OR title LIKE '%(U S%' OR title LIKE '%(U K%') AND library_id IN (SELECT id FROM libraries WHERE kind = 'series' AND folders = 0);
+DELETE FROM lookups WHERE name LIKE 'tv|%';
+"# },
     ]
 }
 

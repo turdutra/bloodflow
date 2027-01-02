@@ -52,6 +52,7 @@ pub fn name_item(kind: str, root: str, path: str, tags: Map<str, str>) -> ItemNa
         "video" => if kind == "series" { name_episode(dirs, path) } else if kind == "films" { name_film(dirs, path, loose) } else { ItemName { title: spaced(stem(path)), grp: path.clone() } },
         "sound" => {
             let n = name_sound(kind, dirs, path, tags)
+            if kind == "books" { n = tidied(n) }
             if kind != "books" || dirs.is_empty() { n } else { in_series(n, [dirs[i].clone() for i in 0..dirs.len() - 1], above(dirs)) }
         },
         "book" => name_book(dirs, path, tags),
@@ -74,13 +75,33 @@ fn name_film(dirs: Vec<str>, path: str, loose: bool) -> ItemName {
     ItemName { title: g.title.clone(), year: g.year.to_i64(), tmdb, grp: "${plain_title(g.title)}|${g.year}" }
 }
 
+/// `Specials`, `Movies & OVAs` and the like: what a show has beside its seasons.
+fn only_extras(dir: str) -> bool {
+    let w = words(without_remarks(spaced(dir)))
+    w.any({ x => list_has("special,specials,ova,ovas,oav,oavs,extras", x) }) && w.all({ x => list_has("special,specials,ova,ovas,oav,oavs,extras,movie,movies,film,films,and,e,&,+", x) })
+}
+
+/// The country at the end of a show's name, as TMDb writes it, and the name without it: `The Office (US)`.
+pub fn split_country(title: str) -> (str, str) {
+    let clean = title.replace("(", "").replace(")", "").trim()
+    for (end, code) in [(" U S", "US"), (" US", "US"), (" USA", "US"), (" U K", "GB"), (" UK", "GB"), (" AU", "AU"), (" NZ", "NZ"), (" CA", "CA")] {
+        if clean.ends_with(end) && clean.len() > end.len() { return (clean[0..clean.len() - end.len()].trim().clone(), code.clone()) }
+    }
+    (title.clone(), "")
+}
+
+/// The dots of `(U.S.)` are gone by now.
+fn whole_country(title: str) -> str { title.replace("(U S )", "(US)").replace("(U S)", "(US)").replace("(U K )", "(UK)").replace("(U K)", "(UK)") }
+
 fn name_episode(dirs: Vec<str>, path: str) -> ItemName {
     // `Season 1` and `Specials` lie in the folder of the series.
     let all = dirs.clone()
     while !all.is_empty() {
         let last = all[all.len() - 1].clone()
         let season = find_season(last) is .Some(s) && s.1 == 0
-        if !season && lower(last.trim()) != "specials" { break }
+        // `Movie and Specials` is a part of a show too. Alone it says nothing, if the file names the show.
+        let extras = only_extras(last) && (all.len() > 1 || find_episode(file_name(path)).is_some())
+        if !season && lower(last.trim()) != "specials" && !extras { break }
         let _ = all.pop() ?? ""
     }
     let (around, id) = if all.is_empty() { ("", "") } else { split_id(all[all.len() - 1]) }
@@ -88,7 +109,7 @@ fn name_episode(dirs: Vec<str>, path: str) -> ItemName {
     if plain_title(g.title).is_empty() { g = guess_torrent(split_id(stem(path)).0, true) }
     let e = find_episode(file_name(path)) ?? EpisodeName { season: 0, first: 0, last: 0, at: 0 }
     if plain_title(g.title).is_empty() { return ItemName { title: stem(path), grp: path.clone() } }
-    ItemName { title: g.title.clone(), year: g.year.to_i64(), tmdb: id, season: e.season.to_i64(), episode: e.first.to_i64(), grp: "${plain_title(g.title)}|${g.year}" }
+    ItemName { title: whole_country(g.title), year: g.year.to_i64(), tmdb: id, season: e.season.to_i64(), episode: e.first.to_i64(), grp: "${plain_title(g.title)}|${g.year}" }
 }
 
 /// Folders that only say whose things are inside, or nothing at all.
@@ -108,7 +129,12 @@ fn name_book(dirs: Vec<str>, path: str, tags: Map<str, str>) -> ItemName {
     if year == 0 { year = if g.year > 0 { g.year } else { guess_work(own, "").year } }
     if plain_title(title).is_empty() { return ItemName { title: stem(path), grp: path.clone() } }
     let n = ItemName { title, year: year.to_i64(), artist: artist.clone(), series: tags.get_cloned("series") ?? "", number: tags.get_cloned("number") ?? "", grp: "${plain_title(title)}|${plain_title(artist)}" }
-    if list_has(COMICS, extension(path)) { as_volume(n, dirs, stem(path), tags) } else { in_series(n, dirs, stem(path)) }
+    if list_has(COMICS, extension(path)) { as_volume(n, dirs, stem(path), tags) } else {
+        let t = tidied(n)
+        // Under its right name it is the same book as its other formats.
+        if t.artist == n.title && t.title != n.title { t.grp = "${plain_title(t.title)}|${plain_title(t.artist)}" }
+        in_series(t, dirs, stem(path))
+    }
 }
 
 /// Songs of an album, or the parts of an audiobook: by their folder, and by their tags when they lie loose.

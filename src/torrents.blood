@@ -84,7 +84,7 @@ struct QbFile { name: str, size: u64 = 0, priority: i64 = 1 }
 
 @derive(std.Json) struct FoundMovie { id: i64, title: str = "", original_title: str = "", release_date: str = "", poster_path: Option<str> = .None }
 @derive(std.Json) struct FoundMovies { results: Vec<FoundMovie> = [] }
-@derive(std.Json) struct FoundShow { id: i64, name: str = "", original_name: str = "", first_air_date: str = "", poster_path: Option<str> = .None }
+@derive(std.Json) struct FoundShow { id: i64, name: str = "", original_name: str = "", first_air_date: str = "", poster_path: Option<str> = .None, origin_country: Vec<str> = [] }
 @derive(std.Json) struct FoundShows { results: Vec<FoundShow> = [] }
 
 pub fn get_setting(name: str) -> str needs { sql.Db } fails { sql.Error } {
@@ -363,7 +363,7 @@ fn search_titles(title: str, year_wanted: u64, tv: bool, s: TorrentSettings, fol
     if a.status == 0 { fail step_error("TMDb could not be reached") }
     if a.status != 200 { fail step_error("TMDb answered ${a.status}") }
     try {
-        if tv { [(Match { title: x.name.clone(), year: year_of(x.first_air_date), tmdb: "${x.id}", cover: tmdb_picture(x.poster_path, s) }, x.original_name.clone()) for x in std.json.decode<FoundShows>(a.body)?.results] }
+        if tv { [(Match { title: x.name.clone(), year: year_of(x.first_air_date), tmdb: "${x.id}", cover: tmdb_picture(x.poster_path, s), country: std.text.join(x.origin_country, ",") }, x.original_name.clone()) for x in std.json.decode<FoundShows>(a.body)?.results] }
         else { [(Match { title: x.title.clone(), year: year_of(x.release_date), tmdb: "${x.id}", cover: tmdb_picture(x.poster_path, s) }, x.original_title.clone()) for x in std.json.decode<FoundMovies>(a.body)?.results] }
     } catch { _ => fail step_error("TMDb's answer could not be read") }
 }
@@ -454,6 +454,14 @@ fn identify_unless(g: Guess, tv: bool, s: TorrentSettings, folder: str, mut down
         fail StepError { message }
     } }
     let best = sure_match(g, found)
+    if tv && best.is_none() {
+        // `The Office (US)` is only called The Office there, like those of other countries.
+        let (name, country) = split_country(g.title)
+        if !country.is_empty() {
+            let theirs = [x.clone() for x in search_titles(name, g.year, tv, s, folder)? if list_has(x.0.country, country)]
+            best = sure_match(Guess { title: name, ..g.clone() }, theirs)
+        }
+    }
     let keep = best ?? guess
     let text = std.json.encode(keep)
     let now = now_s()

@@ -5,6 +5,8 @@ namespace bloodflow
 /// Largest poster that is fetched.
 const PIC_BYTES: i64 = 12_582_912
 const BUSY_S: i64 = 900
+/// A film or show whose poster TMDb could not be asked for shows a frame meanwhile. This counts downwards how often.
+const ASK_MOST: i64 = -12
 const PICTURES: Vec<str> = ["jpg", "jpeg", "png", "webp"]
 
 pub fn pic_path(f: Folders, id: i64, big: bool) -> str { std.path.join(f.data, "pics/$id${if big { "-big" } else { "" }}.jpg") }
@@ -36,7 +38,7 @@ pub fn pics_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
         }
         if now_s() >= again_at {
             // Services that were busy may have time now.
-            let _ = sql"UPDATE items SET pic = 0 WHERE pic = -2".exec() ?? 0
+            let _ = sql"UPDATE items SET pic = 0 WHERE pic = -2 OR sought < 0 AND sought > $ASK_MOST".exec() ?? 0
             again_at = now_s() + BUSY_S
         }
         if rest.is_empty() && now_s() - empty_at >= 20 {
@@ -156,7 +158,14 @@ fn draw(x: Item, big: bool, folder: str) -> str needs { sql.Db, std.sys.Fs, std.
                 let made = shrink(p, 0.0, POSTER, out)
                 if !made.is_empty() { return made }
             } }
-            let got = poster_from_tmdb(l, x, folder)?
+            let got = try { poster_from_tmdb(l, x, folder)? } catch {
+                StepError { message } => {
+                    // A wrong key does not get better by waiting.
+                    if message != NO_TOKEN { let _ = sql"UPDATE items SET sought = min(sought, 0) - 1 WHERE id = ${x.id}".exec()? }
+                    ""
+                },
+                _ => ?,
+            }
             if !got.is_empty() {
                 let made = shrink(got, 0.0, POSTER, out)
                 if !made.is_empty() { return made }
@@ -190,7 +199,7 @@ fn poster_files(l: Library, x: Item) -> Vec<str> {
     let dir = parent_dir(x.path)
     let out: Vec<str> = []
     if l.kind == "series" {
-        while dir != root && (lower(file_name(dir)) == "specials" || (find_season(file_name(dir)) is .Some(s) && s.1 == 0)) { dir = parent_dir(dir) }
+        while dir != root && (lower(file_name(dir)) == "specials" || only_extras(file_name(dir)) || (find_season(file_name(dir)) is .Some(s) && s.1 == 0)) { dir = parent_dir(dir) }
     } else {
         for e in PICTURES { out.push(std.path.join(dir, "${stem(x.path)}-poster.$e")) }
         if beside(file_name(dir)) { dir = parent_dir(dir) }
@@ -223,34 +232,59 @@ fn shrink(from: str, at: f64, how: str, out: str) -> str needs { std.sys.Fs, std
     }
 }
 
-@derive(std.Json) struct TmdbDetails { poster_path: Option<str> = .None, release_date: str = "", first_air_date: str = "" }
+@derive(std.Json) struct TmdbSeason { season_number: i64 = 0, episode_count: i64 = 0 }
+@derive(std.Json) struct TmdbDetails { seasons: Vec<TmdbSeason> = [], poster_path: Option<str> = .None, release_date: str = "", first_air_date: str = "" }
 
-/// Fetches a poster from TMDb, if there is a key for it. Only a sure match counts.
-fn poster_from_tmdb(l: Library, x: Item, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+/// Fetches a poster from TMDb, if there is a key for it. Only a sure match is noted. A failure means that it may work later.
+fn poster_from_tmdb(l: Library, x: Item, folder: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StepError, sql.Error } {
     let s = torrent_settings()?
     if s.tmdb_token.is_empty() || plain_title(x.title).is_empty() { return "" }
     let tv = l.kind == "series"
-    try {
-        std.sys.Fs.make_dir_all(folder) ?? ()
-        let id = x.tmdb.clone()
-        if id.is_empty() {
-            let (m, _) = identify(Guess { title: x.title.clone(), year: x.year.to_u64(), season: 0, episode: 0 }, tv, s, folder)?
-            id = m.tmdb.clone()
-            if id.is_empty() { return "" }
-        }
-        let a = send_from(WebCall { method: "GET", url: "${no_slash(s.tmdb_url)}/${if tv { "tv" } else { "movie" }}/${url_part(id)}", headers: ["Accept: application/json", "Authorization: Bearer ${s.tmdb_token}"], body: "" }, folder, false)?
-        if a.status != 200 { return "" }
-        let d = try { std.json.decode<TmdbDetails>(a.body)? } catch { _ => return "" }
-        let year = year_of(if tv { d.first_air_date } else { d.release_date }).to_i64()
-        let _ = sql"UPDATE items SET tmdb = $id, year = CASE WHEN year = 0 THEN $year ELSE year END WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()?
-        let path = d.poster_path ?? ""
-        if !path.starts_with("/") || path.contains("..") || path.contains(" ") || path.contains("\n") { return "" }
-        let base = if no_slash(s.tmdb_url) == "https://api.themoviedb.org/3" { "https://image.tmdb.org/t/p" } else { "${no_slash(s.tmdb_url)}/images" }
-        fetch_small("$base/w342$path", std.path.join(folder, "poster.jpg"))?
-    } catch {
-        StepError { .. } => "",
-        _ => ?,
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
+    let (id, sure) = (x.tmdb.clone(), true)
+    if id.is_empty() { id = identify(Guess { title: x.title.clone(), year: x.year.to_u64(), season: 0, episode: 0 }, tv, s, folder)?.0.tmdb.clone() }
+    if id.is_empty() && tv {
+        let found = show_by_episodes(l, x, s, folder)?
+        id = found.0.clone()
+        sure = found.1
     }
+    if id.is_empty() { return "" }
+    let .Some(d) = tmdb_details(id, tv, s, folder)? else { return "" }
+    let year = year_of(if tv { d.first_air_date } else { d.release_date }).to_i64()
+    if sure { let _ = sql"UPDATE items SET tmdb = $id, year = CASE WHEN year = 0 THEN $year ELSE year END, sought = 0 WHERE library_id = ${x.library_id} AND grp = ${x.grp}".exec()? }
+    let path = d.poster_path ?? ""
+    if !path.starts_with("/") || path.contains("..") || path.contains(" ") || path.contains("\n") { return "" }
+    let base = if no_slash(s.tmdb_url) == "https://api.themoviedb.org/3" { "https://image.tmdb.org/t/p" } else { "${no_slash(s.tmdb_url)}/images" }
+    fetch_small("$base/w342$path", std.path.join(folder, "poster.jpg"))?
+}
+
+fn tmdb_details(id: str, tv: bool, s: TorrentSettings, folder: str) -> Option<TmdbDetails> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let a = send_from(WebCall { method: "GET", url: "${no_slash(s.tmdb_url)}/${if tv { "tv" } else { "movie" }}/${url_part(id)}", headers: ["Accept: application/json", "Authorization: Bearer ${s.tmdb_token}"], body: "" }, folder, false)?
+    if a.status == 401 { fail step_error(NO_TOKEN) }
+    if a.status == 429 || a.status >= 500 || a.status == 0 { fail step_error("TMDb answered ${a.status}") }
+    if a.status != 200 { return .None }
+    try { .Some(std.json.decode<TmdbDetails>(a.body)?) } catch { _ => .None }
+}
+
+/// Of several shows with one title, the one that has the episodes that are here. When more than one does, the first that TMDb
+/// names is good enough for a picture, and is not sure.
+fn show_by_episodes(l: Library, x: Item, s: TorrentSettings, folder: str) -> (str, bool) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { StepError, sql.Error } {
+    let (name, country) = split_country(x.title)
+    let want = plain_title(name)
+    let same = [m.0.clone() for m in search_titles(name, 0, true, s, folder)? if (plain_title(m.0.title) == want || plain_title(m.1) == want) && (country.is_empty() || list_has(m.0.country, country))]
+    let have = Map.new<i64, i64>()
+    for y in items_in(l.id, x.grp)? { if y.season > 0 { have.insert(y.season, std.num.max(have.get_cloned(y.season) ?? 0, y.episode)) } }
+    let known: Vec<(str, TmdbDetails)> = []
+    for i in 0..std.num.min(same.len(), 8) { if tmdb_details(same[i].tmdb, true, s, folder)? is .Some(d) { known.push((same[i].tmdb.clone(), d)) } }
+    let fit = [x.0.clone() for x in known if has_episodes(x.1, have, true)]
+    // Some count their episodes in another way, such as halves of a long one. Then the seasons have to tell.
+    if fit.is_empty() && have.len() > 1 { fit = [x.0.clone() for x in known if has_episodes(x.1, have, false)] }
+    if fit.is_empty() { (if same.is_empty() { "" } else { same[0].tmdb.clone() }, false) } else { (fit[0].clone(), fit.len() == 1 && have.len() > 0) }
+}
+
+fn has_episodes(d: TmdbDetails, have: Map<i64, i64>, count: bool) -> bool {
+    for n in have.keys() { if !d.seasons.any({ x => x.season_number == n && (!count || x.episode_count >= (have.get_cloned(n) ?? 0)) }) { return false } }
+    true
 }
 
 /// The first page of a book, or the cover it names.
@@ -280,7 +314,7 @@ fn look_up_work(l: Library, x: Item, has_cover: bool, s: TorrentSettings, folder
     if has_cover && !x.artist.is_empty() && (how != "audiobook" || !x.narrator.is_empty()) { return "" }
     try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
     let own = Match { title: x.title.clone(), year: x.year.to_u64(), tmdb: "", artist: x.artist.clone(), series: x.series.clone(), number: x.number.clone(), narrator: x.narrator.clone() }
-    let .Some(found) = sure_for(how, own, find_works(how, x.title, x.artist, s, folder)?) else { return "" }
+    let .Some(found) = sure_for(how, own, find_works(how, without_remarks(x.title), x.artist, s, folder)?) else { return "" }
     let m = fill_in(own, found)
     // Someone said what series it is in, or that it is in none.
     if told_series(l.id, x.grp)?.is_some() { m = Match { series: x.series.clone(), number: x.number.clone(), ..m.clone() } }

@@ -64,7 +64,7 @@ fn common_folder(paths: Vec<str>) -> str {
 /// A folder that is only a part of something: a season, a disc, or extras.
 fn is_piece(kind: str, name: str) -> bool {
     match kind {
-        "series" => lower(name) == "specials" || beside(name) || (find_season(name) is .Some(s) && s.1 == 0),
+        "series" => lower(name) == "specials" || only_extras(name) || beside(name) || (find_season(name) is .Some(s) && s.1 == 0),
         "films" => beside(name),
         "music" | "books" => disc_folder(name),
         _ => false,

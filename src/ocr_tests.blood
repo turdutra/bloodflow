@@ -52,7 +52,7 @@ fn scanned(t: std.r#test.TempDir, lines: Vec<str>) needs { std.sys.Fs, std.sys.P
     let said = "BT /F1 22 Tf 30 TL 60 690 Td ${std.text.join(["(${x}) Tj T*" for x in lines], " ")} ET"
     std.sys.write_text(t.join("drawn.pdf")?, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length ${said.len()}>>stream\n$said\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Times-Roman>>endobj\ntrailer<</Root 1 0 R>>\n")?
     let _ = capture("pdftoppm", ["-jpeg", "-r", "200", "-singlefile", t.join("drawn.pdf")?, t.join("clean")?], 60)?
-    let _ = capture("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "gradients=s=1700x2200:c0=0xe8e0d0:c1=0xb8b098:d=1", "-i", t.join("clean.jpg")?, "-filter_complex", "[1]format=gbrp[b];[0]format=gbrp,noise=alls=6[a];[a][b]blend=all_mode=multiply", "-frames:v", "1", "-q:v", "3", t.join("up.jpg")?], 60)?
+    let _ = capture("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "gradients=s=1700x2200:c0=0xe8e0d0:c1=0xb8b098:x0=0:y0=0:x1=1700:y1=2200:d=1", "-i", t.join("clean.jpg")?, "-filter_complex", "[1]format=gbrp[b];[0]format=gbrp,noise=alls=6[a];[a][b]blend=all_mode=multiply", "-frames:v", "1", "-q:v", "3", t.join("up.jpg")?], 60)?
     for x in [("left", "transpose=2"), ("over", "hflip,vflip"), ("right", "transpose=1")] { let _ = capture("ffmpeg", ["-v", "error", "-y", "-i", t.join("up.jpg")?, "-vf", x.1.clone(), "-q:v", "2", t.join("${x.0}.jpg")?], 60)? }
 } }
 

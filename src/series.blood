@@ -221,6 +221,56 @@ fn as_volume(n: ItemName, dirs: Vec<str>, name: str, tags: Map<str, str>) -> Ite
     }
 }
 
+/// What names of books hold besides title and author: who reads, the edition, an ISBN, and a short code for the place in a
+/// series, as in `DT6 - Song of Susannah - read by George Guidall`. `Ember in the Ashes, An - Sabaa Tahir` is turned round.
+fn tidied(n: ItemName) -> ItemName {
+    let out = n.clone()
+    for mark in ["read by ", "narrated by "] {
+        let at = lower(out.title).find(mark) ?? 0
+        if at == 0 || letter_or_digit(out.title.byte(at - 1)) { continue }
+        let who = bare_ends(without_remarks(out.title[at + mark.len()..out.title.len()]))
+        while who.ends_with(")") || who.ends_with("]") { who = bare_ends(who[0..who.len() - 1]) }
+        if words(who).len() > 1 && out.narrator.is_empty() { out.narrator = who }
+        out.title = open_end(out.title[0..at])
+    }
+    loop {
+        let pieces = out.title.split(" - ")
+        if pieces.len() < 2 { break }
+        let last = pieces[pieces.len() - 1].trim()
+        let w = words(last)
+        let about = !w.is_empty() && list_has("edition,unabridged,abridged,audiobook", w[w.len() - 1])
+        let isbn = (last.len() == 10 || last.len() == 13) && digits_end(last, 0) >= 9
+        if !about && !isbn { break }
+        out.title = open_end(out.title[0..out.title.len() - pieces[pieces.len() - 1].len()])
+    }
+    if place_code(out.artist) is .Some(number) {
+        out.artist = ""
+        if out.number.is_empty() { out.number = number }
+    }
+    for x in ["the", "an", "a"] {
+        let end = ", $x"
+        if !lower(out.artist).ends_with(end) || out.artist.len() <= end.len() + 1 { continue }
+        let cut = out.artist.len() - x.len()
+        out = ItemName { title: "${out.artist[cut..out.artist.len()]} ${out.artist[0..cut - 2]}", artist: out.title.clone(), ..out.clone() }
+        break
+    }
+    if plain_title(out.title).is_empty() { n.clone() } else { out }
+}
+
+/// Without a dash, comma or open bracket that led to what was cut off.
+fn open_end(t: str) -> str {
+    let out = bare_ends(t)
+    while out.ends_with("(") || out.ends_with("[") { out = bare_ends(out[0..out.len() - 1]) }
+    out
+}
+
+/// `DT6` is a place in a series, and nobody's name.
+fn place_code(t: str) -> Option<str> {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) >= 'A' && t.byte(i) <= 'Z' { i += 1 }
+    if i == 0 || i > 4 || i == t.len() || t.len() - i > 3 || digits_end(t, i) != t.len() { .None } else { .Some(no_zeros(t[i..t.len()])) }
+}
+
 /// A number at the end of a few words, such as `Mistborn 01`.
 fn numbered(t: str) -> Option<VolumeMark> {
     let m = read_mark(t, false, false) ?? read_mark(t, false, true) ?? VolumeMark { before: "", what: "", number: "", after: "" }
@@ -378,7 +428,7 @@ pub fn set_series(library: i64, ids: Vec<i64>, t: Told) -> str needs { sql.Db } 
 /// was said about it goes along, unless another book is known by its new name.
 fn carry_book(library: i64, was: Looked, n: ItemName) needs { sql.Db } fails { sql.Error } {
     if was.grp.starts_with("/") || n.grp.starts_with("/") || sql"SELECT 1 FROM items WHERE library_id = $library AND grp = ${n.grp} LIMIT 1".scalar_opt<i64>()?.is_some() { return }
-    for kind in ["item", "apart", "series"] {
+    for kind in ["item", "apart", "series", "asis"] {
         let (old, new) = (get_fix("$kind:$library:${was.grp}")?, "$kind:$library:${n.grp}")
         if !old.is_empty() && get_fix(new)?.is_empty() { put_fix(new, old)? }
     }
@@ -494,12 +544,28 @@ pub fn seek_series(f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Proce
         let .Some(x) = item(id)? else { continue }
         // Its other half may say so already, and a person may have said that there is none.
         let known = items_in(l.id, x.grp)?.any({ y => !y.series.is_empty() }) || told_series(l.id, x.grp)?.is_some()
-        let (name, number) = if known { ("", "") } else { find_series(x.title, x.artist, torrent_settings()?, std.path.join(f.temp, "series"))? }
+        let (s, folder) = (torrent_settings()?, std.path.join(f.temp, "series"))
+        let (name, number) = if known { ("", "") } else { find_series(x.title, x.artist, s, folder)? }
+        if !known && name.is_empty() && sort_of(x.path) == "book" && title_fix(l.id, x.grp)?.is_none() && get_fix("asis:${l.id}:${x.grp}")?.is_empty() && is_turned(x.title, x.artist, s, folder)? {
+            // Asked about once more, under its right name.
+            put_fix("item:${l.id}:${x.grp}", std.json.encode(Match { title: x.artist.clone(), year: x.year.to_u64(), tmdb: "", artist: x.title.clone() }))?
+            let _ = sql"UPDATE items SET title = ${x.artist}, artist = ${x.title}, pic = CASE WHEN pic < 0 THEN 0 ELSE pic END WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
+            return true
+        }
         let _ = sql"UPDATE items SET sought = ${now_s()}, series = CASE WHEN series = '' THEN $name ELSE series END, number = CASE WHEN series = '' AND $name <> '' THEN $number ELSE number END WHERE library_id = ${l.id} AND grp = ${x.grp}".exec()?
         if !name.is_empty() { gather_series(l)? }
         return true
     }
     false
+}
+
+/// Whether the file says the title first and then the author: what passes for the title wrote what passes for the author.
+fn is_turned(title: str, artist: str, s: TorrentSettings, folder: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let w = words(title)
+    if w.len() < 2 || w.len() > 4 { return false }
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail io_step(e, "could not make $folder") }
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    find_books(artist, title, s, folder)?.any({ x => same_people(x.artist, title) })
 }
 
 fn find_series(title: str, artist: str, s: TorrentSettings, folder: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { StepError } {
