@@ -22,6 +22,9 @@ pub struct ChangeState { state: str = "", text: str = "",
 /// lie in `dir` among others.
 struct Belongings { dir: str, whole: bool, files: Vec<str>, size: i64, inode_of: Map<str, i64> }
 
+/// What is the same for all things of one request. Asked for each of them, it took far longer than deleting them.
+struct Facts { guard: Option<Guard> = .None, down: Map<str, bool> = Map.new<str, bool>(), names: Map<str, Vec<str>> = Map.new<str, Vec<str>>() }
+
 /// What the page shows before someone decides.
 @derive(std.Json)
 pub struct ChangeView {
@@ -84,7 +87,7 @@ fn torrent_names(all: Vec<Item>) -> Vec<str> needs { sql.Db } fails { sql.Error 
 }
 
 /// What belongs to these files. A folder is theirs when nothing else that any library shows is in it.
-fn belongings(l: Library, all: Vec<Item>, alone: bool) -> Belongings needs { sql.Db, std.sys.Fs } fails { StepError, sql.Error } {
+fn belongings(l: Library, all: Vec<Item>, alone: bool, mut facts: Facts) -> Belongings needs { sql.Db, std.sys.Fs } fails { StepError, sql.Error } {
     let root = no_slash(l.path)
     let paths = [x.path.clone() for x in all]
     let out = Belongings { dir: "", whole: true, files: [], size: 0, inode_of: Map.new<str, i64>() }
@@ -116,7 +119,7 @@ fn belongings(l: Library, all: Vec<Item>, alone: bool) -> Belongings needs { sql
     }
     if out.whole { for f in entry_files(parent_dir(out.dir), file_name(out.dir))? { out.files.push(std.path.join(parent_dir(out.dir), f.name)) } } else {
         for p in paths { out.files.push(p.clone()) }
-        for p in paths { for s in sides_beside(p)? { if !out.files.contains(s) { out.files.push(s.clone()) } } }
+        for p in paths { for s in sides_beside(p, mut facts)? { if !out.files.contains(s) { out.files.push(s.clone()) } } }
     }
     for p in out.files {
         let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => continue }
@@ -133,30 +136,33 @@ fn past_folder(dir: str) -> str { "${dir}0" }
 fn items_below(dir: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM items WHERE path > ${"$dir/"} AND path < ${past_folder(dir)}".scalar<i64>()? }
 
 /// Subtitles, posters and notes named after a file, unless they fit another one in its folder better.
-fn sides_beside(path: str) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+fn sides_beside(path: str, mut facts: Facts) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let name = file_name(path)
     let image = sort_of(path) == "image"
-    let names = [e.name.clone() for e in (std.sys.Fs.list(parent_dir(path)) ?? []) if e.kind is .File && e.name != name]
+    let dir = parent_dir(path)
+    if !facts.names.contains(dir) { facts.names.insert(dir.clone(), [e.name.clone() for e in (std.sys.Fs.list(dir) ?? []) if e.kind is .File]) }
+    let begin = stem(name)
+    let names = [n.clone() for n in (facts.names.get_cloned(dir) ?? []) if n != name && (n.starts_with(begin) || begin.starts_with(stem(n)))]
     let out: Vec<str> = []
     for s in names {
         let e = extension(s)
         if !(list_has(TEXT_SUBS, e) || list_has(BESIDES, e) || !image && list_has(IMAGES, e)) || !named_after(s, name) { continue }
         if names.any({ o => stem(o).len() > stem(name).len() && list_has("$VIDEO,$SOUNDS,$BOOKS", extension(o)) && named_after(s, o) }) { continue }
         let at = std.path.join(parent_dir(path), s)
-        if sql"SELECT 1 FROM items WHERE path = $at".scalar_opt<i64>()?.is_none() { out.push(at) }
+        // It may have gone with something else since the folder was read.
+        if sql"SELECT 1 FROM items WHERE path = $at".scalar_opt<i64>()?.is_none() && exists(at) { out.push(at) }
     }
     out
 }
 
 /// The first of these that is a download itself. Deleting or moving it would break its torrent.
-fn a_download(files: Vec<str>) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let guard = torrent_guard()?
-    let seen = Map.new<str, bool>()
+fn a_download(files: Vec<str>, mut facts: Facts) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if facts.guard.is_none() { facts.guard = .Some(torrent_guard()?) }
     for p in files {
-        if guard.covers(p) { return p.clone() }
+        if facts.guard is .Some(g) { if g.covers(p) { return p.clone() } }
         let dir = parent_dir(p)
-        if !seen.contains(dir) { seen.insert(dir.clone(), in_downloads(p)?) }
-        if seen.get_cloned(dir) ?? false { return p.clone() }
+        if !facts.down.contains(dir) { facts.down.insert(dir.clone(), in_downloads(p)?) }
+        if facts.down.get_cloned(dir) ?? false { return p.clone() }
         let m = mark_of(p)
         // By way of a symbolic link, or a library that sees the downloads under another path.
         if m.names > 0 && m.inode > 0 { for k in sql"SELECT ${sql.unsafe_raw(LINK_COLS)} FROM torrent_links WHERE inode = ${m.inode}".query_as<LinkAt>()? { if k.source == p || place_in(k.source) == place_in(p) && !place_in(p).is_empty() { return p.clone() } } }
@@ -165,12 +171,12 @@ fn a_download(files: Vec<str>) -> str needs { sql.Db, std.sys.Fs } fails { sql.E
 }
 
 /// Why none of these can be touched right now, or nothing.
-fn stuck(l: Library, b: Belongings) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+fn stuck(l: Library, b: Belongings, mut facts: Facts) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if !in_reach(l.path) || is_away(l.id, no_slash(l.path))? { return "the folder of this library is empty or gone, so its disk seems to be away" }
     if b.files.is_empty() { return "none of its files is there any more" }
     let here = "${b.dir}/"
     for r in sql"SELECT path AS target FROM files WHERE status = 'processing'".query_as<TargetRow>()? { if b.files.contains(r.target) || b.whole && (r.target == b.dir || r.target.starts_with(here)) { return "${file_name(r.target)} is being converted right now. Stop that first, or wait for it" } }
-    let d = a_download(b.files)?
+    let d = a_download(b.files, mut facts)?
     if !d.is_empty() { return "$d is the download itself, and not a copy in the library" }
     ""
 }
@@ -199,7 +205,8 @@ pub fn change_view(id: i64, alone: bool, f: Folders) -> Option<ChangeView> needs
     let .Some((l, all)) = meant(id, alone)? else { return .None }
     let root = no_slash(l.path)
     let out = ChangeView { place: "", name: "", files: all.len(), size: 0, more: 0, such: "", torrents: [], beside: if alone && !all.is_empty() { sql"SELECT id FROM items WHERE library_id = ${l.id} AND grp = ${all[0].grp} AND id <> $id ORDER BY id LIMIT 1".scalar_opt<i64>()? ?? 0 } else { 0 }, far: false, days: read_settings()?.trash_days, folders: sorting_folders(l), still: "", stuck: "" }
-    let b = try { belongings(l, all, alone)? } catch {
+    let facts = Facts {}
+    let b = try { belongings(l, all, alone, mut facts)? } catch {
         StepError { message } => {
             out.stuck = message.clone()
             return .Some(out)
@@ -220,7 +227,7 @@ pub fn change_view(id: i64, alone: bool, f: Folders) -> Option<ChangeView> needs
         // One that is worth something by itself is the one to name.
         if out.such.is_empty() || !has_worth(out.such, "") && has_worth(p, "") { out.such = file_name(p) }
     }
-    out.stuck = stuck(l, b)?
+    out.stuck = stuck(l, b, mut facts)?
     out.still = if l.folders { "in this library each folder is one thing, so none can go into another" } else { "" }
     out.far = mark_disk(f.trash) != mark_disk(b.dir)
     let s = torrent_settings()?
@@ -291,10 +298,11 @@ fn change_many(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.
     let stay: Vec<str> = []
     // A series in a folder of its own goes with that folder, as a show does. Any other goes book by book.
     let with_it = Set.new<i64>()
+    let facts = Facts {}
     for all in (whole_series(a.ids) ?? []) {
         if Jobs.stopping() { break }
         Jobs.changed(a.id, ChangeState { state: "busy", text: all[0].series.clone() })
-        if change_folder(ChangeAsk { ids: [], files: 0, unseen: false, ..a.clone() }, all, f) is .Some(x) {
+        if change_folder(ChangeAsk { ids: [], files: 0, unseen: false, ..a.clone() }, all, f, mut facts) is .Some(x) {
             let books = Set.new<str>()
             for y in all {
                 let _ = books.insert(y.grp.clone())
@@ -311,7 +319,7 @@ fn change_many(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.
         let name = try { if item(a.ids[i])? is .Some(x) { x.title.clone() } else { "" } } catch { _ => "something" }
         // It went with something before it.
         if name.is_empty() { continue }
-        let x = change(ChangeAsk { id: a.ids[i], ids: [], files: 0, unseen: false, ..a.clone() }, f)
+        let x = change_one(ChangeAsk { id: a.ids[i], ids: [], files: 0, unseen: false, ..a.clone() }, f, mut facts)
         if x.state == "done" { done += 1 } else { stay.push("$name: ${x.text}") }
         if !x.note.is_empty() { stay.push("$name: ${x.note}") }
     }
@@ -322,10 +330,29 @@ fn change_many(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.
 
 /// Does what was asked, and says what came of it.
 pub fn change(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
-    if !a.ids.is_empty() { return change_many(a, f) }
+    let facts = Facts {}
+    let out = if a.ids.is_empty() { change_one(a, f, mut facts) } else { change_many(a, f) }
+    // What is gone is known already. Going through a library looks at every file, which takes minutes on hard disks.
+    if a.what == "move" { Jobs.ask_look() } else { for l in (libraries() ?? []) { gather_series(l) ?? () } }
+    out
+}
+
+/// Does what waits to be done, and tells whether there was anything. Whoever calls this between two torrents has to look
+/// at the next one anew.
+pub fn serve_changes(f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
+    let any = false
+    while !Jobs.stopping() {
+        let .Some(ask) = Jobs.take_change() else { break }
+        Jobs.changed(ask.id, change(ask, f))
+        any = true
+    }
+    any
+}
+
+fn change_one(a: ChangeAsk, f: Folders, mut facts: Facts) -> ChangeState needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
     try {
         let .Some((l, all)) = meant(a.id, a.alone)? else { fail step_error("that is no longer in the library") }
-        change_these(a, l, all, belongings(l, all, a.alone)?, f)?
+        change_these(a, l, all, belongings(l, all, a.alone, mut facts)?, f, mut facts)?
     } catch {
         StepError { message } => ChangeState { state: "failed", text: message.clone() },
         e => ChangeState { state: "failed", text: "the database did not answer: ${std.text.show(e)}" },
@@ -333,25 +360,24 @@ pub fn change(a: ChangeAsk, f: Folders) -> ChangeState needs { sql.Db, std.sys.F
 }
 
 /// The same for things that have a folder to themselves, or nothing when they have none.
-fn change_folder(a: ChangeAsk, all: Vec<Item>, f: Folders) -> Option<ChangeState> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
+fn change_folder(a: ChangeAsk, all: Vec<Item>, f: Folders, mut facts: Facts) -> Option<ChangeState> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } {
     try {
         let .Some(l) = libraries()?.find({ y => y.id == all[0].library_id }) else { return .None }
-        let b = belongings(l, all, false)?
+        let b = belongings(l, all, false, mut facts)?
         if !b.whole || a.what == "delete" && b.files.any({ p => has_worth(p, "") && !all.any({ x => x.path == p }) }) { return .None }
-        .Some(change_these(a, l, all, b, f)?)
+        .Some(change_these(a, l, all, b, f, mut facts)?)
     } catch {
         StepError { message } => .Some(ChangeState { state: "failed", text: message.clone() }),
         e => .Some(ChangeState { state: "failed", text: "the database did not answer: ${std.text.show(e)}" }),
     }
 }
 
-fn change_these(a: ChangeAsk, l: Library, all: Vec<Item>, b: Belongings, f: Folders) -> ChangeState needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
-    let why = stuck(l, b)?
+fn change_these(a: ChangeAsk, l: Library, all: Vec<Item>, b: Belongings, f: Folders, mut facts: Facts) -> ChangeState needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { StepError, sql.Error } {
+    let why = stuck(l, b, mut facts)?
     if !why.is_empty() { fail StepError { message: why } }
     if a.files > 0 && a.files != b.files.len() { fail step_error("its files have changed just now. Look again, and decide then") }
     if a.what == "delete" && !a.unseen && !l.folders { for p in b.files { if has_worth(p, if titled(l.kind) { "" } else { "name" }) && !all.any({ x => x.path == p }) { fail step_error("its folder has ${file_name(p)} as well, which this library does not show. Delete it on its own page") } } }
     let (text, note) = if a.what == "delete" { take_away(a, l, all, b, f)? } else { (give_folder(a, l, all, b, f)?, "") }
-    Jobs.ask_look()
     ChangeState { state: "done", text, note }
 }
 

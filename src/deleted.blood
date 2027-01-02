@@ -167,8 +167,10 @@ fn note_changed(hash: str, how: str) needs { sql.Db, std.sys.Fs } fails { sql.Er
 
 struct Open { hash: str, title: str, missed: i64 }
 
-/// Notes since when the library files of torrents are gone, and which of them a person has to decide about.
-fn note_deleted(all: Vec<TorrentRow>, s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+/// Notes since when the library files of torrents are gone, and which of them a person has to decide about. Returns whether
+/// someone changed something meanwhile, so that what was read before no longer counts.
+fn note_deleted(all: Vec<TorrentRow>, s: TorrentSettings, f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    let changed = false
     for x in shelves_of(s) {
         // What is missing when this is switched on may have gone at any time, for any reason.
         let mark = "follows:${x.id}"
@@ -178,8 +180,11 @@ fn note_deleted(all: Vec<TorrentRow>, s: TorrentSettings, f: Folders) needs { sq
         }
         let first = get_setting(mark)?.is_empty()
         let open: Vec<Open> = []
-        for t in all {
-            if t.kind != x.id || t.status != "linked" || t.origin != "qb" || t.gone > 0 { continue }
+        for y in all {
+            if y.kind != x.id || y.status != "linked" || y.origin != "qb" || y.gone > 0 { continue }
+            if look_ahead(y.hash, f)? { changed = true }
+            let t = if changed { let .Some(now) = torrent(y.hash)? else { continue }; now } else { y.clone() }
+            if t.status != "linked" || t.gone > 0 { continue }
             let m = missed_of(t.hash)?
             let fate = fate_of(t.hash, s, f)?
             if fate == Fate.Here {
@@ -200,6 +205,7 @@ fn note_deleted(all: Vec<TorrentRow>, s: TorrentSettings, f: Folders) needs { sq
         }
         change_setting(mark, "1")?
     }
+    changed
 }
 
 @derive(sql.Row, Eq) struct Missed { missed: i64, wiped: i64 }

@@ -44,6 +44,8 @@ pub shareable service Jobs {
     /// What someone wants done to something in a library (see change.blood), and what came of it.
     fn ask_change(a: ChangeAsk) -> bool
     fn take_change() -> Option<ChangeAsk>
+    /// Whether someone waits for a deletion or a move.
+    fn change_waits() -> bool
     fn changed(id: i64, x: ChangeState)
     fn change_of(id: i64) -> ChangeState
     /// Goes through the libraries once more. `looking` says whether that is going on.
@@ -179,6 +181,7 @@ pub layer LiveJobs: Jobs {
             .Some(a)
         })
     }
+    fn change_waits() -> bool { std.sync.Shared.with_mutex(board, { b => !b.changes.is_empty() }) }
     fn changed(id: i64, x: ChangeState) {
         std.sync.Shared.with_mutex(board, { mut b => for y in mut b.changed { if y.0 == id { y.1 = x.clone() } } })
     }

@@ -400,6 +400,19 @@ pub fn empty_due(f: Folders) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } 
     gone
 }
 
+/// Looks at the files of a torrent once before anything is decided about it. On hard disks the first look at a file takes
+/// long and the next ones do not, so this is where someone who deletes something meanwhile is let in. Returns whether
+/// anything was changed.
+fn look_ahead(hash: str, f: Folders) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
+    let any = false
+    for l in made_links(hash)? {
+        if Jobs.stopping() { return any }
+        if Jobs.change_waits() && serve_changes(f) { any = true }
+        let _ = (file_id(l.target), file_id(l.source))
+    }
+    any
+}
+
 /// Moves every linked torrent along after a check. Returns whether any tag may have to change.
 pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, Jobs } fails { sql.Error } {
     let bound = Set.new<str>()
@@ -408,12 +421,22 @@ pub fn advance_all(s: TorrentSettings, f: Folders) needs { sql.Db, std.sys.Fs, s
     for x in sql"SELECT hash FROM torrents WHERE wiped = $WIPED_HERE".query_as<HashRow>()? { let _ = here.insert(x.hash.clone()) }
     let all = torrents()?
     drop_foreign()?
-    note_deleted(all, s, f)?
+    let changed = note_deleted(all, s, f)?
     let lists = Map.new<str, Vec<QbFile>>()
     let held = Map.new<str, Vec<str>>()
     let sent: u64 = 0
-    for t in all {
+    for x in all {
         if Jobs.stopping() { return }
+        // Who deletes or moves something goes first. From then on nothing counts that was read before.
+        if serve_changes(f) || look_ahead(x.hash, f)? {
+            changed = true
+            held = Map.new<str, Vec<str>>()
+        }
+        let t = if changed { let .Some(now) = torrent(x.hash)? else { continue }; now } else { x.clone() }
+        if changed {
+            if sql"SELECT 1 FROM torrent_links WHERE hash = ${t.hash} LIMIT 1".scalar_opt<i64>()?.is_some() { let _ = bound.insert(t.hash.clone()) } else { let _ = bound.remove(t.hash) }
+            if missed_of(t.hash)?.wiped == WIPED_HERE { let _ = here.insert(t.hash.clone()) } else { let _ = here.remove(t.hash) }
+        }
         if t.status == "removed" || t.status != "linked" && !bound.contains(t.hash) && !here.contains(t.hash) { continue }
         let text = try { if t.gone > 0 { advance_gone(t, now_s())? } else if here.contains(t.hash) { advance_asked(t, missed_of(t.hash)?, s, f, mut lists, mut held)? } else if t.status != "linked" { advance_left(t, s)? } else if is_smart(t.kind, s) || may_go(t.hash)?.is_some() && !(follows(t.kind, s) && missed_of(t.hash)?.missed > 0) { advance_smart(t, s, f, mut lists, mut held, mut sent)? } else {
             let m = missed_of(t.hash)?

@@ -435,3 +435,26 @@ test "with the trash on another disk a copy is made first, but not of what a dow
         assert step_on("x2", s, f)? == GONE_TOO && removed(t, "x2")? && std.sys.Fs.list(far)?.len() == 5 && here(id)? == "other: 1"
     }
 }
+
+test "a note that two pictures share goes with the first, and does not hold up the second" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let _ = sql.migrate(migrations())?
+        let f = Folders.under(t.join("data")?)
+        f.create()?
+        let lib = t.join("lib")?
+        for x in ["a/x.jpg", "a/x.png", "a/x.txt", "a/y.jpg", "a/y.txt", "a/z.jpg", "a/xylophone.txt"] { write_file("$lib/$x", "this is $x")? }
+        let id = save_library(Library { name: "pictures", path: lib.clone(), flow_id: 0, settle_s: 0, kind: "photos", extensions: "jpg,png" })?
+        looks(f)?
+        let two: Vec<i64> = [id_at("$lib/a/x.jpg")?, id_at("$lib/a/x.png")?]
+        let m = change(ChangeAsk { id: -3, ids: two, what: "move", folder: "b" }, f)
+        assert m.state == "done" && m.text == "Moved 2" && exists("$lib/b/x.jpg") && exists("$lib/b/x.png") && exists("$lib/b/x.txt") && exists("$lib/a/xylophone.txt")
+        looks(f)?
+        let all: Vec<i64> = [id_at("$lib/b/x.jpg")?, id_at("$lib/b/x.png")?, id_at("$lib/a/y.jpg")?]
+        let d = change(ChangeAsk { id: -4, ids: all, what: "delete" }, f)
+        assert d.state == "done" && d.text == "Deleted 3" && !exists("$lib/b") && !exists("$lib/a/y.txt")
+        // What is only named a little alike stays, and so does what nobody chose.
+        assert exists("$lib/a/z.jpg") && exists("$lib/a/xylophone.txt") && trash_has(f, "x.txt") && trash_has(f, "y.txt") && here(id)? == "z.jpg: 1"
+    }
+}

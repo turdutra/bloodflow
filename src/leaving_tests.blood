@@ -374,3 +374,58 @@ test "switching it on says first what would go, and changes nothing by asking" {
         assert step_on("s1", s, f)? == "done, and seeds on: its library keeps torrents in qBittorrent" && !removed(t, "s1")? && exists("$lib/Set/1.jpg")
     }
 }
+
+test "who deletes something does not wait for a check, and the check sees what they did" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (s, f, _, lib) = clean_place(t, "", seeds(1.0), true)?
+        let _ = step_on("s1", s, f)?
+        assert step_on("s1", s, f)? == FREE
+        // Asked for while the check goes through the torrents. What was read before that no longer counts.
+        let one = id_at("$lib/Set/1.jpg")?
+        assert Jobs.ask_change(ChangeAsk { id: one, what: "delete", alone: true, torrent: true }) && Jobs.change_waits()
+        assert step_on("s1", s, f)? == "done, and seeds for 2 more days"
+        assert !Jobs.change_waits() && Jobs.change_of(one).state == "done" && !exists("$lib/Set/1.jpg") && exists(std.path.join(f.trash, "1.jpg")) && exists("$lib/Set/2.jpg")
+        // All the rest, and its torrent is to stay: the check has nothing more to say about it.
+        let two = id_at("$lib/Set/2.jpg")?
+        assert Jobs.ask_change(ChangeAsk { id: two, what: "delete" })
+        advance_all(s, f)?
+        assert Jobs.change_of(two).state == "done" && !exists("$lib/Set/3.jpg") && row("s1")?.status == "left" && row("s1")?.message == LEFT_DELETED && !removed(t, "s1")?
+        days_on(9)?
+        advance_all(s, f)?
+        assert row("s1")?.message == LEFT_DELETED && !removed(t, "s1")? && exists(t.join("downloads/Set/1.jpg")?)
+    }
+}
+
+test "a poster or subtitle that Jellyfin takes away is not a deleted film" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, LiveJobs } {
+        let t = std.r#test.TempDir.with_prefix("bf")?
+        defer t.close() ?? ()
+        let child = start_fake(t)?
+        defer child.abort()
+        let (_, f, id, lib) = follow_place(t, film_doc(), seeds(1.0))?
+        choose(id, Shelf { after: SMART, follow: true, ..chosen(id)? })?
+        let s = torrent_settings()?
+        write_file("$lib/$ONE/poster.jpg", "a poster")?
+        let first = step_on("a1", s, f)?
+        // The subtitle came with the torrent, and the poster did not.
+        for x in ["poster.jpg", "$ONE.eng.srt"] {
+            assert exists("$lib/$ONE/$x")
+            std.sys.Fs.remove("$lib/$ONE/$x")?
+        }
+        for _ in 0..4 {
+            looks(f)?
+            assert step_on("a1", s, f)? == first
+            days_on(10)?
+            let _ = sql"UPDATE torrent_links SET gone = gone - 3700 WHERE gone > 0".exec()?
+        }
+        assert !removed(t, "a1")? && exists("$lib/$ONE/$ONE.mkv") && exists(t.join("downloads/Film.One.2020.1080p-GRP/film.one.mkv")?)
+        // The film itself does count, as that was chosen here.
+        std.sys.Fs.remove("$lib/$ONE/$ONE.mkv")?
+        looks(f)?
+        assert step_on("a1", s, f)? != first
+    }
+}
