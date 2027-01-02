@@ -288,7 +288,6 @@ fn answer(req: http.Request, f: Folders, who: Who) -> http.Response needs { sql.
                 BadInput { message } => fail BadInput { message },
             }
             if s.trash_days < 0 || s.trash_days > 36500 { fail bad("trash days must be between 0 and 36500") }
-            if s.backups < 0 || s.backups > 1000 { fail bad("the copies to keep must be between 0 and 1000") }
             let wrong = check_schedule(s.schedule)
             if !wrong.is_empty() { fail BadInput { message: wrong } }
             write_settings(s)?

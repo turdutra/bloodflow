@@ -89,26 +89,6 @@ test "a restore that breaks half way changes nothing" {
     }
 }
 
-test "the database is copied once a day and old copies go" {
-    assert is_copy("bloodflow-2026-12-23.db") && !is_copy("bloodflow-2026-12-23.db.part") && !is_copy("bloodflow-2026x12-23.db") && !is_copy("bloodflow.db")
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("bf")?
-        defer t.close() ?? ()
-        let f = Folders.under(t.join("data")?)
-        f.create()?
-        provide { sql.sqlite.Open(std.path.join(f.data, "bloodflow.db"), .{}) } {
-            let _ = sql.migrate(migrations())?
-            let _ = save_flow(FlowRow { name: "kept", doc: std.json.encode(hevc_flow()) })?
-            assert daily_copy(f, 0)? == ""
-            put(t, ["data/backups/bloodflow-2001-01-01.db", "data/backups/bloodflow-2001-01-02.db", "data/backups/mine.db"])?
-            let made = daily_copy(f, 2)?
-            assert is_copy(file_name(made)) && daily_copy(f, 2)? == ""
-            assert !exists(t.join("data/backups/bloodflow-2001-01-01.db")?) && exists(t.join("data/backups/bloodflow-2001-01-02.db")?) && exists(t.join("data/backups/mine.db")?)
-            provide { sql.sqlite.Open(made, .{}) } { assert flows()?[0].name == "kept" }
-        }
-    }
-}
-
 test "encoders wait their turn" {
     assert encoder_kind(["-c:v", "hevc_nvenc"]) == "gpu" && encoder_kind(["-c:v", "libx265"]) == "cpu" && encoder_kind(["-c", "copy"]) == ""
     provide { LiveJobs } {

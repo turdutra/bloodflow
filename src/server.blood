@@ -125,7 +125,7 @@ fn offer_each(given: Library, all: Vec<Found>) -> u64 needs { sql.Db, std.sys.Fs
 
 fn pause_s(seconds: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.seconds(seconds)) ?? () }
 
-pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
+pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Jobs } {
     let last = Map.new<i64, i64>()
     let swept: i64 = 0
     // The first clean-up waits an hour, so that disks have time to appear.
@@ -151,13 +151,6 @@ pub fn scan_loop(f: Folders) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sy
             let gone = empty_trash(f.trash, days, now_s())
             if gone > 0 { std.sys.Stdio.eprintln("removed $gone originals older than $days days from the trash") }
             let _ = empty_due(f) ?? 0
-            try {
-                let made = daily_copy(f, read_settings()?.backups)?
-                if !made.is_empty() { std.sys.Stdio.eprintln("database copied to $made") }
-            } catch {
-                StepError { message } => std.sys.Stdio.eprintln("could not copy the database: $message"),
-                e => std.sys.Stdio.eprintln("could not copy the database: ${std.text.show(e)}"),
-            }
             swept = now_s()
         }
         if now_s() - cleaned >= DAY_S {

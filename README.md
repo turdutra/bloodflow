@@ -92,7 +92,7 @@ Lost your password? Set `BF_PASSWORD`, restart, log in with any name, give your 
 
 ## Good to know
 
-- **Originals stay in the trash for two days**, or as long as you set under **Settings > Trash and copies**. Servers set up before this was the default keep them until you set a number. Give `/data` enough room for it and for the file being encoded.
+- **Originals stay in the trash for two days**, or as long as you set under **Settings > Trash**. Servers set up before this was the default keep them until you set a number. Give `/data` enough room for it and for the file being encoded.
 - **Keep the image fresh.** FFmpeg gets security fixes every few weeks, and a running container keeps the version it was made with. The image is rebuilt every week, so pull it now and then. BloodFlow tells you when its image is more than five weeks old.
 - **The sandbox has limits.** Encoding on a graphics card still talks to its driver, which is part of the host. Your own scripts and "Run a program" steps run outside the sandbox, with the rights of the container; put `bf-box -r "$BF_FILE" -w "$BF_TEMP" --` before a program to use it there too.
 - **A custom filter or option that uses another file**, such as a colour table, has to name it in the step's list of files.
@@ -100,7 +100,7 @@ Lost your password? Set `BF_PASSWORD`, restart, log in with any name, give your 
 - **Files with a line break in their name** are left alone.
 - **Use HTTPS**, through a reverse proxy, if others share your network. Passwords are readable otherwise.
 - **Keep `/data` private.** Keys for other services are stored there unencrypted.
-- **Backups:** BloodFlow copies its database once a day to `backups` in its data folder and keeps seven. To go back to one, stop BloodFlow, remove `bloodflow.db-wal`, and put the copy in place of `bloodflow.db`. Settings can also save everything you set up to one file, to move to another server.
+- **Backups:** BloodFlow makes none of its database by itself. Have snapshots taken of the dataset or folder of `/data`, such as with a periodic snapshot task on TrueNAS. To go back, stop BloodFlow and restore the whole folder, because `bloodflow.db` and `bloodflow.db-wal` belong together. **Settings > Backup** saves what you set up to one file, to move to another server. Versions before made daily copies in `backups`; you can delete that folder.
 - **When the disk of `/data` is full**, BloodFlow can lose the connection to its database. It then ends by itself after half a minute, and Docker starts it again until there is room, because the compose file says `restart: unless-stopped`. Keep that line if you write your own. Conversions that were running begin again; one that finished in that half minute is converted a second time.
 - **On ZFS**, replacing a file right after an encode can pause for some seconds. It is waiting for the pool.
 - **The image has no Node.js**, so scripts can use `sh`, `bash` and `python3`.
